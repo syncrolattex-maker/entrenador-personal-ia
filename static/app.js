@@ -4196,6 +4196,40 @@ function renderFitnessFreshnessChart(curve) {
     return;
   }
 
+  if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.renderFitnessFreshnessChart === "function") {
+    const lastPt = curve[curve.length - 1];
+    const legend = document.getElementById("fitness-legend");
+    if (legend && lastPt) {
+      legend.innerHTML = `<span style="color:#EE5A2B; font-weight:700;">Forma ${lastPt.ctl}</span> • <span style="color:#18181B; font-weight:700;">Fatiga ${lastPt.atl}</span> • <span style="color:#15803D; font-weight:700;">Frescura ${lastPt.tsb}</span>`;
+    }
+    if (summaryEl && lastPt) {
+      const tsb = Number(lastPt.tsb || 0);
+      const diag = tsb >= 5
+        ? "Descansado y fresco: momento óptimo para series exigentes o competición."
+        : tsb >= -10
+          ? "Equilibrio ideal: estás asimilando bien la carga semanal sin sobreentrenarte."
+          : "Fatiga acumulada alta: prioriza rodajes suaves en Z2 o descanso para recuperar frescura.";
+      summaryEl.innerHTML = `
+        <div class="fitness-explain-grid">
+          <div class="fitness-explain-box">
+            <span style="font-size:11px; font-weight:700; color:#EE5A2B;">● FORMA (CTL): ${lastPt.ctl}</span>
+            <span class="body-xs">Tu condición física base acumulada en los últimos 42 días.</span>
+          </div>
+          <div class="fitness-explain-box">
+            <span style="font-size:11px; font-weight:700; color:#18181B;">● FATIGA (ATL): ${lastPt.atl}</span>
+            <span class="body-xs">El cansancio y carga reciente de tus últimos 7 días.</span>
+          </div>
+          <div class="fitness-explain-box">
+            <span style="font-size:11px; font-weight:700; color:#15803D;">● FRESCURA (TSB): ${tsb > 0 ? `+${tsb}` : tsb}</span>
+            <span class="body-xs">${diag}</span>
+          </div>
+        </div>
+      `;
+    }
+    window.AaronShadcnCharts.renderFitnessFreshnessChart(wrap, curve);
+    return;
+  }
+
   const isDesktop = typeof window !== "undefined" && window.innerWidth >= 1024;
   const W = isDesktop ? 960 : 480;
   const H = isDesktop ? 210 : 175;
@@ -4816,6 +4850,24 @@ function renderStravaDetailChart(series) {
   if (!dists || dists.length < 4) {
     if (chartCard) chartCard.style.display = "flex";
     chartSvg.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center;" class="body-xs">Sin datos de telemetría GPS en esta sesión.</div>`;
+    return;
+  }
+
+  if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.renderActivityDetailChart === "function") {
+    if (chartCard) chartCard.style.display = "flex";
+    const step = Math.max(1, Math.floor(dists.length / 260));
+    const chartData = [];
+    for (let i = 0; i < dists.length; i += step) {
+      chartData.push({
+        distLabel: Number(dists[i] || 0).toFixed(1),
+        elev: smoothElev[i] != null ? Math.round(smoothElev[i]) : null,
+        pace: smoothPace[i] != null ? Math.round(smoothPace[i]) : null,
+        hr: smoothHr[i] != null ? Math.round(smoothHr[i]) : null,
+        cadence: smoothCad[i] != null ? Math.round(smoothCad[i]) : null,
+        temp: cleanTemp[i] != null ? Math.round(cleanTemp[i] * 10) / 10 : null,
+      });
+    }
+    window.AaronShadcnCharts.renderActivityDetailChart(chartSvg, chartData, _detailStreamState);
     return;
   }
 
@@ -6906,6 +6958,11 @@ function renderWellnessSleepChart(history) {
     return;
   }
 
+  if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.renderWellnessSleepChart === "function") {
+    window.AaronShadcnCharts.renderWellnessSleepChart(wrap, history);
+    return;
+  }
+
   const W = 620, H = 180, padL = 36, padR = 36, padT = 18, padB = 26;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const N = history.length;
@@ -7036,6 +7093,11 @@ function renderWellnessStepsChart(history) {
     return;
   }
 
+  if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.renderWellnessStepsChart === "function") {
+    window.AaronShadcnCharts.renderWellnessStepsChart(wrap, history);
+    return;
+  }
+
   const W = 620, H = 180, padL = 40, padR = 20, padT = 18, padB = 26;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const N = history.length;
@@ -7144,6 +7206,11 @@ function renderWellnessRecoveryChart(history, baselines) {
 
   if (!history || history.length === 0) {
     wrap.innerHTML = `<div style="display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-secondary); font-size:12px;">Sin registros de HRV en el periodo seleccionado.</div>`;
+    return;
+  }
+
+  if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.renderWellnessRecoveryChart === "function") {
+    window.AaronShadcnCharts.renderWellnessRecoveryChart(wrap, history, baselines);
     return;
   }
 

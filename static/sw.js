@@ -1,9 +1,11 @@
-const CACHE_NAME = "aaronfit-cache-v135";
+const CACHE_NAME = "aaronfit-cache-v136";
 const ASSETS = [
   "/",
   "/index.html",
   "/style.css",
+  "/shadcn-charts.css",
   "/theme-stitch.css",
+  "/shadcn-charts.js",
   "/chart-animations.js",
   "/app.js",
   "/manifest.json",
