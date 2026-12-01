@@ -363,9 +363,9 @@ async def get_wko5_metrics() -> dict:
     return default_metrics
 
 
-async def calcular_estado_atleta() -> dict:
+async def calcular_estado_atleta(history: Optional[List[dict]] = None) -> dict:
     """
-    Calculates current athlete state dynamically from real Intervals.icu history (Single Source of Truth).
+    Calculates current athlete state dynamically from real history (Single Source of Truth).
     Eliminates dependency on in-memory ephemeral state for Vercel serverless / cold starts.
     Returns:
     {
@@ -377,7 +377,8 @@ async def calcular_estado_atleta() -> dict:
     from datetime import datetime, date
     today_date = date.today()
 
-    history = await get_intervals_history()
+    if history is None:
+        history = await get_intervals_history()
     
     ultimo_entreno = "Carrera"
     dias_sin_entrenar = 1
@@ -2811,7 +2812,12 @@ def _sync_weekly_plan_to_garmin_calendar(plan: dict) -> dict:
     return _sync_weekly_plan_sessions(plan)["plan"]
 
 
-def _get_or_create_locked_weekly_plan(history: List[dict], carrera_obj: Optional[dict], force_rebuild: bool = False) -> dict:
+def _get_or_create_locked_weekly_plan(
+    history: List[dict],
+    carrera_obj: Optional[dict],
+    force_rebuild: bool = False,
+    sync_garmin: bool = True,
+) -> dict:
     """Devuelve el plan semanal inamovible de la semana actual (L-D); solo genera uno nuevo al cambiar de semana o al editar objetivos."""
     from datetime import date, timedelta
     today = date.today()
@@ -2824,13 +2830,19 @@ def _get_or_create_locked_weekly_plan(history: List[dict], carrera_obj: Optional
                 locked_plan = json.loads(raw_locked)
                 if locked_plan.get("semana_inicio") == monday_str and len(locked_plan.get("dias", [])) == 7:
                     refreshed = _refresh_locked_plan_progress(locked_plan, history)
-                    return _sync_weekly_plan_to_garmin_calendar(refreshed)
+                    if sync_garmin:
+                        return _sync_weekly_plan_to_garmin_calendar(refreshed)
+                    refreshed["garmin_write_ready"] = garmin_client.has_garmin_write_session()
+                    return refreshed
             except Exception:
                 pass
 
     plan = _construir_plan_semanal(history, carrera_obj)
     database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
-    return _sync_weekly_plan_to_garmin_calendar(plan)
+    if sync_garmin:
+        return _sync_weekly_plan_to_garmin_calendar(plan)
+    plan["garmin_write_ready"] = garmin_client.has_garmin_write_session()
+    return plan
 
 
 class CancelPlanDayPayload(BaseModel):
@@ -2893,8 +2905,20 @@ async def post_carrera_objetivo(payload: CarreraObjetivoPayload):
 @app.get("/api/plan-semanal")
 async def get_plan_semanal():
     state_data = _load_plan_state()
-    history = await get_intervals_history()
-    plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
+    db_acts = database.get_all_activities(limit=30, include_polyline=False)
+    history = [
+        {
+            "tipo": a["sport_type"],
+            "raw_tipo": a.get("sport_type"),
+            "nombre": a["name"],
+            "fecha": (a.get("start_date") or "")[:10],
+            "duracion_minutos": float(a.get("duration_min") or 0),
+            "distancia_km": a.get("distance_km"),
+            "ritmo_medio": a.get("avg_pace_str"),
+        }
+        for a in db_acts
+    ]
+    plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False, sync_garmin=False)
     return plan
 
 
@@ -3899,13 +3923,14 @@ async def api_dashboard_summary(refresh: bool = False):
         for a in db_acts
     ]
 
-    # 3. Athlete status + Weekly plan
-    estado = await calcular_estado_atleta()
+    # 3. Athlete status + Weekly plan (DB only, zero external Intervals/Garmin calls)
+    estado = await calcular_estado_atleta(history=history_items)
     state_data = _load_plan_state()
     weekly_plan = _get_or_create_locked_weekly_plan(
         history_items,
         state_data.get("carrera_objetivo"),
         force_rebuild=False,
+        sync_garmin=False,
     )
 
     # 4. Wellness today (DB only, sync=False)

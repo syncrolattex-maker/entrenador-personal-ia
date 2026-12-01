@@ -525,13 +525,26 @@ def init_db() -> None:
         )
     """)
 
-    for alter_sql in [
-        "ALTER TABLE garmin_workout_sync ADD COLUMN locked_by TEXT",
-        "ALTER TABLE garmin_workout_sync ADD COLUMN locked_at TEXT",
-        "ALTER TABLE garmin_workout_sync ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0",
-    ]:
+    alter_stmts = (
+        [
+            "ALTER TABLE garmin_workout_sync ADD COLUMN IF NOT EXISTS locked_by TEXT",
+            "ALTER TABLE garmin_workout_sync ADD COLUMN IF NOT EXISTS locked_at TEXT",
+            "ALTER TABLE garmin_workout_sync ADD COLUMN IF NOT EXISTS fence_token INTEGER NOT NULL DEFAULT 0",
+        ]
+        if is_pg
+        else [
+            "ALTER TABLE garmin_workout_sync ADD COLUMN locked_by TEXT",
+            "ALTER TABLE garmin_workout_sync ADD COLUMN locked_at TEXT",
+            "ALTER TABLE garmin_workout_sync ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0",
+        ]
+    )
+    if is_pg:
+        conn.commit()
+    for alter_sql in alter_stmts:
         try:
             cur.execute(alter_sql)
+            if is_pg:
+                conn.commit()
         except Exception:
             try:
                 if is_pg:
@@ -554,8 +567,15 @@ def init_db() -> None:
     ]:
         try:
             cur.execute(idx_sql)
+            if is_pg:
+                conn.commit()
         except Exception as idx_err:
             print(f"[DB] Index note: {idx_err}")
+            try:
+                if is_pg:
+                    conn.rollback()
+            except Exception:
+                pass
 
     # Seed default gear if empty
     cur.execute("SELECT COUNT(*) FROM gear")
