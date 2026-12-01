@@ -2,6 +2,8 @@ import os
 import re
 import json
 import time
+import hashlib
+import threading
 import requests
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -954,88 +956,1051 @@ def _build_garmin_connect_workout_json(workout: Dict[str, Any]) -> Dict[str, Any
     }
 
 
-def send_workout_to_garmin_watch(workout: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Uploads and schedules the workout to Garmin Connect and pushes it to the watch
-    when an OAuth session is active (via garth or garminconnect). Otherwise returns needs_garmin_login.
-    """
-    payload = _build_garmin_connect_workout_json(workout)
-    target_date = str(workout.get("fecha") or date.today().isoformat())[:10]
+_WORKOUT_SYNC_LOCKS_GUARD = threading.Lock()
+_WORKOUT_SYNC_LOCKS: Dict[str, threading.Lock] = {}
 
-    # 1. Pure Python garth OAuth client (works on Vercel serverless)
+
+def _get_session_sync_lock(key: str) -> threading.Lock:
+    with _WORKOUT_SYNC_LOCKS_GUARD:
+        lk = _WORKOUT_SYNC_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _WORKOUT_SYNC_LOCKS[key] = lk
+        return lk
+
+
+def _norm_num(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        return round(float(val), 4)
+    except Exception:
+        return None
+
+
+def _canonicalize_step(step: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(step, dict):
+        return {}
+    st_type = ((step.get("stepType") or {}).get("stepTypeKey") or "").strip().lower()
+    end_cond = ((step.get("endCondition") or {}).get("conditionTypeKey") or "").strip().lower()
+    tgt_type = ((step.get("targetType") or {}).get("workoutTargetTypeKey") or "").strip().lower()
+    nested = step.get("workoutSteps")
+    return {
+        "type": step.get("type") or "",
+        "stepOrder": step.get("stepOrder"),
+        "stepType": st_type,
+        "endCondition": end_cond,
+        "endConditionValue": _norm_num(step.get("endConditionValue")),
+        "targetType": tgt_type,
+        "targetValueOne": _norm_num(step.get("targetValueOne")),
+        "targetValueTwo": _norm_num(step.get("targetValueTwo")),
+        "numberOfIterations": int(step["numberOfIterations"]) if step.get("numberOfIterations") is not None else None,
+        "category": step.get("category") or "",
+        "exerciseName": step.get("exerciseName") or "",
+        "workoutSteps": [_canonicalize_step(s) for s in nested] if isinstance(nested, list) else [],
+    }
+
+
+def compute_workout_fingerprint(payload: Dict[str, Any]) -> str:
+    """
+    Computes a structural SHA-256 fingerprint of a Garmin workout template:
+    discipline, normalized name, step order, durations/distances, targets, rests & intervals.
+    Ignores server-generated IDs/timestamps so local payloads match Garmin library entries.
+    """
+    raw_name = str(payload.get("workoutName") or "").strip().lower()
+    norm_name = re.sub(r"\s+", " ", raw_name)
+    sport_key = str(((payload.get("sportType") or {}).get("sportTypeKey")) or "").strip().lower()
+    segs = payload.get("workoutSegments") or []
+    steps_raw = segs[0].get("workoutSteps", []) if segs and isinstance(segs[0], dict) else (payload.get("workoutSteps") or [])
+    canonical = {
+        "sport": sport_key,
+        "name": norm_name,
+        "steps": [_canonicalize_step(s) for s in steps_raw],
+    }
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def compute_workout_content_hash(payload: Dict[str, Any]) -> str:
+    """
+    Computes full content hash (including descriptions/weights/notes) to detect modifications.
+    Normalizes steps by stripping server-generated IDs (stepId, childStepId, etc.) while
+    preserving all training-relevant attributes (order, repeats, duration, distance, targets, rests).
+    """
+    segs = payload.get("workoutSegments") or []
+    steps_raw = segs[0].get("workoutSteps", []) if segs and isinstance(segs[0], dict) else []
+
+    def _clean_step_for_hash(step: Dict[str, Any]) -> Dict[str, Any]:
+        c = _canonicalize_step(step)
+        c["description"] = str(step.get("description") or "").strip() if isinstance(step, dict) else ""
+        if isinstance(step, dict) and isinstance(step.get("workoutSteps"), list):
+            c["workoutSteps"] = [_clean_step_for_hash(s) for s in step["workoutSteps"]]
+        return c
+
+    full_obj = {
+        "workoutName": str(payload.get("workoutName") or "").strip(),
+        "sportType": ((payload.get("sportType") or {}).get("sportTypeKey") or "").strip().lower(),
+        "description": str(payload.get("description") or "").strip(),
+        "steps": [_clean_step_for_hash(s) for s in steps_raw],
+    }
+    return hashlib.sha256(json.dumps(full_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    if code in (401, 403):
+        return True
+    return any(k in msg for k in ["401", "403", "unauthorized", "forbidden", "authentication", "oauth"])
+
+
+def _is_timeout_or_ambiguous_error(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError, TimeoutError, BrokenPipeError, EOFError)):
+        return True
+    msg = str(exc).lower()
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None)
+    if code in (500, 502, 503, 504):
+        return True
+    return any(
+        k in msg
+        for k in [
+            "timeout", "timed out", "connectionerror", "connection aborted",
+            "connection reset", "remotedisconnected", "incomplete", "chunked",
+            "500", "502", "503", "504",
+        ]
+    )
+
+
+def _get_active_write_adapter() -> Optional[Dict[str, Any]]:
     g_client = _get_garth_client()
     if g_client:
-        try:
-            uploaded = g_client.connectapi("/workout-service/workout", method="POST", json=payload)
-            workout_id = uploaded.get("workoutId") if isinstance(uploaded, dict) else None
-            if workout_id:
-                try:
-                    g_client.connectapi(
-                        f"/workout-service/schedule/{workout_id}",
-                        method="POST",
-                        json={"date": target_date},
-                    )
-                except Exception as sched_err:
-                    print(f"[Garmin Garth] Schedule workout warning: {sched_err}")
-                return {
-                    "status": "sent",
-                    "method": "garmin_direct",
-                    "workout_id": workout_id,
-                    "scheduled_date": target_date,
-                    "message": f"¡Entrenamiento enviado y programado en tu reloj Garmin ({target_date})!",
-                }
-            return {
-                "status": "error",
-                "method": "garmin_direct",
-                "message": f"Garmin Connect no devolvió workoutId al subir la sesión ({uploaded}).",
-            }
-        except Exception as e:
-            print(f"[Garmin Garth] Direct workout upload failed: {e}")
-            return {
-                "status": "error",
-                "method": "garmin_direct",
-                "message": f"Error al subir/programar en Garmin Connect: {str(e)}",
-            }
-
-    # 2. Fallback to garminconnect if installed
+        return {"kind": "garth", "client": g_client}
     client = get_garmin_client()
     if client:
-        try:
-            uploaded = client.upload_workout(payload)
-            workout_id = uploaded.get("workoutId") if isinstance(uploaded, dict) else None
-            if workout_id:
-                try:
-                    client.schedule_workout(workout_id, target_date)
-                except Exception as sched_err:
-                    print(f"[Garmin] Schedule workout warning: {sched_err}")
-                try:
-                    client.send_scheduled_workouts_to_devices()
-                except Exception as push_err:
-                    print(f"[Garmin] Push to device warning: {push_err}")
-                return {
-                    "status": "sent",
-                    "method": "garmin_direct",
-                    "workout_id": workout_id,
-                    "scheduled_date": target_date,
-                    "message": f"¡Entrenamiento enviado y programado en tu reloj Garmin ({target_date})!",
-                }
+        return {"kind": "garminconnect", "client": client}
+    return None
+
+
+def _api_call(adapter: Dict[str, Any], path: str, method: str = "GET", json_body: Optional[dict] = None, params: Optional[dict] = None) -> Any:
+    client = adapter["client"]
+    if adapter["kind"] == "garth":
+        kwargs: Dict[str, Any] = {"method": method}
+        if json_body is not None:
+            kwargs["json"] = json_body
+        if params is not None:
+            kwargs["params"] = params
+        return client.connectapi(path, **kwargs)
+    # garminconnect adapter
+    if method == "GET" and path.startswith("/workout-service/workouts") and hasattr(client, "get_workouts"):
+        p = params or {}
+        return client.get_workouts(start=int(p.get("start", 0)), limit=int(p.get("limit", 100)))
+    if method == "POST" and path == "/workout-service/workout" and hasattr(client, "upload_workout"):
+        return client.upload_workout(json_body)
+    if method == "POST" and path.startswith("/workout-service/schedule/") and hasattr(client, "schedule_workout"):
+        wid = path.rsplit("/", 1)[-1]
+        return client.schedule_workout(wid, (json_body or {}).get("date"))
+    if hasattr(client, "connectapi"):
+        kwargs = {"method": method}
+        if json_body is not None:
+            kwargs["json"] = json_body
+        if params is not None:
+            kwargs["params"] = params
+        return client.connectapi(path, **kwargs)
+    raise RuntimeError(f"Unsupported Garmin adapter operation: {method} {path}")
+
+
+def list_garmin_workouts_paginated(adapter: Dict[str, Any], limit_per_page: int = 100, max_pages: int = 20) -> List[Dict[str, Any]]:
+    """Fetches the full Garmin Connect workout library across all pages."""
+    all_workouts: List[Dict[str, Any]] = []
+    start = 0
+    for _ in range(max_pages):
+        batch = _api_call(
+            adapter,
+            "/workout-service/workouts",
+            method="GET",
+            params={"start": start, "limit": limit_per_page},
+        )
+        if not batch or not isinstance(batch, list):
+            break
+        all_workouts.extend(batch)
+        if len(batch) < limit_per_page:
+            break
+        start += limit_per_page
+    return all_workouts
+
+
+def get_garmin_workout_detail(adapter: Dict[str, Any], workout_id: Any) -> Optional[Dict[str, Any]]:
+    try:
+        res = _api_call(adapter, f"/workout-service/workout/{workout_id}", method="GET")
+        return res if isinstance(res, dict) else None
+    except Exception:
+        return None
+
+
+def _match_workout_in_library(
+    adapter: Dict[str, Any],
+    library: List[Dict[str, Any]],
+    target_fingerprint: str,
+    target_norm_name: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Matches a workout in the Garmin library by structural fingerprint.
+    If a summary entry omits workoutSteps, fetches its detail ONLY when its name matches.
+    """
+    for w in library:
+        if not isinstance(w, dict):
+            continue
+        segs = w.get("workoutSegments")
+        if segs and isinstance(segs, list) and segs[0].get("workoutSteps"):
+            if compute_workout_fingerprint(w) == target_fingerprint:
+                return w
+        else:
+            w_name = re.sub(r"\s+", " ", str(w.get("workoutName") or "").strip().lower())
+            if w_name == target_norm_name and w.get("workoutId"):
+                detail = get_garmin_workout_detail(adapter, w["workoutId"])
+                if detail and compute_workout_fingerprint(detail) == target_fingerprint:
+                    return detail
+    return None
+
+
+def get_garmin_scheduled_workouts(
+    adapter: Dict[str, Any],
+    start_date: str,
+    end_date: str,
+) -> List[Dict[str, Any]]:
+    """
+    Queries Garmin Connect calendar for scheduled workouts in [start_date, end_date].
+    Returns list of {"workout_id": str, "schedule_id": Optional[str], "date": "YYYY-MM-DD"}.
+    """
+    d0 = datetime.strptime(str(start_date)[:10], "%Y-%m-%d").date()
+    d1 = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
+    if d1 < d0:
+        d0, d1 = d1, d0
+
+    client = adapter.get("client")
+    if adapter.get("kind") == "garminconnect" and hasattr(client, "get_scheduled_workouts"):
+        raw = client.get_scheduled_workouts(d0.isoformat(), d1.isoformat())
+        items = raw.get("calendarItems", raw) if isinstance(raw, dict) else raw
+        out: List[Dict[str, Any]] = []
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                wid = it.get("workoutId")
+                dt_str = str(it.get("date") or it.get("calendarDate") or "")[:10]
+                if wid and dt_str and d0.isoformat() <= dt_str <= d1.isoformat():
+                    out.append({
+                        "workout_id": str(wid),
+                        "schedule_id": str(it.get("id") or it.get("scheduleId") or "") or None,
+                        "date": dt_str,
+                    })
+        return out
+
+    # Monthly calendar endpoint (/calendar-service/year/{YYYY}/month/{M_zero_indexed})
+    months = []
+    cur = date(d0.year, d0.month, 1)
+    end_m = date(d1.year, d1.month, 1)
+    while cur <= end_m:
+        months.append((cur.year, cur.month))
+        if cur.month == 12:
+            cur = date(cur.year + 1, 1, 1)
+        else:
+            cur = date(cur.year, cur.month + 1, 1)
+
+    scheduled: List[Dict[str, Any]] = []
+    seen_sched = set()
+    for yr, mo in months:
+        cal = _api_call(adapter, f"/calendar-service/year/{yr}/month/{mo - 1}", method="GET")
+        items = cal.get("calendarItems", []) if isinstance(cal, dict) else (cal if isinstance(cal, list) else [])
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            item_type = str(it.get("itemType") or "").lower()
+            wid = it.get("workoutId")
+            if not wid or (item_type and item_type != "workout"):
+                continue
+            dt_str = str(it.get("date") or it.get("calendarDate") or "")[:10]
+            if dt_str and d0.isoformat() <= dt_str <= d1.isoformat():
+                sid = str(it.get("id") or it.get("scheduleId") or "") or None
+                dedup_k = (sid or "", str(wid), dt_str)
+                if dedup_k in seen_sched:
+                    continue
+                seen_sched.add(dedup_k)
+                scheduled.append({
+                    "workout_id": str(wid),
+                    "schedule_id": sid,
+                    "date": dt_str,
+                })
+    return scheduled
+
+
+def _find_scheduled_entry(
+    scheduled_items: List[Dict[str, Any]],
+    workout_id: Any,
+    target_date: str,
+) -> Optional[Dict[str, Any]]:
+    wid_str = str(workout_id)
+    d_str = str(target_date)[:10]
+    for it in scheduled_items:
+        if str(it.get("workout_id")) == wid_str and str(it.get("date"))[:10] == d_str:
+            return it
+    return None
+
+
+def _get_garmin_account_id() -> str:
+    try:
+        import database
+        acct = database.get_setting("garmin_email")
+        if acct:
+            return str(acct).strip().lower()
+    except Exception:
+        pass
+    return "default"
+
+
+def _is_complete_workout_payload(payload: Dict[str, Any]) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if not str(payload.get("workoutName") or "").strip():
+        return False
+    sp = payload.get("sportType")
+    if not isinstance(sp, dict) or not sp.get("sportTypeKey"):
+        return False
+    segs = payload.get("workoutSegments")
+    if not isinstance(segs, list) or not segs:
+        return False
+    steps = segs[0].get("workoutSteps") if isinstance(segs[0], dict) else None
+    return isinstance(steps, list) and len(steps) > 0
+
+
+GARMIN_LOCK_TTL_SEC = 30.0
+GARMIN_LOCK_RENEW_INTERVAL_SEC = 10.0
+GARMIN_HTTP_TIMEOUT_SEC = 12.0
+
+
+class _LockLeaseHeartbeat:
+    """Background daemon that periodically renews the distributed DB lock while an operation is active."""
+
+    def __init__(self, database_mod: Any, acct: str, sess: str, owner_id: str, fence_token: int, interval_sec: float):
+        self._db = database_mod
+        self._acct = acct
+        self._sess = sess
+        self._owner_id = owner_id
+        self._fence_token = fence_token
+        self._interval = max(0.02, float(interval_sec))
+        self._stop = threading.Event()
+        self.lease_lost = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            try:
+                ok = self._db.renew_garmin_sync_lock(self._acct, self._sess, self._owner_id, self._fence_token)
+            except Exception:
+                ok = False
+            if not ok:
+                self.lease_lost.set()
+                break
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
+def sync_workout_to_garmin_idempotent(
+    workout: Dict[str, Any],
+    target_date: Optional[str] = None,
+    schedule: bool = True,
+    library_cache: Optional[List[Dict[str, Any]]] = None,
+    calendar_cache: Optional[List[Dict[str, Any]]] = None,
+    garmin_account_id: Optional[str] = None,
+    reconcile_delay_sec: float = 0.4,
+    lock_ttl_sec: float = GARMIN_LOCK_TTL_SEC,
+    renew_interval_sec: float = GARMIN_LOCK_RENEW_INTERVAL_SEC,
+    owner_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Idempotent Garmin Connect workout template upload + calendar scheduling.
+    - Uses distributed DB lock (UUID owner + TTL + monotonic fence_token + lease renewal).
+    - Checks persistent garmin_workout_sync table + Garmin library before any POST.
+    - Checks Garmin calendar before any schedule POST.
+    - Aborts immediately before POST/PUT if the lock/fence_token is lost.
+    - Handles timeouts with 'unknown' -> wait & reconcile -> 'needs_review' without duplicate POSTs.
+    - Updates modified templates via full-document PUT when content_hash changes.
+    """
+    import uuid
+    import database
+
+    if os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1":
+        return {
+            "status": "readonly_blocked",
+            "upload_status": "failed",
+            "schedule_status": "failed",
+            "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
+        }
+
+    adapter = _get_active_write_adapter()
+    if not adapter:
+        return {
+            "status": "needs_garmin_login",
+            "upload_status": "failed",
+            "schedule_status": "failed",
+            "method": "garmin_oauth_required",
+            "message": "Para enviar sesiones automáticamente al reloj Garmin, vincula tu email y contraseña en Perfil → Garmin Connect (la clave GCDC_ es de solo lectura).",
+        }
+
+    payload = _build_garmin_connect_workout_json(workout)
+    sched_date = str(target_date or workout.get("fecha") or date.today().isoformat())[:10] if schedule else None
+    fingerprint = compute_workout_fingerprint(payload)
+    content_hash = compute_workout_content_hash(payload)
+    norm_name = re.sub(r"\s+", " ", str(payload.get("workoutName") or "").strip().lower())
+    acct = garmin_account_id or _get_garmin_account_id()
+    local_session_id = str(
+        workout.get("local_session_id")
+        or workout.get("id")
+        or (f"plan:{sched_date}:{fingerprint[:16]}" if sched_date else f"tpl:{fingerprint[:24]}")
+    )
+    attempt_owner = owner_id or uuid.uuid4().hex
+
+    lock = _get_session_sync_lock(f"{acct}:{local_session_id}")
+    with lock:
+        chk = database.acquire_garmin_sync_checking(
+            acct, local_session_id, fingerprint, content_hash,
+            scheduled_date=sched_date, owner_id=attempt_owner, lock_ttl_sec=lock_ttl_sec,
+        )
+        lock_owner = chk.get("owner_id") or attempt_owner
+        fence_token = int(chk.get("fence_token") or 0)
+        if not chk.get("acquired"):
+            rec = chk.get("record") or {}
             return {
-                "status": "error",
-                "method": "garmin_direct",
-                "message": f"Garmin Connect no devolvió workoutId al subir la sesión ({uploaded}).",
-            }
-        except Exception as e:
-            print(f"[Garmin] Direct workout upload failed: {e}")
-            return {
-                "status": "error",
-                "method": "garmin_direct",
-                "message": f"Error al subir/programar en Garmin Connect: {str(e)}",
+                "status": "in_progress",
+                "upload_status": rec.get("upload_status") or "checking",
+                "schedule_status": rec.get("schedule_status") or "pending",
+                "workout_id": rec.get("garmin_workout_id"),
+                "schedule_id": rec.get("garmin_schedule_id"),
+                "scheduled_date": sched_date,
+                "local_session_id": local_session_id,
+                "message": "Sincronización en curso para esta sesión.",
             }
 
+        heartbeat = _LockLeaseHeartbeat(
+            database, acct, local_session_id, lock_owner, fence_token, renew_interval_sec
+        )
+        heartbeat.start()
+        try:
+            return _sync_workout_locked(
+                database=database,
+                adapter=adapter,
+                payload=payload,
+                sched_date=sched_date,
+                schedule=schedule,
+                fingerprint=fingerprint,
+                content_hash=content_hash,
+                norm_name=norm_name,
+                acct=acct,
+                local_session_id=local_session_id,
+                rec=chk.get("record") or {},
+                library_cache=library_cache,
+                calendar_cache=calendar_cache,
+                reconcile_delay_sec=reconcile_delay_sec,
+                lock_owner=lock_owner,
+                fence_token=fence_token,
+                lease_lost_event=heartbeat.lease_lost,
+            )
+        except database.GarminLockLostError as lock_err:
+            return {
+                "status": "lock_lost",
+                "upload_status": "failed",
+                "schedule_status": "failed",
+                "local_session_id": local_session_id,
+                "scheduled_date": sched_date,
+                "message": f"Bloqueo distribuido perdido durante la sincronización: {lock_err}",
+            }
+        finally:
+            heartbeat.stop()
+            database.release_garmin_sync_lock(acct, local_session_id, lock_owner, fence_token=fence_token)
+
+
+def _sync_workout_locked(
+    *,
+    database: Any,
+    adapter: Dict[str, Any],
+    payload: Dict[str, Any],
+    sched_date: Optional[str],
+    schedule: bool,
+    fingerprint: str,
+    content_hash: str,
+    norm_name: str,
+    acct: str,
+    local_session_id: str,
+    rec: Dict[str, Any],
+    library_cache: Optional[List[Dict[str, Any]]],
+    calendar_cache: Optional[List[Dict[str, Any]]],
+    reconcile_delay_sec: float = 0.4,
+    lock_owner: str = "",
+    fence_token: int = 0,
+    lease_lost_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
+        def _ensure_lock_alive() -> bool:
+            if lease_lost_event is not None and lease_lost_event.is_set():
+                return False
+            if lock_owner and fence_token:
+                return database.renew_garmin_sync_lock(acct, local_session_id, lock_owner, fence_token)
+            return True
+
+        def _fenced_upsert(**kwargs: Any) -> Dict[str, Any]:
+            if lock_owner and fence_token:
+                kwargs["expected_owner_id"] = lock_owner
+                kwargs["expected_fence_token"] = fence_token
+            return database.upsert_garmin_workout_sync(
+                acct, local_session_id, fingerprint, content_hash, **kwargs
+            )
+
+        workout_id = rec.get("garmin_workout_id")
+        upload_status = rec.get("upload_status") or "pending"
+        schedule_id = rec.get("garmin_schedule_id")
+        schedule_status = rec.get("schedule_status") or "pending"
+
+        # ------------------------------------------------------------------
+        # PHASE B: WORKOUT TEMPLATE RESOLUTION (LIBRARY CHECK / UPLOAD / PUT)
+        # ------------------------------------------------------------------
+        try:
+            if library_cache is None:
+                library = list_garmin_workouts_paginated(adapter)
+            else:
+                library = library_cache
+        except Exception as lib_err:
+            err_kind = "auth_error" if _is_auth_error(lib_err) else "fetch_error"
+            database.upsert_garmin_workout_sync(
+                acct, local_session_id, fingerprint, content_hash,
+                garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                scheduled_date=sched_date,
+                upload_status="failed" if not workout_id else upload_status,
+                schedule_status=schedule_status,
+                last_error=str(lib_err),
+            )
+            return {
+                "status": "error",
+                "error_type": err_kind,
+                "upload_status": "failed" if not workout_id else upload_status,
+                "schedule_status": schedule_status,
+                "local_session_id": local_session_id,
+                "message": f"Error consultando biblioteca Garmin: {lib_err}",
+            }
+
+        # Case B1: Previous POST timed out ('unknown') -> verify in library, NEVER re-POST blindly
+        if upload_status == "unknown":
+            found = _match_workout_in_library(adapter, library, fingerprint, norm_name)
+            if found and found.get("workoutId"):
+                workout_id = str(found["workoutId"])
+                upload_status = "uploaded"
+                database.upsert_garmin_workout_sync(
+                    acct, local_session_id, fingerprint, content_hash,
+                    garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                    scheduled_date=sched_date, upload_status=upload_status,
+                    schedule_status=schedule_status, synced=True,
+                )
+            else:
+                database.upsert_garmin_workout_sync(
+                    acct, local_session_id, fingerprint, content_hash,
+                    garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                    scheduled_date=sched_date, upload_status="needs_review",
+                    schedule_status=schedule_status,
+                    last_error="Timeout previo sin confirmación en biblioteca Garmin.",
+                )
+                return {
+                    "status": "needs_review",
+                    "upload_status": "needs_review",
+                    "schedule_status": schedule_status,
+                    "local_session_id": local_session_id,
+                    "message": "La subida previa quedó sin confirmar y no aparece en Garmin; requiere revisión.",
+                }
+
+        # Case B2: Already linked to a Garmin workout_id
+        elif workout_id and upload_status in ("uploaded", "already_exists", "updated"):
+            if rec.get("content_hash") == content_hash:
+                upload_status = "already_exists"
+            else:
+                # Modified session -> update existing template via full-document PUT (do not delete & recreate)
+                if not _is_complete_workout_payload(payload):
+                    database.upsert_garmin_workout_sync(
+                        acct, local_session_id, fingerprint, content_hash,
+                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                        scheduled_date=sched_date, upload_status="needs_review",
+                        schedule_status=schedule_status,
+                        last_error="Documento incompleto: PUT bloqueado para evitar pérdida de pasos.",
+                    )
+                    return {
+                        "status": "needs_review",
+                        "upload_status": "needs_review",
+                        "schedule_status": schedule_status,
+                        "workout_id": workout_id,
+                        "local_session_id": local_session_id,
+                        "message": "Documento incompleto para actualización PUT; marcado para revisión.",
+                    }
+                if not _ensure_lock_alive():
+                    return {
+                        "status": "lock_lost",
+                        "upload_status": "failed",
+                        "schedule_status": schedule_status,
+                        "workout_id": workout_id,
+                        "local_session_id": local_session_id,
+                        "message": "Bloqueo perdido antes de actualizar plantilla PUT; operación abortada.",
+                    }
+                try:
+                    put_payload = dict(payload)
+                    put_payload["workoutId"] = int(workout_id) if str(workout_id).isdigit() else workout_id
+                    _api_call(adapter, f"/workout-service/workout/{workout_id}", method="PUT", json_body=put_payload)
+                    upload_status = "updated"
+                    _fenced_upsert(
+                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                        scheduled_date=sched_date, upload_status=upload_status,
+                        schedule_status=schedule_status, synced=True,
+                    )
+                except database.GarminLockLostError:
+                    raise
+                except Exception as put_err:
+                    database.upsert_garmin_workout_sync(
+                        acct, local_session_id, fingerprint, content_hash,
+                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                        scheduled_date=sched_date, upload_status="needs_review",
+                        schedule_status=schedule_status, last_error=f"PUT update failed: {put_err}",
+                    )
+                    return {
+                        "status": "needs_review",
+                        "upload_status": "needs_review",
+                        "schedule_status": schedule_status,
+                        "workout_id": workout_id,
+                        "local_session_id": local_session_id,
+                        "message": f"No se pudo actualizar de forma segura la plantilla {workout_id}; pendiente de revisión.",
+                    }
+
+        # Case B3: Not yet linked -> check Garmin library by structural fingerprint first
+        else:
+            found = _match_workout_in_library(adapter, library, fingerprint, norm_name)
+            if not found:
+                # Also check if another local session already synced this exact template fingerprint
+                prior_fp = database.find_garmin_workout_by_fingerprint(acct, fingerprint)
+                if prior_fp and prior_fp.get("garmin_workout_id"):
+                    # Verify it still exists in Garmin library
+                    pid = str(prior_fp["garmin_workout_id"])
+                    if any(str(w.get("workoutId")) == pid for w in library if isinstance(w, dict)):
+                        found = {"workoutId": pid}
+
+            if found and found.get("workoutId"):
+                workout_id = str(found["workoutId"])
+                upload_status = "already_exists"
+                database.upsert_garmin_workout_sync(
+                    acct, local_session_id, fingerprint, content_hash,
+                    garmin_workout_id=workout_id, scheduled_date=sched_date,
+                    upload_status=upload_status, schedule_status=schedule_status, synced=True,
+                )
+            else:
+                # Create new template via POST — verify lock & fence_token immediately before POST
+                if not _ensure_lock_alive():
+                    return {
+                        "status": "lock_lost",
+                        "upload_status": "failed",
+                        "schedule_status": schedule_status,
+                        "local_session_id": local_session_id,
+                        "message": "Bloqueo perdido antes de crear plantilla POST; operación abortada.",
+                    }
+                # Write-ahead 'unknown' intent before external POST: if this instance crashes mid-flight,
+                # the next instance will reconcile via GET library instead of blindly sending a second POST.
+                _fenced_upsert(
+                    scheduled_date=sched_date,
+                    upload_status="unknown",
+                    schedule_status=schedule_status,
+                )
+                try:
+                    uploaded = _api_call(adapter, "/workout-service/workout", method="POST", json_body=payload)
+                    wid = uploaded.get("workoutId") if isinstance(uploaded, dict) else None
+                    if not wid:
+                        _fenced_upsert(
+                            scheduled_date=sched_date, upload_status="failed",
+                            schedule_status=schedule_status,
+                            last_error=f"Garmin no devolvió workoutId ({uploaded})",
+                        )
+                        return {
+                            "status": "error",
+                            "upload_status": "failed",
+                            "schedule_status": schedule_status,
+                            "local_session_id": local_session_id,
+                            "message": f"Garmin Connect no devolvió workoutId al subir la sesión ({uploaded}).",
+                        }
+                    workout_id = str(wid)
+                    upload_status = "uploaded"
+                    if library_cache is not None:
+                        cached_entry = dict(payload)
+                        cached_entry["workoutId"] = wid
+                        library_cache.append(cached_entry)
+                    _fenced_upsert(
+                        garmin_workout_id=workout_id, scheduled_date=sched_date,
+                        upload_status=upload_status, schedule_status=schedule_status, synced=True,
+                    )
+                except database.GarminLockLostError:
+                    raise
+                except Exception as post_err:
+                    if _is_timeout_or_ambiguous_error(post_err):
+                        database.upsert_garmin_workout_sync(
+                            acct, local_session_id, fingerprint, content_hash,
+                            scheduled_date=sched_date, upload_status="unknown",
+                            schedule_status=schedule_status, last_error=str(post_err),
+                        )
+                        # Wait briefly for eventual consistency & re-query library without repeating POST
+                        if reconcile_delay_sec > 0:
+                            time.sleep(reconcile_delay_sec)
+                        try:
+                            refreshed_lib = list_garmin_workouts_paginated(adapter)
+                            recovered = _match_workout_in_library(adapter, refreshed_lib, fingerprint, norm_name)
+                        except Exception:
+                            recovered = None
+                        if recovered and recovered.get("workoutId"):
+                            workout_id = str(recovered["workoutId"])
+                            upload_status = "uploaded"
+                            database.upsert_garmin_workout_sync(
+                                acct, local_session_id, fingerprint, content_hash,
+                                garmin_workout_id=workout_id, scheduled_date=sched_date,
+                                upload_status=upload_status, schedule_status=schedule_status, synced=True,
+                            )
+                        else:
+                            # Keep 'unknown' on first unconfirmed timeout so next reconciliation can confirm without POST
+                            return {
+                                "status": "unknown",
+                                "upload_status": "unknown",
+                                "schedule_status": schedule_status,
+                                "local_session_id": local_session_id,
+                                "message": "Timeout al subir el entrenamiento; estado 'unknown' para reconciliar sin repetir POST.",
+                            }
+                    else:
+                        err_kind = "auth_error" if _is_auth_error(post_err) else "upload_error"
+                        database.upsert_garmin_workout_sync(
+                            acct, local_session_id, fingerprint, content_hash,
+                            scheduled_date=sched_date, upload_status="failed",
+                            schedule_status=schedule_status, last_error=str(post_err),
+                        )
+                        return {
+                            "status": "error",
+                            "error_type": err_kind,
+                            "upload_status": "failed",
+                            "schedule_status": schedule_status,
+                            "local_session_id": local_session_id,
+                            "message": f"Error al subir entrenamiento a Garmin Connect: {post_err}",
+                        }
+
+        # ------------------------------------------------------------------
+        # PHASE C: CALENDAR SCHEDULING (CHECK CALENDAR BEFORE POST)
+        # ------------------------------------------------------------------
+        if not schedule or not sched_date or not workout_id:
+            return {
+                "status": "sent",
+                "method": "garmin_direct",
+                "workout_id": workout_id,
+                "upload_status": upload_status,
+                "schedule_status": "pending",
+                "local_session_id": local_session_id,
+                "message": "Plantilla sincronizada en Garmin Connect.",
+            }
+
+        try:
+            cal_items = (
+                calendar_cache
+                if calendar_cache is not None
+                else get_garmin_scheduled_workouts(adapter, sched_date, sched_date)
+            )
+        except Exception as cal_err:
+            err_kind = "auth_error" if _is_auth_error(cal_err) else "calendar_fetch_error"
+            database.upsert_garmin_workout_sync(
+                acct, local_session_id, fingerprint, content_hash,
+                garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                scheduled_date=sched_date, upload_status=upload_status,
+                schedule_status="failed", last_error=str(cal_err),
+            )
+            return {
+                "status": "error",
+                "error_type": err_kind,
+                "workout_id": workout_id,
+                "upload_status": upload_status,
+                "schedule_status": "failed",
+                "scheduled_date": sched_date,
+                "local_session_id": local_session_id,
+                "message": f"Error consultando calendario Garmin: {cal_err}",
+            }
+
+        existing_sched = _find_scheduled_entry(cal_items, workout_id, sched_date)
+        if existing_sched:
+            schedule_id = existing_sched.get("schedule_id") or schedule_id
+            schedule_status = "already_scheduled"
+            database.upsert_garmin_workout_sync(
+                acct, local_session_id, fingerprint, content_hash,
+                garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                scheduled_date=sched_date, upload_status=upload_status,
+                schedule_status=schedule_status, synced=True,
+            )
+            return {
+                "status": "already_scheduled",
+                "method": "garmin_direct",
+                "workout_id": workout_id,
+                "schedule_id": schedule_id,
+                "scheduled_date": sched_date,
+                "upload_status": upload_status,
+                "schedule_status": schedule_status,
+                "local_session_id": local_session_id,
+                "message": f"Sesión ya programada en Garmin Connect ({sched_date}).",
+            }
+
+        if schedule_status == "unknown":
+            database.upsert_garmin_workout_sync(
+                acct, local_session_id, fingerprint, content_hash,
+                garmin_workout_id=workout_id, scheduled_date=sched_date,
+                upload_status=upload_status, schedule_status="needs_review",
+                last_error="Timeout previo en programación sin confirmación en calendario.",
+            )
+            return {
+                "status": "needs_review",
+                "workout_id": workout_id,
+                "scheduled_date": sched_date,
+                "upload_status": upload_status,
+                "schedule_status": "needs_review",
+                "local_session_id": local_session_id,
+                "message": "La programación previa quedó sin confirmar y no figura en el calendario Garmin.",
+            }
+
+        # Schedule on Garmin calendar via POST — verify lock & fence_token immediately before POST
+        if not _ensure_lock_alive():
+            return {
+                "status": "lock_lost",
+                "workout_id": workout_id,
+                "scheduled_date": sched_date,
+                "upload_status": upload_status,
+                "schedule_status": "failed",
+                "local_session_id": local_session_id,
+                "message": "Bloqueo perdido antes de programar en calendario; operación abortada.",
+            }
+        # Write-ahead 'unknown' intent before external schedule POST
+        _fenced_upsert(
+            garmin_workout_id=workout_id,
+            scheduled_date=sched_date,
+            upload_status=upload_status,
+            schedule_status="unknown",
+        )
+        try:
+            sched_resp = _api_call(
+                adapter,
+                f"/workout-service/schedule/{workout_id}",
+                method="POST",
+                json_body={"date": sched_date},
+            )
+            if isinstance(sched_resp, dict):
+                schedule_id = str(sched_resp.get("workoutScheduleId") or sched_resp.get("id") or "") or schedule_id
+            schedule_status = "scheduled"
+            if calendar_cache is not None:
+                calendar_cache.append({"workout_id": workout_id, "schedule_id": schedule_id, "date": sched_date})
+            _fenced_upsert(
+                garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                scheduled_date=sched_date, upload_status=upload_status,
+                schedule_status=schedule_status, synced=True,
+            )
+            return {
+                "status": "sent",
+                "method": "garmin_direct",
+                "workout_id": workout_id,
+                "schedule_id": schedule_id,
+                "scheduled_date": sched_date,
+                "upload_status": upload_status,
+                "schedule_status": schedule_status,
+                "local_session_id": local_session_id,
+                "message": f"¡Entrenamiento enviado y programado en tu reloj Garmin ({sched_date})!",
+            }
+        except database.GarminLockLostError:
+            raise
+        except Exception as sched_err:
+            if _is_timeout_or_ambiguous_error(sched_err):
+                database.upsert_garmin_workout_sync(
+                    acct, local_session_id, fingerprint, content_hash,
+                    garmin_workout_id=workout_id, scheduled_date=sched_date,
+                    upload_status=upload_status, schedule_status="unknown",
+                    last_error=str(sched_err),
+                )
+                if reconcile_delay_sec > 0:
+                    time.sleep(reconcile_delay_sec)
+                try:
+                    refreshed_cal = get_garmin_scheduled_workouts(adapter, sched_date, sched_date)
+                    rec_sched = _find_scheduled_entry(refreshed_cal, workout_id, sched_date)
+                except Exception:
+                    rec_sched = None
+                if rec_sched:
+                    schedule_id = rec_sched.get("schedule_id") or schedule_id
+                    schedule_status = "scheduled"
+                    database.upsert_garmin_workout_sync(
+                        acct, local_session_id, fingerprint, content_hash,
+                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                        scheduled_date=sched_date, upload_status=upload_status,
+                        schedule_status=schedule_status, synced=True,
+                    )
+                    return {
+                        "status": "sent",
+                        "method": "garmin_direct",
+                        "workout_id": workout_id,
+                        "schedule_id": schedule_id,
+                        "scheduled_date": sched_date,
+                        "upload_status": upload_status,
+                        "schedule_status": schedule_status,
+                        "local_session_id": local_session_id,
+                        "message": f"Programación confirmada en el calendario Garmin ({sched_date}).",
+                    }
+                return {
+                    "status": "unknown",
+                    "workout_id": workout_id,
+                    "scheduled_date": sched_date,
+                    "upload_status": upload_status,
+                    "schedule_status": "unknown",
+                    "local_session_id": local_session_id,
+                    "message": "Timeout al programar en calendario; estado 'unknown' para reconciliar sin repetir POST.",
+                }
+            else:
+                database.upsert_garmin_workout_sync(
+                    acct, local_session_id, fingerprint, content_hash,
+                    garmin_workout_id=workout_id, scheduled_date=sched_date,
+                    upload_status=upload_status, schedule_status="failed",
+                    last_error=str(sched_err),
+                )
+                return {
+                    "status": "error",
+                    "error_type": "auth_error" if _is_auth_error(sched_err) else "schedule_error",
+                    "workout_id": workout_id,
+                    "scheduled_date": sched_date,
+                    "upload_status": upload_status,
+                    "schedule_status": "failed",
+                    "local_session_id": local_session_id,
+                    "message": f"Error al programar en el calendario Garmin: {sched_err}",
+                }
+
+
+def send_workout_to_garmin_watch(workout: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Idempotently uploads and schedules a workout in Garmin Connect.
+    """
+    return sync_workout_to_garmin_idempotent(workout, schedule=True)
+
+
+def audit_garmin_duplicates_readonly(
+    adapter: Optional[Dict[str, Any]] = None,
+    local_syncs: Optional[List[Dict[str, Any]]] = None,
+    days_window: int = 30,
+) -> Dict[str, Any]:
+    """
+    Read-only audit of Garmin Connect workout library and calendar.
+    Never modifies, deletes, or posts anything.
+    """
+    import database
+
+    act_adapter = adapter or _get_active_write_adapter()
+    if not act_adapter:
+        return {"status": "needs_garmin_login", "duplicate_templates": [], "duplicate_schedules": [], "unmatched_templates": [], "unmatched_schedules": []}
+
+    library = list_garmin_workouts_paginated(act_adapter)
+    # Garmin's /workout-service/workouts list omits workoutSegments; fetch full details for accurate hashing
+    if any(isinstance(w, dict) and not w.get("workoutSegments") and w.get("workoutId") for w in library):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_detail_ro(w: Dict[str, Any]) -> Dict[str, Any]:
+            if isinstance(w, dict) and not w.get("workoutSegments") and w.get("workoutId"):
+                det = get_garmin_workout_detail(act_adapter, w["workoutId"])
+                if isinstance(det, dict):
+                    return det
+            return w
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            library = list(pool.map(_fetch_detail_ro, library))
+    today = date.today()
+    start_d = (today - timedelta(days=days_window)).isoformat()
+    end_d = (today + timedelta(days=days_window)).isoformat()
+    cal_items = get_garmin_scheduled_workouts(act_adapter, start_d, end_d)
+
+    if local_syncs is None:
+        local_syncs = database.list_garmin_workout_syncs(_get_garmin_account_id())
+
+    local_wids = {str(r.get("garmin_workout_id")) for r in local_syncs if r.get("garmin_workout_id")}
+    local_sched_keys = {
+        (str(r.get("garmin_workout_id")), str(r.get("scheduled_date"))[:10])
+        for r in local_syncs
+        if r.get("garmin_workout_id") and r.get("scheduled_date")
+    }
+
+    by_fp: Dict[str, List[Dict[str, Any]]] = {}
+    garmin_by_wid: Dict[str, Dict[str, Any]] = {}
+    unmatched_templates = []
+    for w in library:
+        if not isinstance(w, dict):
+            continue
+        wid = str(w.get("workoutId") or "")
+        fp = compute_workout_fingerprint(w)
+        ch = compute_workout_content_hash(w)
+        if wid:
+            garmin_by_wid[wid] = {"workout_id": wid, "name": w.get("workoutName"), "fingerprint": fp, "content_hash": ch}
+        by_fp.setdefault(fp, []).append({"workout_id": wid, "name": w.get("workoutName")})
+        if wid and wid not in local_wids:
+            unmatched_templates.append({"workout_id": wid, "name": w.get("workoutName"), "fingerprint": fp})
+
+    duplicate_templates = [
+        {"fingerprint": fp, "count": len(items), "workouts": items}
+        for fp, items in by_fp.items()
+        if len(items) > 1
+    ]
+
+    local_without_garmin = []
+    hash_mismatches = []
+    for r in local_syncs:
+        wid = str(r.get("garmin_workout_id") or "")
+        if not wid or wid not in garmin_by_wid:
+            local_without_garmin.append({
+                "local_session_id": r.get("local_session_id"),
+                "garmin_workout_id": wid or None,
+                "upload_status": r.get("upload_status"),
+                "schedule_status": r.get("schedule_status"),
+                "scheduled_date": r.get("scheduled_date"),
+            })
+        elif r.get("content_hash") and garmin_by_wid[wid]["content_hash"] != r.get("content_hash"):
+            hash_mismatches.append({
+                "local_session_id": r.get("local_session_id"),
+                "garmin_workout_id": wid,
+                "local_hash": r.get("content_hash"),
+                "garmin_hash": garmin_by_wid[wid]["content_hash"],
+            })
+
+    by_sched: Dict[tuple, List[Dict[str, Any]]] = {}
+    unmatched_schedules = []
+    for it in cal_items:
+        key = (str(it.get("workout_id")), str(it.get("date"))[:10])
+        by_sched.setdefault(key, []).append(it)
+        if key not in local_sched_keys:
+            unmatched_schedules.append(it)
+
+    duplicate_schedules = [
+        {"workout_id": k[0], "date": k[1], "count": len(items), "entries": items}
+        for k, items in by_sched.items()
+        if len(items) > 1
+    ]
+
     return {
-        "status": "needs_garmin_login",
-        "method": "garmin_oauth_required",
-        "message": "Para enviar sesiones automáticamente al reloj Garmin, vincula tu email y contraseña en Perfil → Garmin Connect (la clave GCDC_ es de solo lectura).",
+        "status": "ok",
+        "generated_at": datetime.utcnow().isoformat(),
+        "total_garmin_templates": len(library),
+        "total_garmin_schedules": len(cal_items),
+        "total_local_records": len(local_syncs),
+        "duplicate_templates": duplicate_templates,
+        "duplicate_schedules": duplicate_schedules,
+        "unmatched_templates": unmatched_templates,
+        "unmatched_schedules": unmatched_schedules,
+        "local_without_garmin": local_without_garmin,
+        "hash_mismatches": hash_mismatches,
     }
 
 

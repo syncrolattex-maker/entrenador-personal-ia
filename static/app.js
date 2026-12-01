@@ -2721,7 +2721,18 @@ async function syncWeeklyPlanToGarmin() {
     const res = await fetch("/api/training/sync-garmin-calendar", { method: "POST" });
     const data = await res.json();
     if (data.plan) renderWeeklyPlan(data.plan);
-    showSuccessBanner(data.message || "Sincronización completada.");
+    const sm = data.sync_summary;
+    if (sm && typeof sm.checked_count === "number") {
+      showSuccessBanner(
+        `📅 Garmin: ${sm.checked_count} comprobados · ${sm.already_exists_count} existentes · ` +
+        `${sm.uploaded_count} nuevos · ${sm.already_scheduled_count} ya programados · ` +
+        `${sm.scheduled_new_count} nuevas prog.` +
+        (sm.needs_review_count ? ` · ⚠️ ${sm.needs_review_count} revisión` : "") +
+        (sm.errors_count ? ` · ❌ ${sm.errors_count} errores` : "")
+      );
+    } else {
+      showSuccessBanner(data.message || "⚠️ No se pudo comprobar el estado en Garmin Connect.");
+    }
   } catch (e) {
     showSuccessBanner("❌ Error conectando con Garmin Connect.");
   } finally {
@@ -3604,7 +3615,9 @@ async function syncGarminNow() {
       return;
     }
     const data = await res.json();
-    showSuccessBanner(`✅ Sincronizadas ${data.activities_count} actividades y telemetría de Garmin.`);
+    const newActs = Number(data.inserted_garmin || 0);
+    const existingActs = Number(data.already_existing_garmin || 0);
+    showSuccessBanner(`✅ Garmin: ${newActs} actividades nuevas · ${existingActs} ya existentes (telemetría actualizada).`);
     _summitLoadedOnce = false;
     await Promise.all([
       loadDashboardSummary(true),
@@ -3629,13 +3642,17 @@ async function sendWorkoutToGarminWatch() {
       body: JSON.stringify(state.currentWorkout)
     });
     const data = await res.json();
-    if (data.status === "sent") {
+    if (data.status === "sent" || data.status === "already_scheduled") {
       state.currentWorkout.enviado_al_reloj = true;
       showSuccessBanner(`⌚ ${data.message}`);
       renderWorkout(state.currentWorkout);
-    } else {
+    } else if (data.status === "needs_review") {
+      showSuccessBanner(`⚠️ ${data.message}`);
+    } else if (data.status === "needs_garmin_login") {
       showSuccessBanner(`🔐 ${data.message}`);
       switchTab("tab-profile");
+    } else {
+      showSuccessBanner(`⚠️ ${data.message || "Error sincronizando con Garmin Connect."}`);
     }
   } catch (e) {
     showSuccessBanner("⚠️ Error enviando el entrenamiento a Garmin Connect.");

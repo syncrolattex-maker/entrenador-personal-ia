@@ -2113,10 +2113,13 @@ async def garmin_sync(backfill: bool = False, max_batches: int = 4):
     invalidate_dashboard_cache()
     ai_coach.invalidate_ai_cache()
 
+    already_existing_garmin = max(0, len(activities) - inserted_garmin)
+
     return {
         "status": "ok",
         "activities_count": len(activities),
         "inserted_garmin": inserted_garmin,
+        "already_existing_garmin": already_existing_garmin,
         "inserted_strava": inserted_strava,
         "backfill": backfill,
         "wellness": wellness,
@@ -2686,39 +2689,126 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
     return plan
 
 
-def _sync_weekly_plan_to_garmin_calendar(plan: dict) -> dict:
-    """Programa automáticamente en el calendario de Garmin Connect las sesiones pendientes de la semana."""
+def _sync_weekly_plan_sessions(plan: dict) -> dict:
+    """
+    Sincroniza de forma idempotente las sesiones del plan semanal con Garmin Connect:
+    1. Consulta la biblioteca y el calendario de Garmin una sola vez por lote.
+    2. Reutiliza plantillas existentes (por fingerprint) y sesiones ya programadas.
+    3. Devuelve el plan actualizado y un resumen detallado de operaciones reales.
+    """
+    summary = {
+        "checked_count": 0,
+        "already_exists_count": 0,
+        "uploaded_count": 0,
+        "updated_count": 0,
+        "already_scheduled_count": 0,
+        "scheduled_new_count": 0,
+        "needs_review_count": 0,
+        "errors_count": 0,
+        "errors": [],
+        "sessions": [],
+    }
     write_ready = garmin_client.has_garmin_write_session()
     plan["garmin_write_ready"] = write_ready
-    if not write_ready:
-        return plan
+    if not write_ready or os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1":
+        return {"plan": plan, "summary": summary, "needs_login": not write_ready}
 
     dias = plan.get("dias") or []
+    pending_days = [
+        d for d in dias
+        if d.get("tipo") != "Descanso" and not d.get("cancelado") and not d.get("completado")
+    ]
+    if not pending_days:
+        return {"plan": plan, "summary": summary, "needs_login": False}
+
+    adapter = garmin_client._get_active_write_adapter()
+    if not adapter:
+        return {"plan": plan, "summary": summary, "needs_login": True}
+
+    dates = [str(d.get("fecha") or "")[:10] for d in pending_days if d.get("fecha")]
+    try:
+        library_cache = garmin_client.list_garmin_workouts_paginated(adapter)
+        calendar_cache = (
+            garmin_client.get_garmin_scheduled_workouts(adapter, min(dates), max(dates))
+            if dates else []
+        )
+    except Exception as fetch_err:
+        summary["errors_count"] = 1
+        summary["errors"].append(f"No se pudo consultar Garmin Connect: {fetch_err}")
+        return {"plan": plan, "summary": summary, "needs_login": False}
+
     changed = False
-    for d in dias:
-        if d.get("tipo") == "Descanso" or d.get("cancelado") or d.get("completado") or d.get("garmin_workout_id"):
-            continue
+    for d in pending_days:
+        summary["checked_count"] += 1
+        f_str = str(d.get("fecha") or "")[:10]
         w_payload = {
+            "local_session_id": d.get("local_session_id") or f"weekly:{f_str}:{d.get('tipo')}",
             "tipo_sesion": d.get("tipo"),
-            "fecha": d.get("fecha"),
+            "fecha": f_str,
             "titulo": d.get("titulo"),
             "phases": d.get("phases", []),
             "ejercicios": d.get("ejercicios", []),
         }
         try:
-            res = garmin_client.send_workout_to_garmin_watch(w_payload)
-            if isinstance(res, dict) and res.get("status") == "sent" and res.get("workout_id"):
+            res = garmin_client.sync_workout_to_garmin_idempotent(
+                w_payload,
+                target_date=f_str,
+                schedule=True,
+                library_cache=library_cache,
+                calendar_cache=calendar_cache,
+            )
+            up_st = res.get("upload_status")
+            sc_st = res.get("schedule_status")
+            if up_st == "already_exists":
+                summary["already_exists_count"] += 1
+            elif up_st == "uploaded":
+                summary["uploaded_count"] += 1
+            elif up_st == "updated":
+                summary["updated_count"] += 1
+
+            if sc_st == "already_scheduled":
+                summary["already_scheduled_count"] += 1
+            elif sc_st == "scheduled":
+                summary["scheduled_new_count"] += 1
+
+            if res.get("status") == "needs_review" or up_st == "needs_review" or sc_st == "needs_review":
+                summary["needs_review_count"] += 1
+            elif res.get("status") == "error":
+                summary["errors_count"] += 1
+                summary["errors"].append(f"{d.get('dia')} ({f_str}): {res.get('message', 'Error desconocido')}")
+
+            if res.get("workout_id"):
+                if d.get("garmin_workout_id") != res["workout_id"]:
+                    changed = True
                 d["garmin_workout_id"] = res["workout_id"]
+            if res.get("schedule_id"):
+                d["garmin_schedule_id"] = res["schedule_id"]
+            if sc_st in ("scheduled", "already_scheduled"):
+                if not d.get("garmin_scheduled"):
+                    changed = True
                 d["garmin_scheduled"] = True
-                changed = True
-            elif isinstance(res, dict) and res.get("status") == "needs_garmin_login":
-                break
+            d["garmin_upload_status"] = up_st
+            d["garmin_schedule_status"] = sc_st
+
+            summary["sessions"].append({
+                "fecha": f_str,
+                "titulo": d.get("titulo"),
+                "workout_id": res.get("workout_id"),
+                "upload_status": up_st,
+                "schedule_status": sc_st,
+            })
         except Exception as e:
-            print(f"[Garmin] Auto-schedule weekly day {d.get('fecha')} error: {e}")
+            summary["errors_count"] += 1
+            summary["errors"].append(f"{d.get('dia')} ({f_str}): {e}")
 
     if changed:
         database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
-    return plan
+    return {"plan": plan, "summary": summary, "needs_login": False}
+
+
+def _sync_weekly_plan_to_garmin_calendar(plan: dict) -> dict:
+    """Programa automáticamente de forma idempotente en Garmin Connect las sesiones pendientes de la semana."""
+    return _sync_weekly_plan_sessions(plan)["plan"]
 
 
 def _get_or_create_locked_weekly_plan(history: List[dict], carrera_obj: Optional[dict], force_rebuild: bool = False) -> dict:
@@ -2815,45 +2905,61 @@ async def post_sync_weekly_to_garmin():
             "status": "needs_garmin_login",
             "message": "Para programar automáticamente en el calendario de Garmin Connect, vincula tu email y contraseña en Perfil → Garmin Connect (la clave GCDC_ es solo lectura).",
             "scheduled_count": 0,
+            "sync_summary": {
+                "checked_count": 0,
+                "already_exists_count": 0,
+                "uploaded_count": 0,
+                "updated_count": 0,
+                "already_scheduled_count": 0,
+                "scheduled_new_count": 0,
+                "needs_review_count": 0,
+                "errors_count": 0,
+            },
         }
     state_data = _load_plan_state()
     history = await get_intervals_history()
-    plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
+    # Load/build plan without auto-syncing twice; run batch idempotent sync once
+    from datetime import date, timedelta
+    today = date.today()
+    monday_str = (today - timedelta(days=today.weekday())).isoformat()
+    raw_locked = database.get_setting("locked_weekly_plan")
+    plan = None
+    if raw_locked:
+        try:
+            lp = json.loads(raw_locked)
+            if lp.get("semana_inicio") == monday_str and len(lp.get("dias", [])) == 7:
+                plan = _refresh_locked_plan_progress(lp, history)
+        except Exception:
+            plan = None
+    if plan is None:
+        plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
+        database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
 
-    errors = []
-    scheduled_count = 0
-    for d in plan.get("dias", []):
-        if d.get("tipo") == "Descanso" or d.get("cancelado") or d.get("completado"):
-            continue
-        if d.get("garmin_workout_id"):
-            scheduled_count += 1
-            continue
-        w_payload = {
-            "tipo_sesion": d.get("tipo"),
-            "fecha": d.get("fecha"),
-            "titulo": d.get("titulo"),
-            "phases": d.get("phases", []),
-            "ejercicios": d.get("ejercicios", []),
-        }
-        res = garmin_client.send_workout_to_garmin_watch(w_payload)
-        if isinstance(res, dict) and res.get("status") == "sent" and res.get("workout_id"):
-            d["garmin_workout_id"] = res["workout_id"]
-            d["garmin_scheduled"] = True
-            scheduled_count += 1
-        else:
-            errors.append(f"{d.get('dia')} ({d.get('fecha')}): {res.get('message', 'Error desconocido')}")
+    result = _sync_weekly_plan_sessions(plan)
+    plan = result["plan"]
+    sm = result["summary"]
+    errors = sm["errors"]
+    scheduled_count = sm["already_scheduled_count"] + sm["scheduled_new_count"]
 
-    database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
+    summary_msg = (
+        f"Comprobados: {sm['checked_count']} · "
+        f"Ya existentes: {sm['already_exists_count']} · "
+        f"Nuevos subidos: {sm['uploaded_count']} · "
+        f"Ya programados: {sm['already_scheduled_count']} · "
+        f"Nuevas programaciones: {sm['scheduled_new_count']}"
+    )
+    if sm["needs_review_count"] > 0:
+        summary_msg += f" · Pendientes revisión: {sm['needs_review_count']}"
+    if sm["errors_count"] > 0:
+        summary_msg += f" · Errores: {sm['errors_count']}"
+
     return {
-        "status": "ok" if not errors else "partial",
+        "status": "ok" if not errors and sm["needs_review_count"] == 0 else "partial",
         "scheduled_count": scheduled_count,
+        "sync_summary": sm,
         "errors": errors,
         "plan": plan,
-        "message": (
-            f"✅ {scheduled_count} sesiones programadas en el calendario de Garmin Connect."
-            if not errors
-            else f"⚠️ {scheduled_count} programadas, con avisos: {'; '.join(errors[:2])}"
-        ),
+        "message": summary_msg,
     }
 
 

@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import contextvars
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import perf_monitor
@@ -227,9 +227,9 @@ def init_db() -> None:
     cur = conn.cursor()
     is_pg = _use_postgres() and not getattr(conn, "_is_sqlite", isinstance(conn, sqlite3.Connection))
 
-    # Fast-path on Vercel cold starts when schema is already at version 5.3
+    # Fast-path on Vercel cold starts when schema is already at garmin_sync_v3 version
     try:
-        cur.execute("SELECT value FROM app_settings WHERE key = 'schema_version_5_3'")
+        cur.execute("SELECT value FROM app_settings WHERE key = 'schema_version_garmin_sync_v3'")
         row = cur.fetchone()
         if row and str(row[0]) == "1":
             conn.close()
@@ -501,6 +501,44 @@ def init_db() -> None:
         )
     """)
 
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS garmin_workout_sync (
+            id {id_col},
+            local_session_id TEXT NOT NULL,
+            garmin_account_id TEXT NOT NULL DEFAULT 'default',
+            garmin_workout_id TEXT,
+            garmin_schedule_id TEXT,
+            workout_fingerprint TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            scheduled_date TEXT,
+            upload_status TEXT NOT NULL DEFAULT 'pending',
+            schedule_status TEXT NOT NULL DEFAULT 'pending',
+            locked_by TEXT,
+            locked_at TEXT,
+            fence_token INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            last_checked_at TEXT,
+            last_synced_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (garmin_account_id, local_session_id)
+        )
+    """)
+
+    for alter_sql in [
+        "ALTER TABLE garmin_workout_sync ADD COLUMN locked_by TEXT",
+        "ALTER TABLE garmin_workout_sync ADD COLUMN locked_at TEXT",
+        "ALTER TABLE garmin_workout_sync ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0",
+    ]:
+        try:
+            cur.execute(alter_sql)
+        except Exception:
+            try:
+                if is_pg:
+                    conn.rollback()
+            except Exception:
+                pass
+
     for idx_sql in [
         "CREATE INDEX IF NOT EXISTS idx_activities_start_date ON activities (start_date DESC)",
         "CREATE INDEX IF NOT EXISTS idx_activities_sport_date ON activities (sport_type, start_date DESC)",
@@ -510,6 +548,9 @@ def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS idx_daily_wellness_date ON daily_wellness (date DESC)",
         "CREATE INDEX IF NOT EXISTS idx_daily_wellness_status ON daily_wellness (day_status)",
         "CREATE INDEX IF NOT EXISTS idx_daily_checkins_date ON daily_checkins (date DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_garmin_sync_fp ON garmin_workout_sync (garmin_account_id, workout_fingerprint)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_garmin_sync_sched ON garmin_workout_sync (garmin_account_id, garmin_workout_id, scheduled_date) WHERE garmin_workout_id IS NOT NULL AND scheduled_date IS NOT NULL AND scheduled_date <> ''",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_garmin_sync_schedule_id ON garmin_workout_sync (garmin_account_id, garmin_schedule_id) WHERE garmin_schedule_id IS NOT NULL AND garmin_schedule_id <> ''",
     ]:
         try:
             cur.execute(idx_sql)
@@ -535,7 +576,7 @@ def init_db() -> None:
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            ("schema_version_5_3", "1"),
+            ("schema_version_garmin_sync_v3", "1"),
         )
     except Exception:
         pass
@@ -750,7 +791,7 @@ def _detect_segments_in_conn(
 
 def validate_activity_record(a: Dict[str, Any]) -> Dict[str, Any]:
     """Validates an incoming activity record, flagging anomalies and recording metric provenance."""
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timezone
     anomalies: List[str] = []
     source = str(a.get("fuente") or a.get("source") or "Garmin Connect")
     is_garmin = "garmin" in source.lower()
@@ -823,7 +864,7 @@ def _find_duplicate_activity(cur, p: str, ext_id: str, strava_id: Optional[str],
 
 def rebuild_daily_summaries(date_from: Optional[str] = None) -> int:
     """Rebuilds precomputed daily_summaries rollups from real activities in DB."""
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timezone
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
@@ -902,7 +943,7 @@ def rebuild_daily_summaries(date_from: Optional[str] = None) -> int:
 
 def upsert_activities(activities: List[Dict[str, Any]]) -> int:
     """Inserts new activities incrementally and enriches existing ones without overwriting user notes or Garmin metrics with Strava."""
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timezone
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
@@ -1825,7 +1866,7 @@ def upsert_daily_wellness(records: List[Dict[str, Any]]) -> int:
     """
     if not records:
         return 0
-    from datetime import datetime, timezone as dt_tz
+    from datetime import date, datetime, timezone as dt_tz
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
@@ -1971,7 +2012,7 @@ def get_complete_wellness_dates(date_from: str, date_to: str) -> set:
 
 def upsert_daily_checkin(checkin: Dict[str, Any]) -> Dict[str, Any]:
     """Saves or updates a voluntary subjective check-in (1-5 ratings + optional discomfort/notes)."""
-    from datetime import datetime, timezone as dt_tz
+    from datetime import date, datetime, timezone as dt_tz
     init_db()
     d_str = str(checkin.get("date") or date.today().isoformat())[:10]
     now_iso = datetime.now(dt_tz.utc).isoformat()
@@ -2034,6 +2075,331 @@ def get_daily_checkins_range(date_from: str, date_to: str) -> List[Dict[str, Any
     cur.execute(
         f"SELECT * FROM daily_checkins WHERE date >= {p} AND date <= {p} ORDER BY date ASC",
         (str(date_from)[:10], str(date_to)[:10]),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows
+
+
+# ==============================================================================
+# GARMIN WORKOUT & CALENDAR SYNC PERSISTENCE (IDEMPOTENT)
+# ==============================================================================
+
+def get_garmin_workout_sync(garmin_account_id: str, local_session_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(
+        f"SELECT * FROM garmin_workout_sync WHERE garmin_account_id = {p} AND local_session_id = {p}",
+        (str(garmin_account_id or "default"), str(local_session_id)),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows[0] if rows else None
+
+
+def find_garmin_workout_by_fingerprint(garmin_account_id: str, workout_fingerprint: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(
+        f"""
+        SELECT * FROM garmin_workout_sync
+        WHERE garmin_account_id = {p}
+          AND workout_fingerprint = {p}
+          AND garmin_workout_id IS NOT NULL
+          AND garmin_workout_id <> ''
+        ORDER BY updated_at DESC
+        LIMIT 1
+        """,
+        (str(garmin_account_id or "default"), str(workout_fingerprint)),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows[0] if rows else None
+
+
+class GarminLockLostError(RuntimeError):
+    """Raised when a distributed Garmin sync lock or fence token is lost before a state write."""
+
+
+def acquire_garmin_sync_checking(
+    garmin_account_id: str,
+    local_session_id: str,
+    workout_fingerprint: str,
+    content_hash: str,
+    scheduled_date: Optional[str] = None,
+    owner_id: Optional[str] = None,
+    lock_ttl_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """
+    Distributed DB lock across Vercel serverless instances.
+    Uses atomic INSERT + conditional UPDATE (locked_by / locked_at / monotonic fence_token)
+    without overwriting upload_status or schedule_status.
+    """
+    import uuid
+    from datetime import timedelta
+
+    init_db()
+    acct = str(garmin_account_id or "default")
+    sess = str(local_session_id)
+    sched = str(scheduled_date)[:10] if scheduled_date else None
+    lock_owner = owner_id or uuid.uuid4().hex
+    now_dt = datetime.utcnow()
+    now_iso = now_dt.isoformat()
+    ttl_val = max(0.05, float(lock_ttl_sec))
+    stale_iso = (now_dt - timedelta(seconds=ttl_val)).isoformat()
+
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"""
+            INSERT INTO garmin_workout_sync
+            (local_session_id, garmin_account_id, workout_fingerprint, content_hash,
+             scheduled_date, upload_status, schedule_status, locked_by, locked_at,
+             fence_token, last_checked_at, created_at, updated_at)
+            VALUES ({','.join([p]*13)})
+            ON CONFLICT (garmin_account_id, local_session_id) DO NOTHING
+            """,
+            (sess, acct, workout_fingerprint, content_hash, sched, "pending", "pending", lock_owner, now_iso, 1, now_iso, now_iso, now_iso),
+        )
+        inserted = (cur.rowcount == 1)
+        if not inserted:
+            # Atomic conditional claim for existing rows (only succeeds if unlocked or lock expired)
+            cur.execute(
+                f"""
+                UPDATE garmin_workout_sync
+                SET locked_by = {p},
+                    locked_at = {p},
+                    fence_token = COALESCE(fence_token, 0) + 1,
+                    last_checked_at = {p},
+                    updated_at = {p}
+                WHERE garmin_account_id = {p}
+                  AND local_session_id = {p}
+                  AND (locked_by IS NULL OR locked_by = '' OR locked_by = {p} OR locked_at IS NULL OR locked_at < {p})
+                """,
+                (lock_owner, now_iso, now_iso, now_iso, acct, sess, lock_owner, stale_iso),
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+    cur.execute(
+        f"SELECT * FROM garmin_workout_sync WHERE garmin_account_id = {p} AND local_session_id = {p}",
+        (acct, sess),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    row = rows[0] if rows else None
+    if not row:
+        return {"acquired": False, "owner_id": lock_owner, "fence_token": 0, "record": None}
+    acquired = (row.get("locked_by") == lock_owner)
+    return {
+        "acquired": acquired,
+        "owner_id": lock_owner,
+        "fence_token": int(row.get("fence_token") or 0),
+        "record": row,
+    }
+
+
+def renew_garmin_sync_lock(
+    garmin_account_id: str,
+    local_session_id: str,
+    owner_id: str,
+    fence_token: int,
+) -> bool:
+    """Atomically extends locked_at only if owner_id AND fence_token still match."""
+    if not owner_id:
+        return False
+    init_db()
+    acct = str(garmin_account_id or "default")
+    sess = str(local_session_id)
+    now_iso = datetime.utcnow().isoformat()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"""
+            UPDATE garmin_workout_sync
+            SET locked_at = {p}, last_checked_at = {p}, updated_at = {p}
+            WHERE garmin_account_id = {p}
+              AND local_session_id = {p}
+              AND locked_by = {p}
+              AND COALESCE(fence_token, 0) = {p}
+            """,
+            (now_iso, now_iso, now_iso, acct, sess, owner_id, int(fence_token)),
+        )
+        ok = (cur.rowcount == 1)
+        conn.commit()
+        return ok
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def release_garmin_sync_lock(
+    garmin_account_id: str,
+    local_session_id: str,
+    owner_id: str,
+    fence_token: Optional[int] = None,
+) -> bool:
+    if not owner_id:
+        return False
+    init_db()
+    acct = str(garmin_account_id or "default")
+    sess = str(local_session_id)
+    now_iso = datetime.utcnow().isoformat()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        if fence_token is not None:
+            cur.execute(
+                f"""
+                UPDATE garmin_workout_sync
+                SET locked_by = NULL, locked_at = NULL, updated_at = {p}
+                WHERE garmin_account_id = {p}
+                  AND local_session_id = {p}
+                  AND locked_by = {p}
+                  AND COALESCE(fence_token, 0) = {p}
+                """,
+                (now_iso, acct, sess, owner_id, int(fence_token)),
+            )
+        else:
+            cur.execute(
+                f"""
+                UPDATE garmin_workout_sync
+                SET locked_by = NULL, locked_at = NULL, updated_at = {p}
+                WHERE garmin_account_id = {p} AND local_session_id = {p} AND locked_by = {p}
+                """,
+                (now_iso, acct, sess, owner_id),
+            )
+        released = (cur.rowcount == 1)
+        conn.commit()
+        return released
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        conn.close()
+
+
+def upsert_garmin_workout_sync(
+    garmin_account_id: str,
+    local_session_id: str,
+    workout_fingerprint: str,
+    content_hash: str,
+    garmin_workout_id: Optional[str] = None,
+    garmin_schedule_id: Optional[str] = None,
+    scheduled_date: Optional[str] = None,
+    upload_status: str = "pending",
+    schedule_status: str = "pending",
+    last_error: Optional[str] = None,
+    synced: bool = False,
+    expected_owner_id: Optional[str] = None,
+    expected_fence_token: Optional[int] = None,
+) -> Dict[str, Any]:
+    init_db()
+    acct = str(garmin_account_id or "default")
+    sess = str(local_session_id)
+    wid = str(garmin_workout_id) if garmin_workout_id is not None else None
+    sid = str(garmin_schedule_id) if garmin_schedule_id is not None else None
+    sched = str(scheduled_date)[:10] if scheduled_date else None
+    now_iso = datetime.utcnow().isoformat()
+    synced_iso = now_iso if synced else None
+
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+
+    if expected_owner_id is not None and expected_fence_token is not None:
+        cur.execute(
+            f"""
+            UPDATE garmin_workout_sync
+            SET garmin_workout_id = COALESCE({p}, garmin_workout_id),
+                garmin_schedule_id = COALESCE({p}, garmin_schedule_id),
+                workout_fingerprint = {p},
+                content_hash = {p},
+                scheduled_date = COALESCE({p}, scheduled_date),
+                upload_status = {p},
+                schedule_status = {p},
+                last_error = {p},
+                last_checked_at = {p},
+                last_synced_at = COALESCE({p}, last_synced_at),
+                updated_at = {p}
+            WHERE garmin_account_id = {p}
+              AND local_session_id = {p}
+              AND locked_by = {p}
+              AND COALESCE(fence_token, 0) = {p}
+            """,
+            (
+                wid, sid, workout_fingerprint, content_hash, sched,
+                upload_status, schedule_status, last_error, now_iso, synced_iso, now_iso,
+                acct, sess, expected_owner_id, int(expected_fence_token),
+            ),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            conn.close()
+            raise GarminLockLostError(f"Sync lock lost for {acct}/{sess} (owner={expected_owner_id}, fence={expected_fence_token})")
+        conn.commit()
+        conn.close()
+        return get_garmin_workout_sync(acct, sess) or {"local_session_id": sess, "garmin_account_id": acct}
+
+    cur.execute(
+        f"""
+        INSERT INTO garmin_workout_sync
+        (local_session_id, garmin_account_id, garmin_workout_id, garmin_schedule_id,
+         workout_fingerprint, content_hash, scheduled_date, upload_status, schedule_status,
+         last_error, last_checked_at, last_synced_at, created_at, updated_at)
+        VALUES ({','.join([p]*14)})
+        ON CONFLICT (garmin_account_id, local_session_id) DO UPDATE SET
+            garmin_workout_id = COALESCE(EXCLUDED.garmin_workout_id, garmin_workout_sync.garmin_workout_id),
+            garmin_schedule_id = COALESCE(EXCLUDED.garmin_schedule_id, garmin_workout_sync.garmin_schedule_id),
+            workout_fingerprint = EXCLUDED.workout_fingerprint,
+            content_hash = EXCLUDED.content_hash,
+            scheduled_date = COALESCE(EXCLUDED.scheduled_date, garmin_workout_sync.scheduled_date),
+            upload_status = EXCLUDED.upload_status,
+            schedule_status = EXCLUDED.schedule_status,
+            last_error = EXCLUDED.last_error,
+            last_checked_at = EXCLUDED.last_checked_at,
+            last_synced_at = COALESCE(EXCLUDED.last_synced_at, garmin_workout_sync.last_synced_at),
+            updated_at = EXCLUDED.updated_at
+        """,
+        (
+            sess, acct, wid, sid, workout_fingerprint, content_hash, sched,
+            upload_status, schedule_status, last_error, now_iso, synced_iso, now_iso, now_iso
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_garmin_workout_sync(acct, sess) or {"local_session_id": sess, "garmin_account_id": acct}
+
+
+def list_garmin_workout_syncs(garmin_account_id: str = "default") -> List[Dict[str, Any]]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(
+        f"SELECT * FROM garmin_workout_sync WHERE garmin_account_id = {p} ORDER BY updated_at DESC",
+        (str(garmin_account_id or "default"),),
     )
     rows = _rows_to_dicts(cur, cur.fetchall())
     conn.close()
