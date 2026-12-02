@@ -1,6 +1,6 @@
 /* ==========================================================================
    AARONFIT — MÓDULO ÚNICO DE CONFIGURACIÓN Y ANIMACIÓN DE GRÁFICAS
-   Equivalente vanilla JS de lib/chartMotion + hooks de SVG/DOM
+   Sistema centralizado para Recharts, SVG nativos y anillos circulares.
    ========================================================================== */
 
 (function () {
@@ -9,10 +9,15 @@
   const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
   const CHART_MOTION = {
-    enter: 800,
-    update: 400,
-    stagger: 45,
-    staggerMax: 600,
+    lineDuration: 650,
+    barDuration: 500,
+    areaDuration: 650,
+    ringDuration: 700,
+    enter: 650,
+    update: 380,
+    stagger: 25,
+    staggerMax: 200,
+    easing: "ease-out",
     easeOutCubic: "cubic-bezier(0.22, 1, 0.36, 1)",
     easeInOutCubic: "cubic-bezier(0.65, 0, 0.35, 1)",
     easeOutFn: function (t) { return 1 - Math.pow(1 - t, 3); },
@@ -21,10 +26,28 @@
   };
 
   let _reducedMotion = false;
+
+  function _syncCssTokens() {
+    if (typeof document === "undefined" || !document.documentElement) return;
+    const rootStyle = document.documentElement.style;
+    if (_reducedMotion) {
+      rootStyle.setProperty("--chart-ring-duration", "0ms");
+      rootStyle.setProperty("--chart-update-duration", "0ms");
+      rootStyle.setProperty("--chart-ease-out", "linear");
+    } else {
+      rootStyle.setProperty("--chart-ring-duration", `${CHART_MOTION.ringDuration}ms`);
+      rootStyle.setProperty("--chart-update-duration", `${CHART_MOTION.update}ms`);
+      rootStyle.setProperty("--chart-ease-out", CHART_MOTION.easeOutCubic);
+    }
+  }
+
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const mql = window.matchMedia(REDUCED_MOTION_QUERY);
-    _reducedMotion = mql.matches;
-    const onMqlChange = (e) => { _reducedMotion = !!e.matches; };
+    _reducedMotion = !!mql.matches;
+    const onMqlChange = (e) => {
+      _reducedMotion = !!e.matches;
+      _syncCssTokens();
+    };
     if (typeof mql.addEventListener === "function") {
       mql.addEventListener("change", onMqlChange);
     } else if (typeof mql.addListener === "function") {
@@ -32,11 +55,47 @@
     }
   }
 
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", _syncCssTokens, { once: true });
+    } else {
+      _syncCssTokens();
+    }
+  }
+
   function prefersReducedMotion() {
     return _reducedMotion;
   }
 
+  function shouldAnimate(pointCount) {
+    if (_reducedMotion) return false;
+    if (typeof pointCount === "number" && pointCount > CHART_MOTION.maxPointsForDraw) {
+      return false;
+    }
+    return true;
+  }
+
+  function getRechartsConfig(opts) {
+    const o = opts || {};
+    const pointCount = typeof o.pointCount === "number" ? o.pointCount : 0;
+    const isUpdate = !!o.isUpdate;
+    const active = shouldAnimate(pointCount);
+    return {
+      isAnimationActive: active,
+      lineDuration: active ? (isUpdate ? CHART_MOTION.update : CHART_MOTION.lineDuration) : 0,
+      areaDuration: active ? (isUpdate ? CHART_MOTION.update : CHART_MOTION.areaDuration) : 0,
+      barDuration: active ? (isUpdate ? CHART_MOTION.update : CHART_MOTION.barDuration) : 0,
+      stagger: CHART_MOTION.stagger,
+      staggerMax: CHART_MOTION.staggerMax,
+      easing: CHART_MOTION.easing,
+      reducedMotion: _reducedMotion,
+      maxPointsForDraw: CHART_MOTION.maxPointsForDraw
+    };
+  }
+
   CHART_MOTION.prefersReducedMotion = prefersReducedMotion;
+  CHART_MOTION.shouldAnimate = shouldAnimate;
+  CHART_MOTION.getRechartsConfig = getRechartsConfig;
   window.CHART_MOTION = CHART_MOTION;
 
   const stateStore = new WeakMap();
@@ -44,12 +103,21 @@
   const activeRafs = new WeakMap();
   const observedContainers = new WeakSet();
 
-  function _cancelContainerRaf(container) {
+  function _cancelContainerAnimations(container) {
     const id = activeRafs.get(container);
     if (id) {
       cancelAnimationFrame(id);
       activeRafs.delete(container);
     }
+    if (!container || typeof container.querySelectorAll !== "function") return;
+    const animatedEls = container.querySelectorAll(
+      "svg path, svg polyline, svg rect, .split-bar-fill, .split-bar-track > div, .progress-fill, .stride-eff-bar > div, .summit-cal-row"
+    );
+    animatedEls.forEach((el) => {
+      if (typeof el.getAnimations === "function") {
+        el.getAnimations().forEach((anim) => anim.cancel());
+      }
+    });
   }
 
   function _isVisible(el) {
@@ -79,17 +147,28 @@
 
   function _computeContainerHash(container, opts) {
     if (opts && opts.hash) return String(opts.hash);
-    const paths = Array.from(container.querySelectorAll("svg path")).map(p => (p.getAttribute("d") || "").slice(0, 80)).join("|");
-    const bars = Array.from(container.querySelectorAll(".split-bar-fill, .split-bar-track > div, .progress-fill, .stride-eff-bar > div")).map(b => b.style.width).join(",");
+    const paths = Array.from(container.querySelectorAll("svg path"))
+      .map((p) => (p.getAttribute("d") || "").slice(0, 80))
+      .join("|");
+    const rects = Array.from(container.querySelectorAll("svg rect"))
+      .map((r) => `${r.getAttribute("x") || ""},${r.getAttribute("y") || ""},${r.getAttribute("width") || ""},${r.getAttribute("height") || ""}`)
+      .join("|");
+    const bars = Array.from(
+      container.querySelectorAll(".split-bar-fill, .split-bar-track > div, .progress-fill, .stride-eff-bar > div")
+    )
+      .map((b) => b.style.width)
+      .join(",");
     const ring = container.querySelector("#summit-exp-ring-arc");
     const ringVal = ring ? (ring.style.strokeDashoffset || "") : "";
     const cal = container.querySelectorAll(".summit-cal-row").length;
-    return `${paths}#${bars}#${ringVal}#${cal}`;
+    return `${paths}#${rects}#${bars}#${ringVal}#${cal}`;
   }
 
   function _animateCurves(container, isUpdate, opts) {
     const paths = container.querySelectorAll("svg path, svg polyline");
-    const duration = isUpdate ? CHART_MOTION.update : CHART_MOTION.enter;
+    const lineDuration = isUpdate ? CHART_MOTION.update : CHART_MOTION.lineDuration;
+    const areaDuration = isUpdate ? CHART_MOTION.update : CHART_MOTION.areaDuration;
+    const ringDuration = isUpdate ? CHART_MOTION.update : CHART_MOTION.ringDuration;
     const easing = isUpdate ? CHART_MOTION.easeInOutCubic : CHART_MOTION.easeOutCubic;
     const explicitPoints = opts && typeof opts.pointCount === "number" ? opts.pointCount : 0;
 
@@ -97,7 +176,7 @@
       paths.forEach((el) => {
         if (!_isDataCurve(el)) return;
         const pts = explicitPoints || _countPathPoints(el);
-        if (pts > CHART_MOTION.maxPointsForDraw) return; // > 500 puntos: render directo para mantener 50+ fps
+        if (pts > CHART_MOTION.maxPointsForDraw) return;
         if (typeof el.getTotalLength !== "function") return;
 
         let length = 0;
@@ -120,23 +199,31 @@
           el.style.strokeDasharray = `${length} ${length}`;
           const anim = el.animate(
             [{ strokeDashoffset: length }, { strokeDashoffset: 0 }],
-            { duration, easing, fill: "both" }
+            { duration: lineDuration, easing, fill: "both" }
           );
           anim.onfinish = () => {
+            el.style.strokeDashoffset = "";
+            el.style.strokeDasharray = origDash ? origDash : "";
+          };
+          anim.oncancel = () => {
             el.style.strokeDashoffset = "";
             el.style.strokeDasharray = origDash ? origDash : "";
           };
         }
       });
 
-      // Área bajo la línea: fade-in (300 ms) después de la línea
-      if (!isUpdate && !(opts && opts.isToggleUpdate)) {
-        const areas = container.querySelectorAll('svg path[fill^="url("], svg path[fill="#171716"], svg path[fill="var(--surface-dark)"]');
+      // Área bajo la línea: revelación suave progresiva
+      if (!(opts && opts.isToggleUpdate)) {
+        const areas = container.querySelectorAll(
+          'svg path[fill^="url("], svg path[fill="#171716"], svg path[fill="var(--surface-dark)"]'
+        );
         areas.forEach((area) => {
+          const pts = explicitPoints || _countPathPoints(area);
+          if (pts > CHART_MOTION.maxPointsForDraw) return;
           if (typeof area.animate === "function") {
             area.animate([{ opacity: 0 }, { opacity: 1 }], {
-              duration: 300,
-              delay: CHART_MOTION.enter,
+              duration: isUpdate ? CHART_MOTION.update : Math.round(areaDuration * 0.55),
+              delay: isUpdate ? 0 : Math.round(areaDuration * 0.35),
               easing: CHART_MOTION.easeOutCubic,
               fill: "both"
             });
@@ -157,12 +244,13 @@
       const startPct = isUpdate ? prev.pct : 0;
 
       if (!isNaN(targetOffset)) {
-        _cancelContainerRaf(container);
+        const prevRaf = activeRafs.get(container);
+        if (prevRaf) cancelAnimationFrame(prevRaf);
         const startTs = performance.now();
         const easeFn = isUpdate ? CHART_MOTION.easeInOutFn : CHART_MOTION.easeOutFn;
         const stepRing = (now) => {
           if (!ring.isConnected) return;
-          const t = Math.min(1, (now - startTs) / duration);
+          const t = Math.min(1, (now - startTs) / ringDuration);
           const e = easeFn(t);
           const curOffset = startOffset + (targetOffset - startOffset) * e;
           ring.style.strokeDashoffset = curOffset.toFixed(1);
@@ -183,7 +271,7 @@
   }
 
   function _animateBars(container, isUpdate) {
-    const duration = isUpdate ? CHART_MOTION.update : CHART_MOTION.enter;
+    const duration = isUpdate ? CHART_MOTION.update : CHART_MOTION.barDuration;
     const easing = isUpdate ? CHART_MOTION.easeInOutCubic : CHART_MOTION.easeOutCubic;
 
     // Barras horizontales (zonas Z1-Z6/Z1-Z5, parciales, esfuerzo, objetivos)
@@ -208,7 +296,7 @@
       stateStore.set(bar, targetW);
     });
 
-    // Barras verticales SVG (#goals-weekly-spark-svg)
+    // Barras verticales SVG (#goals-weekly-spark-svg, intervalos, perfiles)
     const vRects = container.querySelectorAll("svg rect[rx]");
     vRects.forEach((rect, idx) => {
       if (rect.closest("clipPath")) return;
@@ -233,7 +321,7 @@
             { opacity: 0, transform: "translateY(6px)" },
             { opacity: 1, transform: "translateY(0)" }
           ],
-          { duration: isUpdate ? CHART_MOTION.update : Math.round(CHART_MOTION.enter * 0.65), delay, easing, fill: "both" }
+          { duration: isUpdate ? CHART_MOTION.update : CHART_MOTION.barDuration, delay, easing, fill: "both" }
         );
       }
     });
@@ -249,7 +337,7 @@
     const prevMeta = stateStore.get(container) || { hash: null };
     const alreadyAnimated = container.dataset.animated === "1";
 
-    // Si los datos no han cambiado y ya se animó, no reiniciar
+    // Si los datos no han cambiado y ya se animó (p. ej. cambio de pestaña), no reiniciar
     if (alreadyAnimated && prevMeta.hash === newHash && !(opts && opts.isToggleUpdate)) {
       return;
     }
@@ -258,15 +346,16 @@
     stateStore.set(container, { hash: newHash });
     container.dataset.animated = "1";
 
+    _cancelContainerAnimations(container);
     _animateCurves(container, isUpdate, opts);
     _animateBars(container, isUpdate);
   }
 
-  // IntersectionObserver con umbral 0.3 para animar solo al entrar en viewport
+  // IntersectionObserver único con umbral 0.25 para animar solo al entrar en viewport
   const io = (typeof IntersectionObserver !== "undefined")
     ? new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.3) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.25) {
             const el = entry.target;
             io.unobserve(el);
             observedContainers.delete(el);
@@ -274,12 +363,12 @@
             _executeAnimation(el, opts);
           }
         });
-      }, { threshold: 0.3 })
+      }, { threshold: 0.25 })
     : null;
 
   function scheduleAnimation(container, opts) {
     if (!container) return;
-    _cancelContainerRaf(container);
+    _cancelContainerAnimations(container);
 
     if (prefersReducedMotion()) {
       container.dataset.animated = "1";
@@ -295,7 +384,7 @@
     delete container.dataset.aaronPendingAnim;
     pendingOpts.set(container, opts || {});
 
-    // Si ya se animó antes (cambio de periodo/datos), animar actualización directa desde valor previo
+    // Si ya se animó antes (cambio de periodo/datos), evaluar transición directa
     if (container.dataset.animated === "1") {
       _executeAnimation(container, opts);
       return;
@@ -309,6 +398,32 @@
     } else {
       _executeAnimation(container, opts);
     }
+  }
+
+  function cleanup(container) {
+    if (!container) return;
+    _cancelContainerAnimations(container);
+    if (io && observedContainers.has(container)) {
+      io.unobserve(container);
+      observedContainers.delete(container);
+    }
+    pendingOpts.delete(container);
+    stateStore.delete(container);
+    delete container.dataset.aaronPendingAnim;
+    delete container.dataset.animated;
+  }
+
+  function animateRing(ringEl, targetOffset, circ) {
+    if (!ringEl) return;
+    if (circ != null) {
+      ringEl.style.strokeDasharray = String(circ);
+    }
+    if (prefersReducedMotion()) {
+      ringEl.style.transition = "none";
+    } else {
+      ringEl.style.transition = `stroke-dashoffset ${CHART_MOTION.ringDuration}ms ${CHART_MOTION.easeOutCubic}`;
+    }
+    ringEl.style.strokeDashoffset = String(targetOffset);
   }
 
   function animateMuscles(container) {
@@ -362,7 +477,11 @@
   }
 
   window.AaronCharts = {
+    init: scheduleAnimation,
+    update: scheduleAnimation,
     animate: scheduleAnimation,
+    cleanup: cleanup,
+    animateRing: animateRing,
     animateMuscles: animateMuscles
   };
 })();

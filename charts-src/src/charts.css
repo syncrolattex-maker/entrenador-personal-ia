@@ -110,3 +110,20 @@
   border-radius: 3px;
   display: inline-block;
 }
+
+@keyframes aaronChartRefFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.shadcn-chart-container .recharts-reference-line,
+.shadcn-chart-container .recharts-reference-area {
+  animation: aaronChartRefFade var(--chart-update-duration, 380ms) var(--chart-ease-out, ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shadcn-chart-container .recharts-reference-line,
+  .shadcn-chart-container .recharts-reference-area {
+    animation: none !important;
+  }
+}

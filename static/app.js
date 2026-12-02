@@ -567,8 +567,12 @@ function renderRecommendation(rec) {
     const r = 56;
     const circumference = 2 * Math.PI * r;
     const offset = circumference - (score / 100) * circumference;
-    elRingArc.style.strokeDasharray = circumference;
-    elRingArc.style.strokeDashoffset = offset;
+    if (window.AaronCharts && typeof window.AaronCharts.animateRing === "function") {
+      window.AaronCharts.animateRing(elRingArc, offset, circumference);
+    } else {
+      elRingArc.style.strokeDasharray = circumference;
+      elRingArc.style.strokeDashoffset = offset;
+    }
   }
 
 
@@ -4191,6 +4195,9 @@ function renderFitnessFreshnessChart(curve) {
 
   const hasData = Array.isArray(curve) && curve.length >= 2 && curve.some(p => p.ctl > 0 || p.atl > 0);
   if (!hasData) {
+    if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+      window.AaronShadcnCharts.unmountChart(wrap);
+    }
     wrap.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center;" class="body-sm-muted">Sin datos de carga (CTL / ATL / TSB) en los últimos 90 días.</div>`;
     if (summaryEl) summaryEl.innerHTML = "";
     return;
@@ -4577,6 +4584,10 @@ async function loadActivitiesFeed(limit = _feedPageSize, offset = 0, append = fa
         if (Array.isArray(a.polyline) && a.polyline.length > 2) {
           const mapEl = document.getElementById(`feed-minimap-${idx}`);
           if (!mapEl) return;
+          if (mapEl._leaflet_id) {
+            mapEl._leaflet_id = null;
+            mapEl.innerHTML = "";
+          }
           const m = L.map(mapEl, { zoomControl: false, attributionControl: false, dragging: false, scrollWheelZoom: false });
           renderStravaLeafletRoute(m, a.polyline);
           _feedMapInstances.push(m);
@@ -4593,6 +4604,29 @@ let _detailStreamState = { pace: true, hr: true, cadence: false, temp: false };
 let _detailSelectedSplitIdx = null;
 let _detailMapCursorMarker = null;
 let _detailMapHighlightLayer = null;
+let _detailMapInitTimer = null;
+
+function _destroyDetailMap() {
+  if (_detailMapInitTimer) {
+    clearTimeout(_detailMapInitTimer);
+    _detailMapInitTimer = null;
+  }
+  if (_detailMapInstance) {
+    try {
+      _detailMapInstance.stop();
+      _detailMapInstance.off();
+      _detailMapInstance.remove();
+    } catch (_) {}
+    _detailMapInstance = null;
+  }
+  _detailMapCursorMarker = null;
+  _detailMapHighlightLayer = null;
+  const mapCont = document.getElementById("detail-map-container");
+  if (mapCont && mapCont._leaflet_id) {
+    mapCont._leaflet_id = null;
+    mapCont.innerHTML = "";
+  }
+}
 
 function _getSplitKmBounds(splits, idx) {
   if (!splits || idx < 0 || idx >= splits.length) return [0, 0];
@@ -4848,6 +4882,9 @@ function renderStravaDetailChart(series) {
   }).join("");
 
   if (!dists || dists.length < 4) {
+    if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+      window.AaronShadcnCharts.unmountChart(chartSvg);
+    }
     if (chartCard) chartCard.style.display = "flex";
     chartSvg.innerHTML = `<div style="height:100%; display:flex; align-items:center; justify-content:center;" class="body-xs">Sin datos de telemetría GPS en esta sesión.</div>`;
     return;
@@ -5080,9 +5117,7 @@ function _paintActivityDetailHeaderAndMap(act) {
   const segBtn = document.getElementById("btn-create-segment-from-act");
   const gpxBtn = document.getElementById("btn-download-gpx");
   const flyoverBtn = document.getElementById("btn-play-flyover-3d");
-  if (_detailMapInstance) { _detailMapInstance.remove(); _detailMapInstance = null; }
-  _detailMapCursorMarker = null;
-  _detailMapHighlightLayer = null;
+  _destroyDetailMap();
   if (flyoverBtn) {
     flyoverBtn.style.display = (act.polyline && act.polyline.length >= 2) ? "inline-flex" : "none";
   }
@@ -5096,8 +5131,23 @@ function _paintActivityDetailHeaderAndMap(act) {
       gpxBtn.style.display = "inline-flex";
       gpxBtn.href = `/api/activities/${act.external_id}/gpx`;
     }
-    setTimeout(() => {
-      _detailMapInstance = L.map(mapCont);
+    _detailMapInitTimer = setTimeout(() => {
+      _detailMapInitTimer = null;
+      const modal = document.getElementById("activity-detail-modal");
+      if (!modal || modal.style.display === "none" || !mapCont || !mapCont.isConnected) return;
+      if (_detailMapInstance) {
+        try { _detailMapInstance.remove(); } catch (_) {}
+        _detailMapInstance = null;
+      }
+      if (mapCont._leaflet_id) {
+        mapCont._leaflet_id = null;
+        mapCont.innerHTML = "";
+      }
+      _detailMapInstance = L.map(mapCont, {
+        zoomAnimation: false,
+        fadeAnimation: false,
+        markerZoomAnimation: false
+      });
       renderStravaLeafletRoute(_detailMapInstance, act.polyline);
     }, 40);
   } else {
@@ -5127,7 +5177,12 @@ async function openActivityDetail(externalId, updateUrl = true) {
     const splitsList = document.getElementById("detail-splits-list");
     if (splitsList) splitsList.innerHTML = `<div class="skeleton-shimmer" style="height:48px;"></div>`;
     const chartSvg = document.getElementById("detail-chart-svg");
-    if (chartSvg) chartSvg.innerHTML = `<div class="skeleton-shimmer" style="height:100%;"></div>`;
+    if (chartSvg) {
+      if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+        window.AaronShadcnCharts.unmountChart(chartSvg);
+      }
+      chartSvg.innerHTML = `<div class="skeleton-shimmer" style="height:100%;"></div>`;
+    }
   }
 
   try {
@@ -5262,9 +5317,11 @@ async function openActivityDetail(externalId, updateUrl = true) {
 function closeActivityDetailModal(updateUrl = true) {
   const modal = document.getElementById("activity-detail-modal");
   if (modal) modal.style.display = "none";
-  if (_detailMapInstance) { _detailMapInstance.remove(); _detailMapInstance = null; }
-  _detailMapCursorMarker = null;
-  _detailMapHighlightLayer = null;
+  _destroyDetailMap();
+  const chartSvg = document.getElementById("detail-chart-svg");
+  if (chartSvg && window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+    window.AaronShadcnCharts.unmountChart(chartSvg);
+  }
   if (updateUrl && window.location.pathname.startsWith("/actividad/")) {
     const backPath = TAB_TO_ROUTE[_lastTabId] || "/inicio";
     history.pushState({ tabId: _lastTabId }, "", backPath);
@@ -6954,6 +7011,9 @@ function renderWellnessSleepChart(history) {
   if (!wrap) return;
 
   if (!history || history.length === 0) {
+    if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+      window.AaronShadcnCharts.unmountChart(wrap);
+    }
     wrap.innerHTML = `<div style="display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-secondary); font-size:12px;">Sin registros de sueño en el periodo seleccionado.</div>`;
     return;
   }
@@ -7089,6 +7149,9 @@ function renderWellnessStepsChart(history) {
   if (!wrap) return;
 
   if (!history || history.length === 0) {
+    if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+      window.AaronShadcnCharts.unmountChart(wrap);
+    }
     wrap.innerHTML = `<div style="display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-secondary); font-size:12px;">Sin registros de pasos en el periodo seleccionado.</div>`;
     return;
   }
@@ -7205,6 +7268,9 @@ function renderWellnessRecoveryChart(history, baselines) {
   if (!wrap) return;
 
   if (!history || history.length === 0) {
+    if (window.AaronShadcnCharts && typeof window.AaronShadcnCharts.unmountChart === "function") {
+      window.AaronShadcnCharts.unmountChart(wrap);
+    }
     wrap.innerHTML = `<div style="display:flex; align-items:center; justify-content:center; height:100%; color:var(--text-secondary); font-size:12px;">Sin registros de HRV en el periodo seleccionado.</div>`;
     return;
   }

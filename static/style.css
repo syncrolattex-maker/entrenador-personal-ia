@@ -444,7 +444,7 @@ body {
   stroke-linecap: round;
   stroke-dasharray: 364.4;
   stroke-dashoffset: 364.4;
-  transition: stroke-dashoffset 0.7s ease;
+  transition: stroke-dashoffset var(--chart-ring-duration, 700ms) var(--chart-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .ring-text-center {
@@ -1580,6 +1580,7 @@ body {
   stroke: var(--primary);
   stroke-width: 8;
   stroke-linecap: round;
+  transition: stroke-dashoffset var(--chart-ring-duration, 700ms) var(--chart-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .guided-feedback-btn {

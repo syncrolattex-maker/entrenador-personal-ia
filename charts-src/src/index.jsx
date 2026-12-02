@@ -2,7 +2,6 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import {
   Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -24,6 +23,134 @@ import {
 import "./charts.css";
 
 const _roots = new WeakMap();
+const _motionState = new WeakMap();
+const _pendingVisible = new WeakMap();
+
+const FALLBACK_MOTION = {
+  lineDuration: 650,
+  barDuration: 500,
+  areaDuration: 650,
+  update: 380,
+  easing: "ease-out",
+  maxPointsForDraw: 500,
+};
+
+function _getChartMotion() {
+  if (typeof window !== "undefined" && window.CHART_MOTION) {
+    return window.CHART_MOTION;
+  }
+  return FALLBACK_MOTION;
+}
+
+function _isReducedMotion() {
+  const m = _getChartMotion();
+  if (typeof m.prefersReducedMotion === "function") {
+    return !!m.prefersReducedMotion();
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return !!window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  return false;
+}
+
+function _isElementVisible(el) {
+  if (!el || !el.isConnected) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+const _rechartsIo =
+  typeof IntersectionObserver !== "undefined"
+    ? new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting && entry.intersectionRatio >= 0.25) {
+              const el = entry.target;
+              _rechartsIo.unobserve(el);
+              const replay = _pendingVisible.get(el);
+              _pendingVisible.delete(el);
+              if (typeof replay === "function") {
+                replay();
+              }
+            }
+          });
+        },
+        { threshold: 0.25 }
+      )
+    : null;
+
+function _computeDataHash(id, data, extra) {
+  const len = Array.isArray(data) ? data.length : 0;
+  const first = len > 0 ? JSON.stringify(data[0]) : "";
+  const mid = len > 2 ? JSON.stringify(data[Math.floor(len / 2)]) : "";
+  const last = len > 1 ? JSON.stringify(data[len - 1]) : "";
+  const ext = extra ? JSON.stringify(extra) : "";
+  return `${id}:${len}:${first}:${mid}:${last}:${ext}`;
+}
+
+function _resolveMotion(containerEl, chartId, data, extra, replayFn) {
+  const m = _getChartMotion();
+  const pointCount = Array.isArray(data) ? data.length : 0;
+  const maxPts = typeof m.maxPointsForDraw === "number" ? m.maxPointsForDraw : 500;
+  const reduced = _isReducedMotion();
+  const visible = _isElementVisible(containerEl);
+  const hash = _computeDataHash(chartId, data, extra);
+  const prev = _motionState.get(containerEl) || { hash: null, hasAnimated: false };
+
+  const shouldDraw = !reduced && pointCount <= maxPts;
+  let isAnimationActive = false;
+  let isUpdate = false;
+
+  if (!visible) {
+    // Montar estructura y escalas sin animar fuera de pantalla; animar al hacerse visible
+    if (shouldDraw && !prev.hasAnimated && _rechartsIo && typeof replayFn === "function") {
+      _pendingVisible.set(containerEl, replayFn);
+      _rechartsIo.observe(containerEl);
+    }
+    _motionState.set(containerEl, { hash, hasAnimated: prev.hasAnimated });
+  } else if (!prev.hasAnimated) {
+    isAnimationActive = shouldDraw;
+    isUpdate = false;
+    _motionState.set(containerEl, { hash, hasAnimated: true });
+  } else if (prev.hash !== hash) {
+    isAnimationActive = shouldDraw;
+    isUpdate = true;
+    _motionState.set(containerEl, { hash, hasAnimated: true });
+  } else {
+    // Mismos datos tras cambio de pestaña: conservar estado sin reiniciar animación
+    isAnimationActive = false;
+    isUpdate = false;
+  }
+
+  const cfg =
+    typeof m.getRechartsConfig === "function"
+      ? m.getRechartsConfig({ pointCount, isUpdate })
+      : {
+          isAnimationActive: shouldDraw,
+          lineDuration: isUpdate ? m.update || 380 : m.lineDuration || 650,
+          areaDuration: isUpdate ? m.update || 380 : m.areaDuration || 650,
+          barDuration: isUpdate ? m.update || 380 : m.barDuration || 500,
+          easing: m.easing || "ease-out",
+        };
+
+  return {
+    lineProps: {
+      isAnimationActive: isAnimationActive && cfg.isAnimationActive,
+      animationDuration: cfg.lineDuration,
+      animationEasing: cfg.easing,
+    },
+    areaProps: {
+      isAnimationActive: isAnimationActive && cfg.isAnimationActive,
+      animationDuration: cfg.areaDuration,
+      animationEasing: cfg.easing,
+    },
+    barProps: {
+      isAnimationActive: isAnimationActive && cfg.isAnimationActive,
+      animationDuration: cfg.barDuration,
+      animationEasing: cfg.easing,
+    },
+  };
+}
 
 function _mountChart(containerEl, element) {
   if (!containerEl) return false;
@@ -38,7 +165,13 @@ function _mountChart(containerEl, element) {
 }
 
 export function unmountChart(containerEl) {
-  const root = containerEl && _roots.get(containerEl);
+  if (!containerEl) return;
+  if (_rechartsIo) {
+    _rechartsIo.unobserve(containerEl);
+  }
+  _pendingVisible.delete(containerEl);
+  _motionState.delete(containerEl);
+  const root = _roots.get(containerEl);
   if (root) {
     root.unmount();
     _roots.delete(containerEl);
@@ -67,6 +200,10 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
     tsb: Math.round((Number(pt.tsb) || 0) * 10) / 10,
   }));
 
+  const motion = _resolveMotion(containerEl, "fitness-freshness", data, null, () =>
+    renderFitnessFreshnessChart(containerEl, curve)
+  );
+
   const config = {
     ctl: { label: "Fitness (CTL)", color: "#EE5A2B" },
     atl: { label: "Fatiga (ATL)", color: "#18181B" },
@@ -91,7 +228,7 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
           content={
             <ChartTooltipContent
               labelFormatter={(_, payload) => payload?.[0]?.payload?.fullDate || ""}
-              formatter={(val, name) => `${val} pts`}
+              formatter={(val) => `${val} pts`}
             />
           }
         />
@@ -104,6 +241,7 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
           fill="url(#shadcnCtlFill)"
           dot={false}
           activeDot={{ r: 4 }}
+          {...motion.areaProps}
         />
         <Line
           type="monotone"
@@ -112,6 +250,7 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
           strokeWidth={1.8}
           dot={false}
           activeDot={{ r: 4 }}
+          {...motion.lineProps}
         />
         <Line
           type="monotone"
@@ -121,6 +260,7 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
           strokeDasharray="4 3"
           dot={false}
           activeDot={{ r: 4 }}
+          {...motion.lineProps}
         />
       </ComposedChart>
     </ChartContainer>
@@ -129,6 +269,10 @@ export function renderFitnessFreshnessChart(containerEl, curve) {
 
 // 2. Activity Detail Telemetry Chart (Elevation + Pace/Speed + HR + Cadence + Temp)
 export function renderActivityDetailChart(containerEl, data, streamState = {}) {
+  const motion = _resolveMotion(containerEl, "activity-detail", data, streamState, () =>
+    renderActivityDetailChart(containerEl, data, streamState)
+  );
+
   const config = {
     elev: { label: "Altitud", color: "#A1A1AA" },
     pace: { label: "Ritmo", color: "#0077CC" },
@@ -148,12 +292,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
           </linearGradient>
         </defs>
         <CartesianGrid vertical={false} strokeDasharray="3 3" />
-        <XAxis
-          dataKey="distLabel"
-          tickLine={false}
-          axisLine={false}
-          minTickGap={34}
-        />
+        <XAxis dataKey="distLabel" tickLine={false} axisLine={false} minTickGap={34} />
         <YAxis yAxisId="elev" tickLine={false} axisLine={false} width={40} unit="m" />
         <YAxis yAxisId="metric" orientation="right" hide domain={["auto", "auto"]} />
         <YAxis yAxisId="pace" orientation="right" hide reversed domain={["auto", "auto"]} />
@@ -181,6 +320,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
           fill="url(#shadcnElevFill)"
           dot={false}
           connectNulls
+          {...motion.areaProps}
         />
         {streamState.pace && (
           <Line
@@ -191,6 +331,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
             strokeWidth={2}
             dot={false}
             connectNulls
+            {...motion.lineProps}
           />
         )}
         {streamState.hr && (
@@ -202,6 +343,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
             strokeWidth={2}
             dot={false}
             connectNulls
+            {...motion.lineProps}
           />
         )}
         {streamState.cadence && (
@@ -213,6 +355,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
             strokeWidth={1.8}
             dot={false}
             connectNulls
+            {...motion.lineProps}
           />
         )}
         {streamState.temp && (
@@ -224,6 +367,7 @@ export function renderActivityDetailChart(containerEl, data, streamState = {}) {
             strokeWidth={1.8}
             dot={false}
             connectNulls
+            {...motion.lineProps}
           />
         )}
       </ComposedChart>
@@ -240,6 +384,10 @@ export function renderWellnessSleepChart(containerEl, history) {
     sleepScore: d.sleep_score != null ? Math.round(Number(d.sleep_score)) : null,
     complete: d.day_status === "complete",
   }));
+
+  const motion = _resolveMotion(containerEl, "wellness-sleep", data, null, () =>
+    renderWellnessSleepChart(containerEl, history)
+  );
 
   const config = {
     sleepHours: { label: "Horas de sueño", color: "#0066B3" },
@@ -266,7 +414,7 @@ export function renderWellnessSleepChart(containerEl, history) {
           }
         />
         <ChartLegend content={<ChartLegendContent />} />
-        <Bar yAxisId="hours" dataKey="sleepHours" radius={[5, 5, 0, 0]} maxBarSize={24}>
+        <Bar yAxisId="hours" dataKey="sleepHours" radius={[5, 5, 0, 0]} maxBarSize={24} {...motion.barProps}>
           {data.map((entry, idx) => (
             <Cell
               key={`sleep-${idx}`}
@@ -283,6 +431,7 @@ export function renderWellnessSleepChart(containerEl, history) {
           strokeWidth={2.2}
           dot={{ r: 3, fill: "#EE5A2B" }}
           connectNulls
+          {...motion.lineProps}
         />
       </ComposedChart>
     </ChartContainer>
@@ -298,6 +447,10 @@ export function renderWellnessStepsChart(containerEl, history) {
     goal: Number(d.step_goal || 10000),
     complete: d.day_status === "complete",
   }));
+
+  const motion = _resolveMotion(containerEl, "wellness-steps", data, null, () =>
+    renderWellnessStepsChart(containerEl, history)
+  );
 
   const avgGoal = data.length
     ? Math.round(data.reduce((a, b) => a + b.goal, 0) / data.length)
@@ -331,7 +484,7 @@ export function renderWellnessStepsChart(containerEl, history) {
             />
           }
         />
-        <Bar dataKey="steps" radius={[5, 5, 0, 0]} maxBarSize={24}>
+        <Bar dataKey="steps" radius={[5, 5, 0, 0]} maxBarSize={24} {...motion.barProps}>
           {data.map((entry, idx) => (
             <Cell
               key={`step-${idx}`}
@@ -358,6 +511,14 @@ export function renderWellnessRecoveryChart(containerEl, history, baselines = {}
   const stdVal = baselines?.recovery?.hrv_std_28d || 4;
   const bandLow = baseVal != null ? Math.round((baseVal - stdVal * 0.75) * 10) / 10 : null;
   const bandHigh = baseVal != null ? Math.round((baseVal + stdVal * 0.75) * 10) / 10 : null;
+
+  const motion = _resolveMotion(
+    containerEl,
+    "wellness-recovery",
+    data,
+    { baseVal, bandLow, bandHigh },
+    () => renderWellnessRecoveryChart(containerEl, history, baselines)
+  );
 
   const config = {
     hrv: { label: "HRV nocturna", color: "#EE5A2B" },
@@ -404,6 +565,7 @@ export function renderWellnessRecoveryChart(containerEl, history, baselines = {}
           strokeWidth={2.4}
           dot={{ r: 3.5, fill: "#EE5A2B" }}
           connectNulls
+          {...motion.lineProps}
         />
         <Line
           yAxisId="rhr"
@@ -414,6 +576,7 @@ export function renderWellnessRecoveryChart(containerEl, history, baselines = {}
           strokeDasharray="4 3"
           dot={false}
           connectNulls
+          {...motion.lineProps}
         />
       </ComposedChart>
     </ChartContainer>
