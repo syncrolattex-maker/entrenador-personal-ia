@@ -2325,6 +2325,356 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
   color: #FF7A33 !important;
 }
 
+/* ==========================================================================
+   FASE FIGMA 1 — INICIO / DASHBOARD (04 · Home · 82:2)
+   Tokens y geometría exactos de Stride / Foundations (208:126)
+   ========================================================================== */
+
+@media (max-width: 1023px) {
+  body:has(#tab-dashboard.active) .app-topbar {
+    display: none !important;
+  }
+
+  body:has(#tab-dashboard.active) .app-container {
+    padding: 0 !important;
+  }
+
+  #tab-dashboard.active {
+    padding: 18px 20px calc(108px + env(safe-area-inset-bottom, 0px)) 20px;
+  }
+
+  #tab-dashboard.active::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 112px;
+    background: linear-gradient(180deg, rgba(245, 245, 244, 0) 0%, #F5F5F4 62%);
+    pointer-events: none;
+    z-index: 900;
+  }
+}
+
+/* Cabecera de saludo (82:3) */
+#tab-dashboard .stride-home-header {
+  padding: 4px 0 0;
+  margin-bottom: 14px;
+}
+
+#tab-dashboard .stride-date-caption {
+  font-family: var(--font-family);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #6B6B6B;
+}
+
+#tab-dashboard .stride-greeting-title {
+  font-family: var(--font-family);
+  font-size: 26px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  color: #111111;
+  margin: 0;
+}
+
+#tab-dashboard .stride-icon-circle-btn,
+#tab-dashboard .stride-avatar-pill {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid #E8E8E6;
+  box-shadow: none;
+  font-size: 14px;
+  font-weight: 600;
+  color: #111111;
+}
+
+/* Tira semanal L–D (82:14) */
+#tab-dashboard .stride-week-strip {
+  padding: 0 0 12px;
+  gap: 0;
+}
+
+#tab-dashboard .stride-day-col {
+  gap: 6px;
+  padding: 2px 0;
+}
+
+#tab-dashboard .stride-day-letter {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #6B6B6B;
+}
+
+#tab-dashboard .stride-day-col.is-today .stride-day-letter {
+  font-weight: 600;
+  color: #111111;
+}
+
+#tab-dashboard .stride-day-num {
+  width: 36px;
+  height: 36px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #111111;
+}
+
+#tab-dashboard .stride-day-col.is-today .stride-day-num {
+  background: #111111;
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+#tab-dashboard .stride-day-dot {
+  width: 4px;
+  height: 4px;
+}
+
+#tab-dashboard .stride-day-col.is-done .stride-day-dot {
+  background: #111111;
+}
+
+#tab-dashboard .stride-day-col.is-today .stride-day-dot {
+  background: #EE5A2B;
+}
+
+#tab-dashboard .stride-day-col.is-planned .stride-day-dot {
+  background: #C9C9C6;
+}
+
+/* Hero oscuro principal (82:61) */
+#tab-dashboard .stride-hero-card {
+  background:
+    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
+    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
+    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
+  border-radius: 28px;
+  min-height: 321px;
+  padding: 12px 18px 18px;
+  box-shadow: 0px 16px 32px 0px rgba(17, 17, 17, 0.16);
+}
+
+#tab-dashboard .stride-hero-route-svg {
+  inset: 44px 18px 116px 18px;
+  width: calc(100% - 36px);
+  height: 118px;
+  opacity: 0.94;
+}
+
+#tab-dashboard .stride-time-pill {
+  height: 28px;
+  padding: 0 10px;
+  gap: 6px;
+  background: rgba(17, 17, 17, 0.35);
+  backdrop-filter: blur(32px);
+  -webkit-backdrop-filter: blur(32px);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #FFFFFF;
+}
+
+#tab-dashboard .stride-dot-orange {
+  width: 6px;
+  height: 6px;
+  background: #EE5A2B;
+}
+
+#tab-dashboard .stride-garmin-tag {
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: #8C8C8C;
+}
+
+#tab-dashboard .stride-hero-main-row {
+  margin-top: 112px;
+  gap: 14px;
+  align-items: flex-end;
+}
+
+#tab-dashboard .stride-hero-kicker {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.08em;
+  color: #A3A3A3;
+}
+
+#tab-dashboard .stride-hero-title {
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+  color: #FFFFFF;
+}
+
+#tab-dashboard .stride-hero-subtitle {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: #A3A3A3;
+}
+
+#tab-dashboard .stride-hero-play-btn {
+  width: 52px;
+  height: 52px;
+  background: #FFFFFF;
+  color: #111111;
+  box-shadow: 0px 4px 12px 0px rgba(17, 17, 17, 0.16);
+}
+
+#tab-dashboard .stride-hero-wave-svg {
+  height: 30px;
+  margin-top: 12px;
+}
+
+/* Up Next (82:94 + 82:101) */
+#tab-dashboard .stride-up-next-wrap {
+  margin-top: 16px;
+  gap: 10px;
+}
+
+#tab-dashboard .stride-up-next-wrap .stride-section-title {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: #111111;
+}
+
+#tab-dashboard .stride-up-next-wrap .stride-section-link {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #6B6B6B;
+}
+
+#tab-dashboard #stride-up-next-card.stride-white-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+}
+
+#tab-dashboard .stride-up-next-item {
+  padding: 12px 14px;
+  gap: 12px;
+}
+
+#tab-dashboard .stride-up-next-item + .stride-up-next-item {
+  border-top: 1px solid #ECECEA;
+}
+
+#tab-dashboard .stride-mini-route {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: #F0F0EE;
+  border: 1px solid #ECECEA;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Tarjeta Gemini integrada al sistema Stride sin competir con el Hero */
+#tab-dashboard #home-ai-card.stride-home-ai-featured {
+  background: #FFFFFF !important;
+  border: 1px solid #ECECEA !important;
+  border-radius: 24px !important;
+  box-shadow: none !important;
+  color: #111111 !important;
+  padding: 18px !important;
+  margin-top: 16px;
+}
+
+#tab-dashboard #home-ai-card .headline-sm {
+  color: #111111 !important;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+#tab-dashboard #home-ai-card .stride-ai-badge {
+  background: #FBE6DE;
+  color: #C2421A;
+  border: 1px solid #F3C7B6;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+#tab-dashboard #home-ai-card .stride-home-kpi-pill {
+  background: #F5F5F4;
+  border: 1px solid #ECECEA;
+  border-radius: 14px;
+}
+
+#tab-dashboard #home-ai-card .stride-home-kpi-label {
+  color: #6B6B6B;
+}
+
+#tab-dashboard #home-ai-card .stride-home-kpi-val {
+  color: #111111;
+}
+
+#tab-dashboard #home-ai-card .stride-ai-summary,
+#tab-dashboard #home-ai-card .stride-ai-trend {
+  color: #333333;
+  font-size: 13px;
+}
+
+#tab-dashboard #home-ai-card .stride-ai-meta {
+  color: #6B6B6B;
+  font-size: 12px;
+}
+
+#tab-dashboard #home-ai-card .stride-ai-link-btn {
+  background: #111111;
+  color: #FFFFFF;
+  border-radius: 999px;
+}
+
+/* Navegación flotante inferior (82:135) */
+.bottom-dock-nav.stride-bottom-dock {
+  bottom: max(18px, env(safe-area-inset-bottom, 0px));
+  left: 20px;
+  right: 20px;
+  max-width: 350px;
+  height: 64px;
+  padding: 6px;
+  background: #FFFFFF;
+  border: 1px solid #E8E8E6;
+  border-radius: 999px;
+  box-shadow: 0px 8px 24px 0px rgba(17, 17, 17, 0.06);
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn {
+  color: #6B6B6B;
+  gap: 3px;
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn .tab-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn.active {
+  background: #111111;
+  color: #FFFFFF;
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn.active .tab-label {
+  font-weight: 600;
+}
+
+
 
 
 

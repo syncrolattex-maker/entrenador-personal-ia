@@ -3793,7 +3793,7 @@ function renderWeeklyPlan(plan) {
             curX = xEnd;
           });
           pts.push("L340 30");
-          waveSvg.innerHTML = `<path d="${pts.join(" ")}" fill="none" stroke="#EE5A2B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>`;
+          waveSvg.innerHTML = `<defs><linearGradient id="strideWaveGradDyn" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#FFA463"/><stop offset="50%" stop-color="#EE5A2B"/><stop offset="100%" stop-color="#C93218"/></linearGradient></defs><path d="${pts.join(" ")}" fill="none" stroke="url(#strideWaveGradDyn)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
         }
         if (window.AaronCharts) window.AaronCharts.animate(heroCard);
       }
@@ -3824,16 +3824,16 @@ function renderWeeklyPlan(plan) {
           const miniIcon = isFuerzaNext
             ? `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6.5 6.5 11 11"/><path d="m21 21-1-1"/><path d="m3 3 1 1"/><path d="m18 22 4-4"/><path d="m2 6 4-4"/></svg>`
             : isBiciNext
-            ? `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18.5" cy="17.5" r="3.5"/><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="15" cy="5" r="1"/><path d="M12 17.5V14l-3-3 4-3 2 3h2"/></svg>`
-            : `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="15" cy="4" r="2"/><path d="M10.5 9.5 7 11.5l1 3.5"/><path d="m14 9.5 3.5 2.5 2.5-.5"/><path d="m13.5 9.5-2.5 5 3.5 2.5 1.5 4.5"/><path d="m11 14.5-4 2.5-2 3.5"/></svg>`;
+            ? `<svg width="28" height="28" viewBox="0 0 48 48" fill="none"><path d="M4 14H44M14 4V44M34 4V44M4 32H44" stroke="#E2E2DF" stroke-width="1"/><path d="M10 34 C16 28, 22 14, 30 18 C36 21, 38 12, 40 12" stroke="${strokeCol}" stroke-width="2.6" stroke-linecap="round"/><circle cx="10" cy="34" r="3" fill="${strokeCol}"/></svg>`
+            : `<svg width="48" height="48" viewBox="0 0 48 48" fill="none"><path d="M0 14H48M16 0V48M32 0V48M0 34H48" stroke="#E2E2DF" stroke-width="1"/><path d="M12 31 L16 17 L28 14 L36 23 L32 34 L19 35 Z" stroke="${strokeCol}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
           return `
             <button type="button" class="stride-up-next-item" onclick="startPlannedWorkout(${idx})">
               <div class="stride-mini-route">${miniIcon}</div>
               <div style="flex:1; min-width:0;">
-                <div style="font-weight:700; font-size:0.95rem; color:var(--on-surface); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${d.titulo}</div>
-                <div class="body-xs" style="margin-top:2px;">${metaParts.join(" · ")}</div>
+                <div style="font-weight:600; font-size:15px; line-height:1.3; color:#111111; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${d.titulo}</div>
+                <div style="font-weight:400; font-size:13px; line-height:1.3; color:#6B6B6B; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${metaParts.join(" · ")}</div>
               </div>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#8A8A94" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9A9A9A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
           `;
         }).join("");

@@ -90,9 +90,9 @@ class TestChartMotionSystem(unittest.TestCase):
     def test_cache_versions_and_assets_aligned(self):
         html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         sw = (ROOT / "static" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('CACHE_NAME = "aaronfit-cache-v137"', sw)
-        self.assertIn('/shadcn-charts.js?v=137', html)
-        self.assertIn('/chart-animations.js?v=137', html)
-        self.assertIn('/app.js?v=137', html)
+        self.assertIn('CACHE_NAME = "aaronfit-cache-v138"', sw)
+        self.assertIn('/shadcn-charts.js?v=138', html)
+        self.assertIn('/chart-animations.js?v=138', html)
+        self.assertIn('/app.js?v=138', html)
         self.assertTrue((ROOT / "static" / "shadcn-charts.js").exists())
         self.assertTrue((ROOT / "static" / "shadcn-charts.css").exists())

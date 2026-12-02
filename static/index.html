@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=137">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=137">
-  <link rel="stylesheet" href="/theme-stitch.css?v=128">
+  <link rel="stylesheet" href="/style.css?v=138">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=138">
+  <link rel="stylesheet" href="/theme-stitch.css?v=138">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -169,8 +169,24 @@
               </div>
 
               <svg class="stride-hero-wave-svg" viewBox="0 0 340 36" preserveAspectRatio="none" aria-hidden="true">
-                <path d="M0 30 L34 30 C44 30 48 12 58 12 L96 12 C106 12 110 26 120 26 L142 26 C152 26 156 8 166 8 L208 8 C218 8 222 26 232 26 L256 26 C266 26 270 12 280 12 L306 12 C316 12 320 30 330 30 L340 30" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2" stroke-linecap="round"/>
+                <defs>
+                  <linearGradient id="strideWaveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#FFA463"/>
+                    <stop offset="50%" stop-color="#EE5A2B"/>
+                    <stop offset="100%" stop-color="#C93218"/>
+                  </linearGradient>
+                </defs>
+                <path d="M0 30 L34 30 C44 30 48 12 58 12 L96 12 C106 12 110 26 120 26 L142 26 C152 26 156 8 166 8 L208 8 C218 8 222 26 232 26 L256 26 C266 26 270 12 280 12 L306 12 C316 12 320 30 330 30 L340 30" fill="none" stroke="url(#strideWaveGrad)" stroke-width="2.2" stroke-linecap="round"/>
               </svg>
+            </div>
+
+            <!-- Stride 04 · Up Next (inmediatamente debajo del Hero, según Figma 82:2) -->
+            <div id="stride-up-next-wrap" class="stride-up-next-wrap" style="display: none;">
+              <div class="stride-section-head">
+                <h2 class="stride-section-title">Próximos entrenos</h2>
+                <a href="/plan" class="stride-section-link" onclick="navigateTo(event, '/plan', 'tab-training')">Ver plan</a>
+              </div>
+              <div id="stride-up-next-card" class="stride-white-card"></div>
             </div>
 
             <!-- Stride 12 · Estado Deportivo & Interpretación IA (Gemini) -->
@@ -397,14 +413,6 @@
             </section>
 
             <!-- Stride "Up next" (Próximos entrenos) -->
-            <div id="stride-up-next-wrap" class="stride-up-next-wrap" style="display: none;">
-              <div class="stride-section-head">
-                <h2 class="stride-section-title">Próximos entrenos</h2>
-                <a href="/plan" class="stride-section-link" onclick="navigateTo(event, '/plan', 'tab-training')">Ver plan →</a>
-              </div>
-              <div id="stride-up-next-card" class="stride-white-card"></div>
-            </div>
-
             <!-- Strava-style Garmin Activities Feed -->
             <div id="dashboard-feed-wrap" class="dashboard-feed-wrap">
               <div class="feed-section-header">
@@ -2167,8 +2175,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=137"></script>
-  <script src="/chart-animations.js?v=137"></script>
-  <script src="/app.js?v=137"></script>
+  <script src="/shadcn-charts.js?v=138"></script>
+  <script src="/chart-animations.js?v=138"></script>
+  <script src="/app.js?v=138"></script>
 </body>
 </html>
