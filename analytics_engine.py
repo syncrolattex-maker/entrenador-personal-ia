@@ -389,11 +389,22 @@ def compute_training_load_ewma(
     today = ref_date or date.today()
     by_date = {str(d.get("date"))[:10]: d for d in daily_summaries if d.get("date")}
     earliest_confirmed = min(by_date.keys()) if by_date else None
-    warmup_start = today - timedelta(days=output_days + 89)
-    output_start = today - timedelta(days=output_days - 1)
+    output_start = today - timedelta(days=max(1, int(output_days)) - 1)
+    if earliest_confirmed:
+        try:
+            earliest_dt = date.fromisoformat(earliest_confirmed)
+            warmup_start = min(output_start, earliest_dt)
+        except ValueError:
+            warmup_start = output_start
+    else:
+        warmup_start = output_start
 
     ctl, atl = 0.0, 0.0
     curve: List[Dict[str, Any]] = []
+    recent_42d_start = today - timedelta(days=41)
+    recent_42d_active = 0
+    recent_42d_confirmed = 0
+    total_active_days = 0
     active_days_in_output = 0
     confirmed_rest_days = 0
     unconfirmed_days = 0
@@ -405,6 +416,14 @@ def compute_training_load_ewma(
         ds = d.isoformat()
         row = by_date.get(ds)
         is_confirmed = earliest_confirmed is not None and ds >= earliest_confirmed
+        has_act = bool(row and int(row.get("activities_count") or 0) > 0)
+        if has_act:
+            total_active_days += 1
+        if d >= recent_42d_start:
+            if is_confirmed:
+                recent_42d_confirmed += 1
+            if has_act:
+                recent_42d_active += 1
         day_tss = float(row.get("relative_effort") or 0.0) if row else 0.0
         is_estimated_day = False
         if day_tss == 0.0 and row and float(row.get("total_min") or 0.0) > 0:
@@ -416,7 +435,7 @@ def compute_training_load_ewma(
         tsb = ctl - atl
 
         if d >= output_start:
-            if row and int(row.get("activities_count") or 0) > 0:
+            if has_act:
                 active_days_in_output += 1
                 if is_estimated_day:
                     estimated_load_days += 1
@@ -431,10 +450,15 @@ def compute_training_load_ewma(
                 "tsb": round(tsb, 1),
                 "day_tss": round(day_tss, 1),
                 "load_type": "estimated_duration" if is_estimated_day else ("calculated_trimp" if day_tss > 0 else "none"),
-                "day_status": "active" if (row and int(row.get("activities_count") or 0) > 0) else ("rest" if is_confirmed else "unconfirmed_no_data"),
+                "day_status": "active" if has_act else ("rest" if is_confirmed else "unconfirmed_no_data"),
             })
 
-    sample_quality = "high" if active_days_in_output >= 25 else "medium" if active_days_in_output >= 10 else "insufficient"
+    if recent_42d_active >= 15 and recent_42d_confirmed >= 28:
+        sample_quality = "high"
+    elif recent_42d_active >= 6:
+        sample_quality = "medium"
+    else:
+        sample_quality = "insufficient"
     latest = curve[-1] if curve else {"ctl": 0.0, "atl": 0.0, "tsb": 0.0}
 
     return {
@@ -442,7 +466,12 @@ def compute_training_load_ewma(
         "daily_load_source": "relative_effort (TRIMP por FC/duración; estimación 0.8×min en días sin FC)",
         "is_official_garmin_metric": False,
         "sample_quality": sample_quality,
+        "sample_quality_window_days": 42,
+        "recent_42d_active_days": recent_42d_active,
+        "recent_42d_confirmed_days": recent_42d_confirmed,
         "active_days": active_days_in_output,
+        "total_active_days": total_active_days,
+        "warmup_start": warmup_start.isoformat(),
         "estimated_load_days": estimated_load_days,
         "confirmed_rest_days": confirmed_rest_days,
         "unconfirmed_days": unconfirmed_days,

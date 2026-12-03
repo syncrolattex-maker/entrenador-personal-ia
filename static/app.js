@@ -258,10 +258,12 @@ async function loadDashboardSummary(force = false) {
     }
     const data = await res.json();
     if (data.garmin_status) {
+      window._garminReadonlyMode = Boolean(data.garmin_status.readonly);
       updateGarminUI(
         data.garmin_status.connected,
         data.garmin_status.profile,
-        data.garmin_status.write_connected
+        data.garmin_status.write_connected,
+        data.garmin_status.readonly
       );
     }
     if (data.estado_atleta) {
@@ -2371,7 +2373,20 @@ function renderTrainingTab(plan) {
   const calEl = document.getElementById("training-weekly-calendar");
   if (!calEl || !Array.isArray(plan.dias)) return;
 
-  const authNotice = plan.garmin_write_ready === false
+  const isReadonlyMode = Boolean(plan.garmin_readonly || window._garminReadonlyMode);
+  window._garminReadonlyMode = isReadonlyMode;
+  const syncWeekBtn = document.getElementById("btn-sync-week-garmin");
+  if (syncWeekBtn) {
+    syncWeekBtn.disabled = isReadonlyMode;
+    syncWeekBtn.title = isReadonlyMode ? "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1)" : "";
+    syncWeekBtn.style.opacity = isReadonlyMode ? "0.55" : "";
+  }
+
+  const authNotice = isReadonlyMode
+    ? `<div style="padding:10px 12px; border-radius:12px; background:#F5F5F4; border:1px solid #ECECEA; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+         <span class="body-xs" style="color:var(--on-surface);"><strong>Modo solo lectura Garmin activo:</strong> Las escrituras en Garmin Connect están bloqueadas por seguridad (<code>AARONFIT_GARMIN_READONLY=1</code>).</span>
+       </div>`
+    : plan.garmin_write_ready === false
     ? `<div style="padding:10px 12px; border-radius:12px; background:#FFF2EB; border:1px solid rgba(255,85,0,0.28); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
          <span class="body-xs" style="color:var(--on-surface);"><strong>Garmin Calendario:</strong> Tu conexión actual (<code>GCDC_</code>) es solo lectura. Vincula tu email y contraseña de Garmin Connect para que las sesiones se envíen solas al calendario y al reloj.</span>
          <a href="/perfil" class="btn btn-primary" style="padding:6px 12px; font-size:0.76rem; text-decoration:none;" onclick="navigateTo(event, '/perfil', 'tab-profile')">Vincular en Perfil</a>
@@ -3477,14 +3492,16 @@ async function checkGarminStatus() {
     const res = await fetch("/api/garmin/status");
     if (!res.ok) return;
     const data = await res.json();
-    updateGarminUI(data.connected, data.profile, data.write_connected);
+    window._garminReadonlyMode = Boolean(data.readonly);
+    updateGarminUI(data.connected, data.profile, data.write_connected, data.readonly);
   } catch (e) {
     console.warn("Garmin status check failed:", e);
   }
 }
 
-function updateGarminUI(connected, profile, writeConnected = false) {
+function updateGarminUI(connected, profile, writeConnected = false, readonly = false) {
   state.garminConnected = !!connected;
+  const isReadonly = Boolean(readonly || window._garminReadonlyMode);
   const dashDisBanner = document.getElementById("wellness-dash-disconnected-banner");
   if (dashDisBanner) {
     dashDisBanner.style.display = connected ? "none" : "flex";
@@ -3499,15 +3516,17 @@ function updateGarminUI(connected, profile, writeConnected = false) {
   if (!badge || !loginForm || !connectedPanel) return;
 
   if (connected) {
-    badge.textContent = writeConnected ? "Lectura + Reloj OK" : "Lectura Activa";
-    badge.style.background = "rgba(0, 174, 239, 0.18)";
-    badge.style.color = "#00AEEF";
+    badge.textContent = isReadonly ? "Solo lectura" : (writeConnected ? "Lectura + Reloj OK" : "Lectura Activa");
+    badge.style.background = isReadonly ? "rgba(180, 83, 9, 0.14)" : "rgba(0, 174, 239, 0.18)";
+    badge.style.color = isReadonly ? "#B45309" : "#00AEEF";
     connectedPanel.style.display = "flex";
     loginForm.style.display = writeConnected ? "none" : "flex";
     if (writeStatus) {
-      writeStatus.textContent = writeConnected
-        ? "✅ ENVÍO AUTOMÁTICO AL RELOJ ACTIVO"
-        : "ENVÍO AUTOMÁTICO AL RELOJ: INICIA SESIÓN CON TU CUENTA GARMIN";
+      writeStatus.textContent = isReadonly
+        ? "🔒 MODO SOLO LECTURA ACTIVO (AARONFIT_GARMIN_READONLY=1)"
+        : (writeConnected
+            ? "✅ ENVÍO AUTOMÁTICO AL RELOJ ACTIVO"
+            : "ENVÍO AUTOMÁTICO AL RELOJ: INICIA SESIÓN CON TU CUENTA GARMIN");
     }
     if (profile && profile.nombre && summaryText) {
       const vo2 = profile.vo2max_carrera ? ` • VO2 Máx: ${profile.vo2max_carrera}` : "";

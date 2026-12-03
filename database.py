@@ -2424,3 +2424,96 @@ def list_garmin_workout_syncs(garmin_account_id: str = "default") -> List[Dict[s
     rows = _rows_to_dicts(cur, cur.fetchall())
     conn.close()
     return rows
+
+
+def get_data_health_report() -> Dict[str, Any]:
+    """
+    Returns a read-only, non-sensitive summary of database health and data
+    completeness across activities, wellness, streams, gear, and Garmin syncs.
+    Compatible with both SQLite and PostgreSQL.
+    """
+    init_db()
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        backend = "postgresql" if is_postgres_active() else "sqlite"
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN avg_hr IS NOT NULL AND avg_hr > 0 THEN 1 ELSE 0 END) AS with_hr,
+                SUM(CASE WHEN polyline_json IS NOT NULL AND LENGTH(polyline_json) > 4 THEN 1 ELSE 0 END) AS with_polyline,
+                MIN(CASE WHEN start_date IS NOT NULL AND start_date <> '' THEN start_date END) AS earliest_date,
+                MAX(CASE WHEN start_date IS NOT NULL AND start_date <> '' THEN start_date END) AS latest_date
+            FROM activities
+            """
+        )
+        act_row = _rows_to_dicts(cur, [cur.fetchone()])[0]
+
+        cur.execute("SELECT COUNT(*) AS cnt FROM activity_streams")
+        streams_cnt = int((_rows_to_dicts(cur, [cur.fetchone()])[0] or {}).get("cnt") or 0)
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) AS total_days,
+                SUM(CASE WHEN day_status = 'complete' THEN 1 ELSE 0 END) AS complete_days,
+                SUM(CASE WHEN day_status = 'partial' THEN 1 ELSE 0 END) AS partial_days,
+                SUM(CASE WHEN sleep_total_sec IS NOT NULL AND sleep_total_sec > 0 THEN 1 ELSE 0 END) AS with_sleep,
+                SUM(CASE WHEN hrv_last_night IS NOT NULL AND hrv_last_night > 0 THEN 1 ELSE 0 END) AS with_hrv,
+                SUM(CASE WHEN resting_hr IS NOT NULL AND resting_hr > 0 THEN 1 ELSE 0 END) AS with_resting_hr,
+                MAX(date) AS latest_date
+            FROM daily_wellness
+            """
+        )
+        well_row = _rows_to_dicts(cur, [cur.fetchone()])[0]
+
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) AS total_records,
+                SUM(CASE WHEN schedule_status IN ('scheduled', 'already_scheduled') THEN 1 ELSE 0 END) AS scheduled_records
+            FROM garmin_workout_sync
+            """
+        )
+        sync_row = _rows_to_dicts(cur, [cur.fetchone()])[0]
+
+        cur.execute("SELECT COUNT(*) AS cnt FROM personal_records")
+        pr_cnt = int((_rows_to_dicts(cur, [cur.fetchone()])[0] or {}).get("cnt") or 0)
+
+        cur.execute("SELECT COUNT(*) AS cnt FROM gear WHERE active = 1")
+        gear_cnt = int((_rows_to_dicts(cur, [cur.fetchone()])[0] or {}).get("cnt") or 0)
+
+        cur.execute("SELECT COUNT(*) AS cnt FROM segments")
+        seg_cnt = int((_rows_to_dicts(cur, [cur.fetchone()])[0] or {}).get("cnt") or 0)
+
+        return {
+            "db_backend": backend,
+            "activities": {
+                "total": int(act_row.get("total") or 0),
+                "with_hr": int(act_row.get("with_hr") or 0),
+                "with_polyline": int(act_row.get("with_polyline") or 0),
+                "with_streams": streams_cnt,
+                "earliest_date": act_row.get("earliest_date"),
+                "latest_date": act_row.get("latest_date"),
+            },
+            "wellness": {
+                "total_days": int(well_row.get("total_days") or 0),
+                "complete_days": int(well_row.get("complete_days") or 0),
+                "partial_days": int(well_row.get("partial_days") or 0),
+                "with_sleep": int(well_row.get("with_sleep") or 0),
+                "with_hrv": int(well_row.get("with_hrv") or 0),
+                "with_resting_hr": int(well_row.get("with_resting_hr") or 0),
+                "latest_date": well_row.get("latest_date"),
+            },
+            "garmin_workout_sync": {
+                "total_records": int(sync_row.get("total_records") or 0),
+                "scheduled_records": int(sync_row.get("scheduled_records") or 0),
+            },
+            "personal_records_count": pr_cnt,
+            "gear_count": gear_cnt,
+            "segments_count": seg_cnt,
+        }
+    finally:
+        conn.close()

@@ -1998,11 +1998,13 @@ async def garmin_set_key(payload: GarminKeyPayload):
 @app.get("/api/garmin/status")
 async def garmin_status():
     write_connected = garmin_client.has_garmin_write_session()
+    readonly = garmin_client.is_garmin_readonly()
     connected = bool(garmin_client.get_saved_personal_key()) or write_connected
     profile = garmin_client.get_garmin_athlete_profile(use_cache=True) if connected else {}
     return {
         "connected": connected,
         "write_connected": write_connected,
+        "readonly": readonly,
         "db_backend": "postgresql" if database.is_postgres_active() else "sqlite",
         "profile": profile,
     }
@@ -2147,6 +2149,11 @@ async def garmin_send_workout(workout: dict):
     Sends a generated workout (Fuerza or Carrera) directly to the user's Garmin watch
     if an OAuth session is active, or prepares a native Garmin .FIT download.
     """
+    if garmin_client.is_garmin_readonly():
+        return {
+            "status": "readonly_blocked",
+            "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
+        }
     res = garmin_client.send_workout_to_garmin_watch(workout)
     return res
 
@@ -2710,9 +2717,11 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         "sessions": [],
     }
     write_ready = garmin_client.has_garmin_write_session()
-    plan["garmin_write_ready"] = write_ready
-    if not write_ready or os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1":
-        return {"plan": plan, "summary": summary, "needs_login": not write_ready}
+    readonly = garmin_client.is_garmin_readonly()
+    plan["garmin_readonly"] = readonly
+    plan["garmin_write_ready"] = bool(write_ready and not readonly)
+    if not write_ready or readonly:
+        return {"plan": plan, "summary": summary, "needs_login": not write_ready, "readonly": readonly}
 
     dias = plan.get("dias") or []
     pending_days = [
@@ -2832,7 +2841,9 @@ def _get_or_create_locked_weekly_plan(
                     refreshed = _refresh_locked_plan_progress(locked_plan, history)
                     if sync_garmin:
                         return _sync_weekly_plan_to_garmin_calendar(refreshed)
-                    refreshed["garmin_write_ready"] = garmin_client.has_garmin_write_session()
+                    readonly = garmin_client.is_garmin_readonly()
+                    refreshed["garmin_readonly"] = readonly
+                    refreshed["garmin_write_ready"] = bool(garmin_client.has_garmin_write_session() and not readonly)
                     return refreshed
             except Exception:
                 pass
@@ -2841,7 +2852,9 @@ def _get_or_create_locked_weekly_plan(
     database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
     if sync_garmin:
         return _sync_weekly_plan_to_garmin_calendar(plan)
-    plan["garmin_write_ready"] = garmin_client.has_garmin_write_session()
+    readonly = garmin_client.is_garmin_readonly()
+    plan["garmin_readonly"] = readonly
+    plan["garmin_write_ready"] = bool(garmin_client.has_garmin_write_session() and not readonly)
     return plan
 
 
@@ -2924,6 +2937,22 @@ async def get_plan_semanal():
 
 @app.post("/api/training/sync-garmin-calendar")
 async def post_sync_weekly_to_garmin():
+    if garmin_client.is_garmin_readonly():
+        return {
+            "status": "readonly_blocked",
+            "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
+            "scheduled_count": 0,
+            "sync_summary": {
+                "checked_count": 0,
+                "already_exists_count": 0,
+                "uploaded_count": 0,
+                "updated_count": 0,
+                "already_scheduled_count": 0,
+                "scheduled_new_count": 0,
+                "needs_review_count": 0,
+                "errors_count": 0,
+            },
+        }
     if not garmin_client.has_garmin_write_session():
         return {
             "status": "needs_garmin_login",
@@ -3960,6 +3989,7 @@ async def api_dashboard_summary(refresh: bool = False):
         "garmin_status": {
             "connected": connected,
             "write_connected": write_connected,
+            "readonly": garmin_client.is_garmin_readonly(),
             "profile": profile,
         },
         "estado_atleta": estado,

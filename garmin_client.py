@@ -266,6 +266,11 @@ def _restore_tokens_from_db() -> bool:
         return False
 
 
+def is_garmin_readonly() -> bool:
+    """True when AARONFIT_GARMIN_READONLY=1 blocks all Garmin Connect write operations."""
+    return os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1"
+
+
 def has_garmin_write_session() -> bool:
     """True when OAuth tokens (or email/password env) exist for uploading & scheduling workouts."""
     if _restore_tokens_from_db():
@@ -1083,6 +1088,8 @@ def _get_active_write_adapter() -> Optional[Dict[str, Any]]:
 
 
 def _api_call(adapter: Dict[str, Any], path: str, method: str = "GET", json_body: Optional[dict] = None, params: Optional[dict] = None) -> Any:
+    if is_garmin_readonly() and str(method or "GET").strip().upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        raise RuntimeError("Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.")
     client = adapter["client"]
     if adapter["kind"] == "garth":
         kwargs: Dict[str, Any] = {"method": method}
@@ -1337,7 +1344,7 @@ def sync_workout_to_garmin_idempotent(
     import uuid
     import database
 
-    if os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1":
+    if is_garmin_readonly():
         return {
             "status": "readonly_blocked",
             "upload_status": "failed",
