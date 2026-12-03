@@ -653,16 +653,28 @@
             </div>
 
             <div id="summit-ai-card" class="stride-exp-dark-card stride-ai-detail-card">
-              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
                 <div>
-                  <span class="label-caps" style="color:#FF7A33;">ENTRENADOR IA · GEMINI</span>
-                  <h2 class="headline-sm" style="margin:2px 0 0; color:#FFFFFF;">Interpretación del Rendimiento</h2>
+                  <span class="label-caps" style="color:#FF7A33;">GEMINI COACH V1 · ENTRENADOR IA</span>
+                  <h2 class="headline-sm" style="margin:2px 0 0; color:#FFFFFF;">Interpretación y Recomendación</h2>
                 </div>
-                <button type="button" id="summit-ai-refresh-btn" class="stride-ai-refresh-btn" onclick="loadAnalyticsOverviewAndAI(true)">Actualizar</button>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <span id="coach-source-badge" class="coach-source-pill is-deterministic">Cargando...</span>
+                  <button type="button" id="summit-ai-refresh-btn" class="stride-ai-refresh-btn" onclick="refreshGeminiCoachPanel()">Actualizar</button>
+                </div>
               </div>
-              <div id="summit-ai-body" class="stride-ai-body">
-                <p class="stride-ai-summary">Generando lectura inteligente de tu evolución, eficiencia y carga...</p>
+              <div id="coach-v1-briefing" class="stride-ai-body">
+                <p class="stride-ai-summary">Analizando carga, evolución de 6 semanas, eficiencia y recuperación...</p>
               </div>
+              <div id="summit-ai-body" class="stride-ai-body" style="display:none;"></div>
+              <form id="coach-ask-form" class="coach-ask-form" onsubmit="submitGeminiCoachQuestion(event)">
+                <label for="coach-ask-input" class="stride-ai-section-title" style="margin-bottom:2px;">Consulta al entrenador (con tu contexto real)</label>
+                <div class="coach-ask-row">
+                  <input id="coach-ask-input" class="coach-ask-input" type="text" maxlength="240" placeholder="Ej: ¿Cómo va mi carga respecto a las últimas 6 semanas?" autocomplete="off" />
+                  <button id="coach-ask-submit" type="submit" class="coach-ask-btn">Preguntar</button>
+                </div>
+              </form>
+              <div id="coach-ask-result" class="coach-ask-result" style="display:none;"></div>
             </div>
           </div>
         </div>

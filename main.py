@@ -306,16 +306,29 @@ async def get_intervals_history() -> List[dict]:
 async def get_wko5_metrics() -> dict:
     """
     Fetches WKO5 (Banister Impulse-Response Model) physiological metrics from Intervals.icu.
-    Petición GET a https://intervals.icu/api/v1/athlete/0/fitness pasando como parámetros
-    oldest y newest la fecha de hoy (YYYY-MM-DD).
-    Autenticación: Basic Auth con ("API_KEY", os.getenv("INTERVALS_API_KEY")).
-    Returns: { "ctl_fitness": float, "atl_fatiga": float, "tsb_forma": float }
+    When INTERVALS_API_KEY is absent or Intervals.icu is unreachable, falls back to
+    AaronFit Engine EWMA over real Garmin daily_summaries, or returns None (never fake 0.0).
     """
-    api_key = os.getenv("INTERVALS_API_KEY")
-    default_metrics = {"ctl_fitness": 0.0, "atl_fatiga": 0.0, "tsb_forma": 0.0}
+    def _fallback_from_engine() -> dict:
+        try:
+            summaries = database.get_daily_summaries()
+            if summaries:
+                ewma = analytics_engine.compute_training_load_ewma(summaries, output_days=90)
+                latest = ewma.get("latest") or {}
+                if ewma.get("sample_quality") != "insufficient" or ewma.get("active_days", 0) > 0:
+                    return {
+                        "ctl_fitness": latest.get("ctl"),
+                        "atl_fatiga": latest.get("atl"),
+                        "tsb_forma": latest.get("tsb"),
+                        "source": "aaronfit_engine_ewma",
+                    }
+        except Exception as eng_err:
+            print(f"[WKO5] AaronFit Engine fallback error: {eng_err}")
+        return {"ctl_fitness": None, "atl_fatiga": None, "tsb_forma": None, "source": "unavailable"}
 
+    api_key = os.getenv("INTERVALS_API_KEY")
     if not api_key or api_key == "YOUR_INTERVALS_API_KEY":
-        return default_metrics
+        return _fallback_from_engine()
 
     from datetime import date
     today_str = date.today().isoformat()
@@ -360,7 +373,7 @@ async def get_wko5_metrics() -> dict:
     except Exception as e:
         print(f"[WKO5] Exception in get_wko5_metrics: {e}")
 
-    return default_metrics
+    return _fallback_from_engine()
 
 
 async def calcular_estado_atleta(history: Optional[List[dict]] = None) -> dict:
@@ -1459,9 +1472,9 @@ async def generar_analisis_plan_b(real_history: List[dict], db: dict, wko5_data:
                     yoga_count_7d += 1
 
     # WKO5 Banister Telemetry
-    tsb_val = wko5_data.get("tsb_forma", 0.0)
-    ctl_val = wko5_data.get("ctl_fitness", 0.0)
-    atl_val = wko5_data.get("atl_fatiga", 0.0)
+    tsb_val = wko5_data.get("tsb_forma")
+    ctl_val = wko5_data.get("ctl_fitness")
+    atl_val = wko5_data.get("atl_fatiga")
 
     # ── Intelligent Decision Tree for Aarón (43a, 1.83m, 93kg) ──
     rec_tipo = "Fuerza"
@@ -1469,7 +1482,7 @@ async def generar_analisis_plan_b(real_history: List[dict], db: dict, wko5_data:
     explicacion_semanal = f"Esta semana (Lunes-Domingo): {fuerza_count_7d}/3 Fuerza • {carrera_count_7d}/2 Carrera."
 
     # WKO5 High Fatigue Rule Override (TSB < -15)
-    if tsb_val < -15.0 and days_inactive <= 1:
+    if tsb_val is not None and tsb_val < -15.0 and days_inactive <= 1:
         rec_tipo = "Descanso"
         razon = f"¡Hola Aarón! Según la telemetría (TSB = {tsb_val}, Fatiga ATL = {atl_val}), tus reservas de recuperación están comprometidas. Hoy toca descanso activo y asimilación para proteger tus articulaciones."
 
@@ -3561,6 +3574,184 @@ async def api_analytics_ai_interpretation(days: int = 730, refresh: bool = False
         "interpretation": interpretation,
         "snapshot_scope": snapshot.get("data_scope"),
     }
+
+
+class CoachAskPayload(BaseModel):
+    question: str
+    refresh: bool = False
+    athlete_id: Optional[str] = None
+
+
+class CoachMemoryUpdatePayload(BaseModel):
+    athlete_id: Optional[str] = None
+    confirmed_profile: Optional[dict] = None
+    active_goals: Optional[list] = None
+    pending_hypotheses: Optional[list] = None
+
+
+def _resolve_coach_athlete_id(requested_athlete_id: Optional[str] = None) -> str:
+    """
+    Centralized server-side athlete resolver for single-user mode ('aaron').
+    Rejects any alternative athlete_id with HTTP 403.
+    NOTE: This prevents cross-athlete selection, NOT public unauthenticated access.
+    """
+    if requested_athlete_id is not None and str(requested_athlete_id).strip() not in ("", "aaron"):
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso denegado: AaronFit opera en modo monousuario ('aaron').",
+        )
+    return "aaron"
+
+
+def _build_coach_context_v1_from_db(athlete_id: str = "aaron") -> dict:
+    from datetime import date
+    resolved_id = _resolve_coach_athlete_id(athlete_id)
+    acts = database.get_activities_for_analytics(days=730)
+    summaries = database.get_daily_summaries()
+    hr_streams = database.get_cached_hr_zones(limit=200)
+
+    def _json_setting(key: str):
+        raw = database.get_setting(key)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except Exception:
+            return None
+
+    athlete_profile = _json_setting("garmin_athlete_profile")
+    race_goal = _json_setting("carrera_objetivo")
+    training_goals = _json_setting("training_goals")
+    raw_tp = database.get_setting("athlete_threshold_pace")
+    threshold_pace_sec = float(raw_tp) if raw_tp else None
+
+    today_str = date.today().isoformat()
+    try:
+        wellness_payload = _compute_wellness_payload(today_str, include_ai=False)
+    except Exception:
+        wellness_payload = None
+
+    coach_mem = database.build_coach_memory_snapshot(athlete_id=resolved_id, ref_date=today_str)
+
+    return analytics_engine.build_gemini_coach_context_v1(
+        acts,
+        summaries,
+        hr_streams,
+        athlete_profile=athlete_profile,
+        race_goal=race_goal,
+        training_goals=training_goals,
+        threshold_pace_sec=threshold_pace_sec,
+        wellness_payload=wellness_payload,
+        coach_memory=coach_mem,
+    )
+
+
+@app.get("/api/coach/context")
+async def api_coach_context(athlete_id: Optional[str] = None):
+    resolved_id = _resolve_coach_athlete_id(athlete_id)
+    if not garmin_client.is_garmin_connected():
+        raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+    ctx = _build_coach_context_v1_from_db(athlete_id=resolved_id)
+    return {"status": "ok", "context": ai_coach.sanitize_snapshot_for_gemini(ctx)}
+
+
+@app.get("/api/coach/briefing")
+async def api_coach_briefing(refresh: bool = False, athlete_id: Optional[str] = None):
+    resolved_id = _resolve_coach_athlete_id(athlete_id)
+    if not garmin_client.is_garmin_connected():
+        raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+    ctx = _build_coach_context_v1_from_db(athlete_id=resolved_id)
+    coach_resp = ai_coach.generate_gemini_coach_v1(
+        ctx,
+        athlete_id=resolved_id,
+        operation_type="briefing",
+        use_cache=not refresh,
+    )
+    if not coach_resp.get("cache_hit"):
+        database.record_coach_interaction(
+            athlete_id=resolved_id,
+            interaction_type="briefing",
+            question_summary=None,
+            recommendation=coach_resp.get("recomendacion_siguiente_entrenamiento"),
+            evidences=coach_resp.get("evidencias"),
+            source_mode=coach_resp.get("source_mode", "deterministic_fallback"),
+            source_data_hash=ctx.get("source_data_hash", ""),
+            confidence_level=(coach_resp.get("confianza") or {}).get("nivel"),
+            valid_until=ctx.get("reference_date"),
+        )
+    return {
+        "status": "ok",
+        "coach": coach_resp,
+        "context_summary": {
+            "schema_version": ctx.get("schema_version"),
+            "reference_date": ctx.get("reference_date"),
+            "source_data_hash": ctx.get("source_data_hash"),
+            "metadatos_metricas": ctx.get("metadatos_metricas"),
+        },
+    }
+
+
+@app.post("/api/coach/ask")
+async def api_coach_ask(payload: CoachAskPayload):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id)
+    if not garmin_client.is_garmin_connected():
+        raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+    q = (payload.question or "").strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="La pregunta no puede estar vacía.")
+    ctx = _build_coach_context_v1_from_db(athlete_id=resolved_id)
+    coach_resp = ai_coach.generate_gemini_coach_v1(
+        ctx,
+        question=q,
+        athlete_id=resolved_id,
+        operation_type="ask",
+        use_cache=not payload.refresh,
+    )
+    if not coach_resp.get("cache_hit"):
+        database.record_coach_interaction(
+            athlete_id=resolved_id,
+            interaction_type="ask",
+            question_summary=q,
+            recommendation=coach_resp.get("recomendacion_siguiente_entrenamiento"),
+            evidences=coach_resp.get("evidencias"),
+            source_mode=coach_resp.get("source_mode", "deterministic_fallback"),
+            source_data_hash=ctx.get("source_data_hash", ""),
+            confidence_level=(coach_resp.get("confianza") or {}).get("nivel"),
+            valid_until=ctx.get("reference_date"),
+        )
+    return {
+        "status": "ok",
+        "question": q,
+        "coach": coach_resp,
+        "context_summary": {
+            "schema_version": ctx.get("schema_version"),
+            "reference_date": ctx.get("reference_date"),
+            "source_data_hash": ctx.get("source_data_hash"),
+        },
+    }
+
+
+@app.get("/api/coach/memory")
+async def api_get_coach_memory(athlete_id: Optional[str] = None):
+    resolved_id = _resolve_coach_athlete_id(athlete_id)
+    snap = database.build_coach_memory_snapshot(athlete_id=resolved_id)
+    return {"status": "ok", "memory": snap}
+
+
+@app.post("/api/coach/memory")
+async def api_upsert_coach_memory(payload: CoachMemoryUpdatePayload):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id)
+    try:
+        updated = database.upsert_coach_memory(
+            athlete_id=resolved_id,
+            confirmed_profile=payload.confirmed_profile,
+            active_goals=payload.active_goals,
+            pending_hypotheses=payload.pending_hypotheses,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    ai_coach.invalidate_ai_cache()
+    return {"status": "ok", "memory": updated}
 
 
 @app.get("/api/analytics/compare")

@@ -1,6 +1,8 @@
 import os
+import hashlib
 import json
 import math
+import re
 import time
 import sqlite3
 import threading
@@ -218,30 +220,95 @@ def _get_conn():
 _DB_INITIALIZED = False
 
 
+def _ensure_coach_tables(cur, id_col: str) -> None:
+    """Idempotently creates Gemini Coach v1 tables and indexes without touching historical data."""
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS coach_memory (
+            id {id_col},
+            athlete_id TEXT NOT NULL DEFAULT 'aaron',
+            memory_version INTEGER NOT NULL DEFAULT 1,
+            memory_hash TEXT NOT NULL,
+            confirmed_profile_json TEXT,
+            active_goals_json TEXT,
+            aaronfit_history_summary_json TEXT,
+            pending_hypotheses_json TEXT,
+            updated_at TEXT NOT NULL,
+            UNIQUE (athlete_id)
+        )
+    """)
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS coach_interactions (
+            id {id_col},
+            athlete_id TEXT NOT NULL DEFAULT 'aaron',
+            interaction_type TEXT NOT NULL,
+            question_summary TEXT,
+            recommendation_json TEXT,
+            evidences_json TEXT,
+            source_mode TEXT NOT NULL,
+            source_data_hash TEXT NOT NULL,
+            confidence_level TEXT,
+            valid_until TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_coach_interactions_athlete_created "
+        "ON coach_interactions(athlete_id, created_at DESC)"
+    )
+
+
 def init_db() -> None:
-    """Creates the 4 core tables: activities, activity_streams, personal_records, gear."""
+    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach)."""
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
     conn = _get_conn()
     cur = conn.cursor()
     is_pg = _use_postgres() and not getattr(conn, "_is_sqlite", isinstance(conn, sqlite3.Connection))
+    id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    ph = "%s" if is_pg else "?"
 
-    # Fast-path on Vercel cold starts when schema is already at garmin_sync_v3 version
+    # Fast-path on Vercel cold starts: check independent Garmin and Coach schema versions
+    garmin_v3_ok = False
+    coach_v1_ok = False
     try:
-        cur.execute("SELECT value FROM app_settings WHERE key = 'schema_version_garmin_sync_v3'")
-        row = cur.fetchone()
-        if row and str(row[0]) == "1":
-            conn.close()
-            _DB_INITIALIZED = True
-            return
+        cur.execute(
+            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph})",
+            ("schema_version_garmin_sync_v3", "schema_version_coach_v1"),
+        )
+        ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
+        garmin_v3_ok = ver_map.get("schema_version_garmin_sync_v3") == "1"
+        coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
 
-    id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    if garmin_v3_ok and coach_v1_ok:
+        conn.close()
+        _DB_INITIALIZED = True
+        return
+
+    if garmin_v3_ok and not coach_v1_ok:
+        try:
+            _ensure_coach_tables(cur, id_col)
+            cur.execute(
+                f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                ("schema_version_coach_v1", "1"),
+            )
+            conn.commit()
+            _DB_INITIALIZED = True
+            return
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS activities (
@@ -525,6 +592,8 @@ def init_db() -> None:
         )
     """)
 
+    _ensure_coach_tables(cur, id_col)
+
     alter_stmts = (
         [
             "ALTER TABLE garmin_workout_sync ADD COLUMN IF NOT EXISTS locked_by TEXT",
@@ -592,14 +661,12 @@ def init_db() -> None:
         )
 
     ph = "%s" if is_pg else "?"
-    try:
+    for ver_key in ("schema_version_garmin_sync_v3", "schema_version_coach_v1"):
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            ("schema_version_garmin_sync_v3", "1"),
+            (ver_key, "1"),
         )
-    except Exception:
-        pass
 
     conn.commit()
     conn.close()
@@ -2517,3 +2584,509 @@ def get_data_health_report() -> Dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+# ==============================================================================
+# AARONFIT 2.0 — PERSISTENT COACH MEMORY & INTERACTIONS (SQLite + PostgreSQL)
+# ==============================================================================
+
+_SENSITIVE_MEMORY_KEYS = {
+    "password", "token", "access_token", "refresh_token", "api_key",
+    "email", "secret", "polyline", "raw_payload", "private_notes",
+}
+
+_INLINE_SECRET_RE = re.compile(
+    r"(GCDC_[A-Za-z0-9_\-]+|AIza[A-Za-z0-9_\-]{10,}|sk-[A-Za-z0-9_\-]{10,}|Bearer\s+[A-Za-z0-9._\-]+|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_text(val: str, max_len: int = 500) -> str:
+    cleaned = _INLINE_SECRET_RE.sub("[REDACTED]", val.strip())
+    return cleaned[:max_len]
+
+
+def _sanitize_memory_obj(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _sanitize_memory_obj(v)
+            for k, v in obj.items()
+            if str(k).lower() not in _SENSITIVE_MEMORY_KEYS
+        }
+    if isinstance(obj, list):
+        return [_sanitize_memory_obj(x) for x in obj]
+    if isinstance(obj, str):
+        return _sanitize_text(obj)
+    return obj
+
+
+def _safe_json_loads(raw: Optional[str], default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _recommendation_origin_for_mode(source_mode: Optional[str]) -> str:
+    sm = str(source_mode or "").strip()
+    if sm == "gemini_live":
+        return "recomendacion_gemini_previa"
+    if sm == "deterministic_preview":
+        return "preview_determinista"
+    return "recomendacion_determinista_previa"
+
+
+def _validate_active_goals(
+    goals: List[Dict[str, Any]],
+    existing_race_goal: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    if not isinstance(goals, list):
+        raise ValueError("active_goals debe ser una lista.")
+    validated: List[Dict[str, Any]] = []
+    seen_pairs = set()
+    by_date: Dict[str, str] = {}
+
+    for g in goals:
+        if not isinstance(g, dict):
+            raise ValueError("Cada objetivo en active_goals debe ser un objeto JSON.")
+        origen_raw = str(g.get("origen") or "").strip().lower()
+        if origen_raw in ("recomendacion_gemini_previa", "recomendacion_determinista_previa", "preview_determinista", "hipotesis"):
+            raise ValueError("No se puede guardar una recomendación previa o hipótesis como objetivo confirmado.")
+        nombre = _sanitize_text(str(g.get("nombre") or ""), max_len=140)
+        if not nombre:
+            raise ValueError("Cada objetivo debe incluir un nombre no vacío.")
+        fecha_raw = str(g.get("fecha") or "").strip()
+        try:
+            datetime.strptime(fecha_raw, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"Fecha de objetivo inválida '{fecha_raw}': debe tener formato YYYY-MM-DD.")
+
+        norm_name = re.sub(r"\s+", " ", nombre.lower())
+        if (norm_name, fecha_raw) in seen_pairs:
+            raise ValueError(f"Objetivo duplicado: '{nombre}' en {fecha_raw}.")
+        if fecha_raw in by_date and by_date[fecha_raw] != norm_name:
+            raise ValueError(f"Objetivos contradictorios en la misma fecha {fecha_raw}: '{by_date[fecha_raw]}' vs '{nombre}'.")
+        seen_pairs.add((norm_name, fecha_raw))
+        by_date[fecha_raw] = norm_name
+
+        if isinstance(existing_race_goal, dict) and existing_race_goal.get("nombre") and existing_race_goal.get("fecha"):
+            rg_date = str(existing_race_goal.get("fecha") or "").strip()[:10]
+            rg_name = re.sub(r"\s+", " ", str(existing_race_goal.get("nombre") or "").strip().lower())
+            if rg_date == fecha_raw and rg_name and rg_name != norm_name:
+                raise ValueError(
+                    f"Contradicción con carrera_objetivo actual ('{existing_race_goal.get('nombre')}' en {rg_date})."
+                )
+
+        item = _sanitize_memory_obj(dict(g))
+        item["nombre"] = nombre
+        item["fecha"] = fecha_raw
+        item["origen"] = "confirmado_usuario"
+        validated.append(item)
+
+    return validated
+
+
+def clear_coach_ai_caches() -> None:
+    """Clears analytics/wellness/coach_v1 cache entries from app_settings (SQLite & PostgreSQL)."""
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"DELETE FROM app_settings WHERE key IN ({p}, {p}, {p}) OR key LIKE {p}",
+            ("analytics_ai_cache_v1", "wellness_ai_cache_v1", "gemini_coach_v1_cache", "gemini_coach_v1_cache:%"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_coach_memory(athlete_id: str = "aaron") -> Optional[Dict[str, Any]]:
+    init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"""
+            SELECT athlete_id, memory_version, memory_hash,
+                   confirmed_profile_json, active_goals_json,
+                   aaronfit_history_summary_json, pending_hypotheses_json, updated_at
+            FROM coach_memory
+            WHERE athlete_id = {p}
+            """,
+            (aid,),
+        )
+        raw_row = cur.fetchone()
+        rows = _rows_to_dicts(cur, [raw_row]) if raw_row else []
+        row = rows[0] if rows else None
+        if not row:
+            return None
+        return {
+            "athlete_id": row["athlete_id"],
+            "memory_version": int(row.get("memory_version") or 1),
+            "memory_hash": row.get("memory_hash") or "",
+            "confirmed_profile": _safe_json_loads(row.get("confirmed_profile_json"), {}),
+            "active_goals": _safe_json_loads(row.get("active_goals_json"), []),
+            "aaronfit_history_summary": _safe_json_loads(row.get("aaronfit_history_summary_json"), {}),
+            "pending_hypotheses": _safe_json_loads(row.get("pending_hypotheses_json"), []),
+            "updated_at": row.get("updated_at"),
+        }
+    finally:
+        conn.close()
+
+
+def upsert_coach_memory(
+    athlete_id: str = "aaron",
+    *,
+    confirmed_profile: Optional[Dict[str, Any]] = None,
+    active_goals: Optional[List[Dict[str, Any]]] = None,
+    aaronfit_history_summary: Optional[Dict[str, Any]] = None,
+    pending_hypotheses: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Transactional, atomic upsert for coach_memory isolated by athlete_id.
+    - Uses single-connection transaction (BEGIN IMMEDIATE in SQLite, FOR UPDATE in PostgreSQL)
+      so concurrent partial updates never suffer lost updates.
+    - Increments memory_version atomically in SQL on conflict.
+    - Validates active_goals dates and contradictions before persisting.
+    """
+    init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    existing_race_goal = _safe_json_loads(get_setting("carrera_objetivo"), None)
+    if active_goals is not None:
+        validated_goals = _validate_active_goals(active_goals, existing_race_goal=existing_race_goal)
+    else:
+        validated_goals = None
+
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    is_pg = (p == "%s")
+    try:
+        if not is_pg:
+            cur.execute("BEGIN IMMEDIATE")
+
+        select_sql = f"""
+            SELECT athlete_id, memory_version, memory_hash,
+                   confirmed_profile_json, active_goals_json,
+                   aaronfit_history_summary_json, pending_hypotheses_json, updated_at
+            FROM coach_memory
+            WHERE athlete_id = {p}
+        """
+        if is_pg:
+            select_sql += " FOR UPDATE"
+        cur.execute(select_sql, (aid,))
+        raw_row = cur.fetchone()
+        rows = _rows_to_dicts(cur, [raw_row]) if raw_row else []
+        existing = rows[0] if rows else None
+
+        existing_profile = _safe_json_loads(existing.get("confirmed_profile_json"), {}) if existing else {}
+        existing_goals = _safe_json_loads(existing.get("active_goals_json"), []) if existing else []
+        existing_summary = _safe_json_loads(existing.get("aaronfit_history_summary_json"), {}) if existing else {}
+        existing_hypotheses = _safe_json_loads(existing.get("pending_hypotheses_json"), []) if existing else []
+
+        merged_profile = _sanitize_memory_obj(
+            confirmed_profile if confirmed_profile is not None else existing_profile
+        )
+        merged_goals = _sanitize_memory_obj(
+            validated_goals if validated_goals is not None else existing_goals
+        )
+        merged_summary = _sanitize_memory_obj(
+            aaronfit_history_summary if aaronfit_history_summary is not None else existing_summary
+        )
+        merged_hypotheses = _sanitize_memory_obj(
+            pending_hypotheses if pending_hypotheses is not None else existing_hypotheses
+        )
+
+        core_for_hash = {
+            "athlete_id": aid,
+            "confirmed_profile": merged_profile,
+            "active_goals": merged_goals,
+            "aaronfit_history_summary": merged_summary,
+            "pending_hypotheses": merged_hypotheses,
+        }
+        mem_hash = hashlib.sha256(
+            json.dumps(core_for_hash, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        now_iso = datetime.utcnow().isoformat()
+
+        cur.execute(
+            f"""
+            INSERT INTO coach_memory (
+                athlete_id, memory_version, memory_hash,
+                confirmed_profile_json, active_goals_json,
+                aaronfit_history_summary_json, pending_hypotheses_json, updated_at
+            )
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+            ON CONFLICT (athlete_id) DO UPDATE SET
+                memory_version = coach_memory.memory_version + 1,
+                memory_hash = EXCLUDED.memory_hash,
+                confirmed_profile_json = EXCLUDED.confirmed_profile_json,
+                active_goals_json = EXCLUDED.active_goals_json,
+                aaronfit_history_summary_json = EXCLUDED.aaronfit_history_summary_json,
+                pending_hypotheses_json = EXCLUDED.pending_hypotheses_json,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (
+                aid,
+                1,
+                mem_hash,
+                json.dumps(merged_profile, ensure_ascii=False),
+                json.dumps(merged_goals, ensure_ascii=False),
+                json.dumps(merged_summary, ensure_ascii=False),
+                json.dumps(merged_hypotheses, ensure_ascii=False),
+                now_iso,
+            ),
+        )
+        cur.execute(f"SELECT memory_version FROM coach_memory WHERE athlete_id = {p}", (aid,))
+        ver_row = cur.fetchone()
+        persisted_version = (
+            int(ver_row["memory_version"] if isinstance(ver_row, dict) else ver_row[0])
+            if ver_row
+            else ((int(existing.get("memory_version") or 0) + 1) if existing else 1)
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "athlete_id": aid,
+        "memory_version": persisted_version,
+        "memory_hash": mem_hash,
+        "confirmed_profile": merged_profile,
+        "active_goals": merged_goals,
+        "aaronfit_history_summary": merged_summary,
+        "pending_hypotheses": merged_hypotheses,
+        "updated_at": now_iso,
+    }
+
+
+def record_coach_interaction(
+    athlete_id: str = "aaron",
+    *,
+    interaction_type: str,
+    question_summary: Optional[str] = None,
+    recommendation: Optional[Dict[str, Any]] = None,
+    evidences: Optional[List[str]] = None,
+    source_mode: str = "deterministic_fallback",
+    source_data_hash: str = "",
+    confidence_level: Optional[str] = None,
+    valid_until: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Stores a compact, sanitized Coach decision/recommendation record (never full raw chats).
+    Deduplicates consecutive identical interactions for the same athlete_id, type,
+    source_data_hash, question_summary, and valid_until.
+    """
+    init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    now_iso = datetime.utcnow().isoformat()
+    q_clean = _sanitize_text(str(question_summary or ""), max_len=240) or None
+    rec_clean = _sanitize_memory_obj(recommendation or {})
+    ev_clean = [_sanitize_text(str(e), max_len=220) for e in (evidences or [])[:6]]
+    v_until = str(valid_until)[:10] if valid_until else None
+
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"""
+            SELECT id, interaction_type, question_summary, source_data_hash, valid_until, created_at
+            FROM coach_interactions
+            WHERE athlete_id = {p}
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            """,
+            (aid,),
+        )
+        last_rows = _rows_to_dicts(cur, cur.fetchall())
+        if last_rows:
+            last = last_rows[0]
+            if (
+                last.get("interaction_type") == str(interaction_type)
+                and (last.get("question_summary") or None) == q_clean
+                and str(last.get("source_data_hash") or "") == str(source_data_hash)
+                and (last.get("valid_until") or None) == v_until
+            ):
+                return {
+                    "athlete_id": aid,
+                    "interaction_type": interaction_type,
+                    "question_summary": q_clean,
+                    "recommendation": rec_clean,
+                    "evidences": ev_clean,
+                    "source_mode": source_mode,
+                    "source_data_hash": source_data_hash,
+                    "confidence_level": confidence_level,
+                    "valid_until": v_until,
+                    "created_at": last.get("created_at"),
+                    "deduplicated": True,
+                }
+
+        cur.execute(
+            f"""
+            INSERT INTO coach_interactions (
+                athlete_id, interaction_type, question_summary,
+                recommendation_json, evidences_json, source_mode,
+                source_data_hash, confidence_level, valid_until, created_at
+            )
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+            """,
+            (
+                aid,
+                str(interaction_type),
+                q_clean,
+                json.dumps(rec_clean, ensure_ascii=False),
+                json.dumps(ev_clean, ensure_ascii=False),
+                str(source_mode),
+                str(source_data_hash),
+                confidence_level,
+                v_until,
+                now_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "athlete_id": aid,
+        "interaction_type": interaction_type,
+        "question_summary": q_clean,
+        "recommendation": rec_clean,
+        "evidences": ev_clean,
+        "source_mode": source_mode,
+        "source_data_hash": source_data_hash,
+        "confidence_level": confidence_level,
+        "valid_until": v_until,
+        "created_at": now_iso,
+        "deduplicated": False,
+    }
+
+
+def get_recent_coach_interactions(athlete_id: str = "aaron", limit: int = 5) -> List[Dict[str, Any]]:
+    init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    lim = max(1, min(20, int(limit)))
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    try:
+        cur.execute(
+            f"""
+            SELECT id, athlete_id, interaction_type, question_summary,
+                   recommendation_json, evidences_json, source_mode,
+                   source_data_hash, confidence_level, valid_until, created_at
+            FROM coach_interactions
+            WHERE athlete_id = {p}
+            ORDER BY created_at DESC, id DESC
+            LIMIT {p}
+            """,
+            (aid, lim),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        out = []
+        for r in rows:
+            out.append({
+                "id": r.get("id"),
+                "athlete_id": r.get("athlete_id"),
+                "interaction_type": r.get("interaction_type"),
+                "question_summary": r.get("question_summary"),
+                "recommendation": _safe_json_loads(r.get("recommendation_json"), {}),
+                "evidences": _safe_json_loads(r.get("evidences_json"), []),
+                "source_mode": r.get("source_mode"),
+                "source_data_hash": r.get("source_data_hash"),
+                "confidence_level": r.get("confidence_level"),
+                "valid_until": r.get("valid_until"),
+                "created_at": r.get("created_at"),
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def build_coach_memory_snapshot(
+    athlete_id: str = "aaron",
+    ref_date: Optional[str] = None,
+    interactions_limit: int = 4,
+) -> Optional[Dict[str, Any]]:
+    """
+    Builds a sanitized, non-duplicative, date-validated memory snapshot for GeminiCoachContextV1.
+    - Isolates strictly by athlete_id.
+    - Excludes expired goals (fecha < today).
+    - Separates user-confirmed facts, AaronFit calculations, prior Coach recommendations, and hypotheses.
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    today_str = str(ref_date or date.today().isoformat())[:10]
+    mem = get_coach_memory(aid)
+    recent_ints = get_recent_coach_interactions(aid, limit=interactions_limit)
+    if not mem and not recent_ints:
+        return None
+
+    active_goals_valid: List[Dict[str, Any]] = []
+    expired_goals_count = 0
+    for g in (mem.get("active_goals") if mem else []) or []:
+        if not isinstance(g, dict):
+            continue
+        g_date = str(g.get("fecha") or "")[:10]
+        if g_date and g_date < today_str:
+            expired_goals_count += 1
+            continue
+        active_goals_valid.append(g)
+
+    prior_recs: List[Dict[str, Any]] = []
+    for it in recent_ints:
+        rec = it.get("recommendation") or {}
+        v_until = str(it.get("valid_until") or "")[:10]
+        is_vigente = bool(v_until and v_until >= today_str)
+        prior_recs.append({
+            "fecha": str(it.get("created_at") or "")[:10],
+            "tipo": it.get("interaction_type"),
+            "titulo": rec.get("titulo"),
+            "disciplina": rec.get("disciplina"),
+            "source_mode": it.get("source_mode"),
+            "valid_until": v_until or None,
+            "vigente": is_vigente,
+            "origen": _recommendation_origin_for_mode(it.get("source_mode")),
+        })
+
+    mem_version = int(mem.get("memory_version") or 0) if mem else 0
+    mem_hash = str(mem.get("memory_hash") or "") if mem else ""
+    stable_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "athlete_id": aid,
+                "memory_version": mem_version,
+                "memory_hash": mem_hash,
+                "ref_date": today_str,
+                "objetivos_caducados_excluidos": expired_goals_count,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "athlete_id": aid,
+        "memory_version": mem_version,
+        "memory_hash": stable_hash,
+        "datos_confirmados_usuario": {
+            "preferencias_y_disponibilidad": (mem.get("confirmed_profile") if mem else {}) or {},
+            "objetivos_vigentes": active_goals_valid,
+            "objetivos_caducados_excluidos": expired_goals_count,
+        },
+        "datos_calculados_aaronfit": (mem.get("aaronfit_history_summary") if mem else {}) or {},
+        "recomendaciones_previas_coach": prior_recs,
+        "hipotesis_pendientes": (mem.get("pending_hypotheses") if mem else []) or [],
+    }

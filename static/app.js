@@ -2933,6 +2933,7 @@ function switchTab(tabId, updateUrl = true) {
     if (!_summitLoadedOnce) {
       _summitLoadedOnce = true;
       loadSummitAnalytics();
+      loadGeminiCoachV1();
     }
     loadWellnessHistory(state.wellnessHistoryDays || 28);
     if (Array.isArray(state.history) && state.history.length > 0) {
@@ -6551,6 +6552,8 @@ function renderAIInterpretationCards(payload) {
 
   const summitBody = document.getElementById("summit-ai-body");
   if (!summitBody) return;
+  const coachBriefingEl = document.getElementById("coach-v1-briefing");
+  if (coachBriefingEl && _coachV1RenderedOnce) return;
 
   const strengths = Array.isArray(interp.puntos_fuertes) ? interp.puntos_fuertes : [];
   const improvements = Array.isArray(interp.aspectos_a_mejorar) ? interp.aspectos_a_mejorar : [];
@@ -7788,4 +7791,282 @@ async function launchActivityFlyover3D() {
     }
   }
 }
+
+/* ==========================================================================
+   AARONFIT 2.0 — FASE 5: INTERFAZ GEMINI COACH V1 (SOLO LECTURA DE MEMORIA)
+   ========================================================================== */
+
+let _coachV1RenderedOnce = false;
+let _coachV1InFlight = false;
+let _coachAskInFlight = false;
+let _coachLastContext = null;
+
+function _formatCoachSourceMeta(sourceMode) {
+  const sm = String(sourceMode || "").trim();
+  if (sm === "gemini_live") {
+    return { label: "Gemini Live", cls: "is-gemini" };
+  }
+  if (sm === "deterministic_preview") {
+    return { label: "Preview Determinista", cls: "is-preview" };
+  }
+  return { label: "Motor Determinista", cls: "is-deterministic" };
+}
+
+function _renderCoachMemorySection(mem) {
+  if (!mem) {
+    return `
+      <details class="coach-details">
+        <summary>Memoria deportiva (solo lectura) <span>Sin registros</span></summary>
+        <div class="coach-details-body">
+          <p class="stride-ai-summary" style="opacity:0.8;">Sin memoria deportiva persistida todavía. El entrenador utiliza exclusivamente tus datos actuales de Garmin y AaronFit Engine.</p>
+        </div>
+      </details>
+    `;
+  }
+  const confirmed = mem.datos_confirmados_usuario || {};
+  const prefs = confirmed.preferencias_y_disponibilidad || {};
+  const goals = Array.isArray(confirmed.objetivos_vigentes) ? confirmed.objetivos_vigentes : [];
+  const prevRecs = Array.isArray(mem.recomendaciones_previas_coach) ? mem.recomendaciones_previas_coach : [];
+  const hyps = Array.isArray(mem.hipotesis_pendientes) ? mem.hipotesis_pendientes : [];
+
+  const prefEntries = Object.entries(prefs).map(([k, v]) => `${_escHtml(k)}: ${_escHtml(typeof v === "object" ? JSON.stringify(v) : String(v))}`);
+  return `
+    <details class="coach-details">
+      <summary>Memoria deportiva (solo lectura) <span>v${Number(mem.memory_version || 0)}</span></summary>
+      <div class="coach-details-body">
+        <div class="coach-meta-grid">
+          <div class="coach-meta-cell">
+            <span>Hechos confirmados</span>
+            ${prefEntries.length ? prefEntries.join("<br>") : "Sin preferencias registradas"}
+          </div>
+          <div class="coach-meta-cell">
+            <span>Objetivos vigentes</span>
+            ${goals.length ? goals.map(g => `${_escHtml(g.nombre)} (${_escHtml(g.fecha)})`).join("<br>") : "Ningún objetivo vigente"}
+          </div>
+        </div>
+        ${prevRecs.length ? `
+          <div>
+            <div class="stride-ai-section-title">Recomendaciones previas (no son hechos)</div>
+            <ul class="stride-ai-list">
+              ${prevRecs.slice(0, 3).map(r => `<li>[${_escHtml(r.fecha || "")}] ${_escHtml(r.titulo || "")} · <em>${_escHtml(r.origen || r.source_mode || "")}</em> (${r.vigente ? "vigente" : "histórica"})</li>`).join("")}
+            </ul>
+          </div>
+        ` : ""}
+        ${hyps.length ? `
+          <div>
+            <div class="stride-ai-section-title">Hipótesis pendientes de confirmar</div>
+            <ul class="stride-ai-list">
+              ${hyps.slice(0, 3).map(h => `<li>${_escHtml(typeof h === "string" ? h : (h.texto || h.hipotesis || JSON.stringify(h)))}</li>`).join("")}
+            </ul>
+          </div>
+        ` : ""}
+      </div>
+    </details>
+  `;
+}
+
+function renderGeminiCoachBriefing(coachResp, contextResp) {
+  const container = document.getElementById("coach-v1-briefing");
+  const badge = document.getElementById("coach-source-badge");
+  const legacyBody = document.getElementById("summit-ai-body");
+  if (!container) return;
+
+  if (!coachResp) {
+    container.innerHTML = `<p class="stride-ai-summary">No se pudo cargar Gemini Coach v1.</p>`;
+    return;
+  }
+
+  _coachV1RenderedOnce = true;
+  if (legacyBody) legacyBody.style.display = "none";
+
+  const srcMeta = _formatCoachSourceMeta(coachResp.source_mode);
+  if (badge) {
+    badge.className = `coach-source-pill ${srcMeta.cls}`;
+    badge.textContent = coachResp.cache_hit ? `${srcMeta.label} · Caché` : srcMeta.label;
+  }
+
+  const obs = Array.isArray(coachResp.observaciones) ? coachResp.observaciones : [];
+  const evs = Array.isArray(coachResp.evidencias) ? coachResp.evidencias : [];
+  const lims = Array.isArray(coachResp.limitaciones) ? coachResp.limitaciones : [];
+  const rec = coachResp.recomendacion_siguiente_entrenamiento || {};
+  const conf = coachResp.confianza || {};
+
+  const load = (contextResp && contextResp.carga_y_recuperacion) || {};
+  const eff = (contextResp && contextResp.eficiencia_aerobica) || {};
+  const well = (contextResp && contextResp.sueno_y_bienestar) || null;
+  const refDate = (contextResp && contextResp.reference_date) || "";
+
+  const loadSummary = (load.disponible && load.ctl !== null && load.ctl !== undefined)
+    ? `CTL ${load.ctl} · ATL ${load.atl} · TSB ${load.tsb} (${load.sample_quality || "ok"})`
+    : `No disponible (${load.sample_quality || "insufficient"})`;
+
+  const effSummary = (eff.status === "ok" && eff.comparable)
+    ? `${eff.ef_change_pct >= 0 ? "+" : ""}${eff.ef_change_pct}% EF`
+    : (eff.status === "ok" ? "Inconclusa (FC no comparable)" : "Muestra insuficiente");
+
+  const wellSummary = well
+    ? `Sueño ${well.sleep_hours !== null && well.sleep_hours !== undefined ? well.sleep_hours + "h" : "null"} · RHR ${well.resting_hr ?? "null"} · HRV ${well.hrv_ms ?? "null"}`
+    : "Sin datos de bienestar";
+
+  container.innerHTML = `
+    <div class="stride-ai-section">
+      <div class="stride-ai-section-title">Resumen del entrenador</div>
+      <p class="stride-ai-summary">${_escHtml(coachResp.interpretacion || "")}</p>
+      ${obs.length ? `<ul class="stride-ai-list">${obs.map(o => `<li>${_escHtml(o)}</li>`).join("")}</ul>` : ""}
+    </div>
+
+    <div class="coach-rec-box">
+      <div class="coach-rec-head">
+        <span class="coach-rec-title">${_escHtml(rec.titulo || "Recomendación")}</span>
+        <span class="coach-rec-chip">${_escHtml(rec.disciplina || "Carrera")}${rec.duracion_min ? ` · ${Number(rec.duracion_min)} min` : ""}</span>
+      </div>
+      <div class="body-xs" style="color:#FFB088;"><strong>Intensidad:</strong> ${_escHtml(rec.intensidad_objetivo || "Según esfuerzo percibido")}</div>
+      <div class="body-xs" style="color:rgba(255,255,255,0.85); line-height:1.45;">${_escHtml(rec.justificacion || "")}</div>
+    </div>
+
+    <details class="coach-details">
+      <summary>Evidencias y métricas <span>${evs.length} puntos</span></summary>
+      <div class="coach-details-body">
+        <div class="coach-meta-grid">
+          <div class="coach-meta-cell"><span>Carga (AaronFit Engine)</span>${_escHtml(loadSummary)}</div>
+          <div class="coach-meta-cell"><span>Eficiencia aeróbica</span>${_escHtml(effSummary)}</div>
+          <div class="coach-meta-cell"><span>Sueño y bienestar</span>${_escHtml(wellSummary)}</div>
+          <div class="coach-meta-cell"><span>Fecha referencia</span>${_escHtml(refDate || "Hoy")}</div>
+        </div>
+        ${evs.length ? `<ul class="stride-ai-list">${evs.map(e => `<li>${_escHtml(e)}</li>`).join("")}</ul>` : `<p class="body-xs" style="color:rgba(255,255,255,0.7);">Sin evidencias adicionales.</p>`}
+      </div>
+    </details>
+
+    <details class="coach-details">
+      <summary>Confianza y limitaciones <span>${_escHtml((conf.nivel || "media").toUpperCase())}</span></summary>
+      <div class="coach-details-body">
+        <p class="body-xs" style="color:#E5E7EB;"><strong>Confianza ${_escHtml(conf.nivel || "media")}:</strong> ${_escHtml(conf.motivo || "")}</p>
+        <p class="body-xs" style="color:rgba(255,255,255,0.65);"><strong>Origen:</strong> ${_escHtml(srcMeta.label)} (<code>${_escHtml(coachResp.source_mode || "")}</code>)${coachResp.cache_hit ? " · Servido desde caché" : ""}</p>
+        ${lims.length ? `<ul class="stride-ai-list">${lims.map(l => `<li>${_escHtml(l)}</li>`).join("")}</ul>` : ""}
+      </div>
+    </details>
+
+    ${_renderCoachMemorySection(contextResp ? contextResp.memoria_deportiva : null)}
+  `;
+}
+
+async function loadGeminiCoachV1(forceRefresh = false) {
+  if (_coachV1InFlight) return;
+  const container = document.getElementById("coach-v1-briefing");
+  const badge = document.getElementById("coach-source-badge");
+  const refreshBtn = document.getElementById("summit-ai-refresh-btn");
+  if (!container) return;
+
+  _coachV1InFlight = true;
+  if (refreshBtn && forceRefresh) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Actualizando...";
+  }
+  try {
+    const briefingUrl = forceRefresh ? "/api/coach/briefing?refresh=1" : "/api/coach/briefing";
+    const [briefRes, ctxRes] = await Promise.all([
+      fetch(briefingUrl).catch(() => null),
+      fetch("/api/coach/context").catch(() => null),
+    ]);
+
+    if (briefRes && briefRes.status === 401) {
+      if (badge) {
+        badge.className = "coach-source-pill is-preview";
+        badge.textContent = "Garmin no vinculado";
+      }
+      container.innerHTML = `<p class="stride-ai-summary">Conecta Garmin Connect en Perfil para activar Gemini Coach v1.</p>`;
+      return;
+    }
+
+    if (!briefRes || !briefRes.ok) {
+      if (badge) {
+        badge.className = "coach-source-pill is-deterministic";
+        badge.textContent = "Error de conexión";
+      }
+      container.innerHTML = `<p class="stride-ai-summary">No se pudo obtener la lectura de Gemini Coach. Puedes reintentar con «Actualizar».</p>`;
+      return;
+    }
+
+    const briefJson = await briefRes.json();
+    const ctxJson = (ctxRes && ctxRes.ok) ? await ctxRes.json() : null;
+    _coachLastContext = ctxJson ? ctxJson.context : _coachLastContext;
+    renderGeminiCoachBriefing(briefJson.coach, _coachLastContext);
+  } catch (err) {
+    console.warn("loadGeminiCoachV1 error:", err);
+    container.innerHTML = `<p class="stride-ai-summary">Error de red al cargar Gemini Coach v1.</p>`;
+  } finally {
+    _coachV1InFlight = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "Actualizar";
+    }
+  }
+}
+
+function refreshGeminiCoachPanel() {
+  loadGeminiCoachV1(true);
+  loadAnalyticsOverviewAndAI(true);
+}
+
+async function submitGeminiCoachQuestion(event) {
+  if (event && event.preventDefault) event.preventDefault();
+  if (_coachAskInFlight) return;
+  const input = document.getElementById("coach-ask-input");
+  const submitBtn = document.getElementById("coach-ask-submit");
+  const resultBox = document.getElementById("coach-ask-result");
+  if (!input || !resultBox) return;
+
+  const question = (input.value || "").trim();
+  if (!question) {
+    resultBox.style.display = "flex";
+    resultBox.innerHTML = `<p class="body-xs" style="color:#FCD34D;">Escribe una pregunta deportiva concreta para consultarla con tu historial.</p>`;
+    return;
+  }
+
+  _coachAskInFlight = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Pensando...";
+  }
+  resultBox.style.display = "flex";
+  resultBox.innerHTML = `<p class="body-xs" style="color:rgba(255,255,255,0.8);">Consultando a Gemini Coach con tu contexto real...</p>`;
+
+  try {
+    const res = await fetch("/api/coach/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, refresh: false }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      resultBox.innerHTML = `<p class="body-xs" style="color:#FCA5A5;">${_escHtml(errData.detail || "No se pudo procesar la consulta en este momento.")}</p>`;
+      return;
+    }
+    const data = await res.json();
+    const coach = data.coach || {};
+    const srcMeta = _formatCoachSourceMeta(coach.source_mode);
+    const evs = Array.isArray(coach.evidencias) ? coach.evidencias : [];
+    const rec = coach.recomendacion_siguiente_entrenamiento || {};
+    const conf = coach.confianza || {};
+    resultBox.innerHTML = `
+      <div class="coach-rec-head">
+        <strong class="body-xs" style="color:#FFFFFF;">“${_escHtml(question)}”</strong>
+        <span class="coach-source-pill ${srcMeta.cls}">${_escHtml(srcMeta.label)}${coach.cache_hit ? " · Caché" : ""}</span>
+      </div>
+      <p class="stride-ai-summary">${_escHtml(coach.interpretacion || "")}</p>
+      ${rec.titulo ? `<div class="body-xs" style="color:#FFB088;"><strong>Sugerencia:</strong> ${_escHtml(rec.titulo)} — ${_escHtml(rec.intensidad_objetivo || "")}</div>` : ""}
+      ${evs.length ? `<details class="coach-details"><summary>Evidencias de la respuesta <span>${evs.length}</span></summary><div class="coach-details-body"><ul class="stride-ai-list">${evs.map(e => `<li>${_escHtml(e)}</li>`).join("")}</ul></div></details>` : ""}
+      <div class="body-xs" style="color:rgba(255,255,255,0.65);">Confianza ${_escHtml(conf.nivel || "media")}: ${_escHtml(conf.motivo || "")}</div>
+    `;
+  } catch (e) {
+    resultBox.innerHTML = `<p class="body-xs" style="color:#FCA5A5;">Error de conexión al consultar a Gemini Coach.</p>`;
+  } finally {
+    _coachAskInFlight = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Preguntar";
+    }
+  }
+}
+
 

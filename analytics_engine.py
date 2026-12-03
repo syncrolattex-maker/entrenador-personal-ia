@@ -4,6 +4,7 @@ Completely decoupled from the frontend and Gemini AI.
 Computes reproducible, traceable metrics strictly from real Garmin/PostgreSQL data.
 """
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -247,6 +248,7 @@ def build_standard_comparisons(activities: List[Dict[str, Any]], ref_date: Optio
 
     return {
         "week": compare_periods(activities, mon_curr.isoformat(), today.isoformat(), mon_prev.isoformat(), sun_prev.isoformat(), "Semana actual vs anterior"),
+        "weeks_6": compare_periods(activities, (today - timedelta(days=41)).isoformat(), today.isoformat(), (today - timedelta(days=83)).isoformat(), (today - timedelta(days=42)).isoformat(), "Últimas 6 semanas vs 6 semanas anteriores"),
         "month": compare_periods(activities, first_curr.isoformat(), today.isoformat(), first_prev.isoformat(), last_prev.isoformat(), "Mes actual vs anterior"),
         "months_3": compare_periods(activities, (today - timedelta(days=89)).isoformat(), today.isoformat(), (today - timedelta(days=179)).isoformat(), (today - timedelta(days=90)).isoformat(), "Últimos 3 meses vs 3 meses previos"),
         "months_6": compare_periods(activities, (today - timedelta(days=179)).isoformat(), today.isoformat(), (today - timedelta(days=359)).isoformat(), (today - timedelta(days=180)).isoformat(), "Últimos 6 meses vs 6 meses previos"),
@@ -1254,5 +1256,279 @@ def analyze_activity_deep(
         "enfriamiento": cooldown_summary,
         "avisos": avisos,
     }
+
+
+def _sport_distribution_from_period(period_summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Formats sport distribution percentages strictly from real period summary totals."""
+    total_dur = float(period_summary.get("duration_min") or 0.0)
+    by_disc = period_summary.get("by_discipline") or {}
+    out: Dict[str, Any] = {}
+    for sport, vals in by_disc.items():
+        dur = float(vals.get("duration_min") or 0.0)
+        out[sport] = {
+            "count": int(vals.get("count") or 0),
+            "distance_km": vals.get("distance_km"),
+            "duration_min": vals.get("duration_min"),
+            "pct_duration": round((dur / total_dur) * 100.0, 1) if total_dur > 0 else None,
+            "avg_hr": vals.get("avg_hr"),
+            "avg_pace_sec": vals.get("avg_pace_sec"),
+            "avg_pace_str": vals.get("avg_pace_str"),
+            "avg_speed_kmh": vals.get("avg_speed_kmh"),
+        }
+    return out
+
+
+def build_gemini_coach_context_v1(
+    activities: List[Dict[str, Any]],
+    daily_summaries: List[Dict[str, Any]],
+    streams_rows: Optional[List[Dict[str, Any]]] = None,
+    *,
+    athlete_profile: Optional[Dict[str, Any]] = None,
+    race_goal: Optional[Dict[str, Any]] = None,
+    training_goals: Optional[Dict[str, Any]] = None,
+    threshold_pace_sec: Optional[float] = None,
+    wellness_payload: Optional[Dict[str, Any]] = None,
+    coach_memory: Optional[Dict[str, Any]] = None,
+    ref_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Builds the compact, strictly grounded GeminiCoachContextV1 contract.
+    - All numeric metrics come exclusively from AaronFit Engine / real DB records.
+    - Missing values are strictly None (JSON null), never 0.
+    - Omits redundant static dictionaries like metric_catalog.
+    - Computes a full SHA-256 source_data_hash covering all source inputs for cache invalidation.
+    """
+    today = ref_date or date.today()
+    comparisons = build_standard_comparisons(activities, ref_date=today)
+    w6 = comparisons["weeks_6"]
+    w1 = comparisons["week"]
+    m3 = comparisons["months_3"]
+    m12 = comparisons["months_12"]
+
+    efficiency = compute_aerobic_efficiency(activities, ref_date=today)
+    load_ewma = compute_training_load_ewma(daily_summaries, ref_date=today, output_days=90)
+    hr_zones = compute_hr_zone_distribution(streams_rows or [])
+
+    latest_load = load_ewma.get("latest") or {}
+    load_quality = load_ewma.get("sample_quality", "insufficient")
+    has_load = bool(daily_summaries) and load_quality != "insufficient"
+
+    prof = athlete_profile if isinstance(athlete_profile, dict) else {}
+    perfil_y_objetivos = {
+        "edad": prof.get("edad") if prof.get("edad") is not None else 43,
+        "altura_cm": prof.get("altura_cm") if prof.get("altura_cm") is not None else 183,
+        "peso_kg": prof.get("peso_kg") if prof.get("peso_kg") is not None else 93.0,
+        "equipamiento_fuerza": ["Mancuernas 5 kg", "Cintas elásticas de resistencia"],
+        "carrera_objetivo": race_goal if (isinstance(race_goal, dict) and race_goal.get("nombre")) else None,
+        "objetivos_semanales": training_goals if (isinstance(training_goals, dict) and training_goals) else None,
+        "umbral_ritmo_sec_per_km": round(float(threshold_pace_sec), 1) if threshold_pace_sec else None,
+    }
+
+    w6_curr = w6["current"]
+    w6_prev = w6["previous"]
+    ultimas_6_semanas = {
+        "periodo": w6_curr["period"],
+        "activities_count": w6_curr["activities_count"],
+        "distance_km": w6_curr["distance_km"] if w6_curr["activities_count"] > 0 else None,
+        "duration_min": w6_curr["duration_min"] if w6_curr["activities_count"] > 0 else None,
+        "elevation_gain_m": w6_curr["elevation_gain_m"] if w6_curr["activities_count"] > 0 else None,
+        "run_avg_pace_sec": w6_curr.get("run_avg_pace_sec"),
+        "run_avg_pace_str": w6_curr.get("run_avg_pace_str"),
+        "bike_avg_speed_kmh": w6_curr.get("bike_avg_speed_kmh"),
+        "avg_hr": w6_curr.get("avg_hr"),
+        "max_hr": w6_curr.get("max_hr"),
+    }
+
+    comparacion_6_semanas = {
+        "periodo_actual": w6_curr["period"],
+        "periodo_previo": w6_prev["period"],
+        "sample_quality": w6["sample_quality"],
+        "previo_resumen": {
+            "activities_count": w6_prev["activities_count"],
+            "distance_km": w6_prev["distance_km"] if w6_prev["activities_count"] > 0 else None,
+            "duration_min": w6_prev["duration_min"] if w6_prev["activities_count"] > 0 else None,
+            "run_avg_pace_sec": w6_prev.get("run_avg_pace_sec"),
+            "run_avg_pace_str": w6_prev.get("run_avg_pace_str"),
+            "avg_hr": w6_prev.get("avg_hr"),
+        },
+        "deltas": w6["deltas"] if w6["sample_quality"] == "reliable" else None,
+    }
+
+    carga_y_recuperacion = {
+        "ctl": latest_load.get("ctl") if has_load else None,
+        "atl": latest_load.get("atl") if has_load else None,
+        "tsb": latest_load.get("tsb") if has_load else None,
+        "day_tss": latest_load.get("day_tss") if has_load else None,
+        "day_status": latest_load.get("day_status") if has_load else "unavailable",
+        "fecha": latest_load.get("date") if has_load else today.isoformat(),
+        "sample_quality": load_quality,
+        "sample_quality_window_days": load_ewma.get("sample_quality_window_days", 42),
+        "recent_42d_active_days": load_ewma.get("recent_42d_active_days", 0),
+        "recent_42d_confirmed_days": load_ewma.get("recent_42d_confirmed_days", 0),
+        "source": load_ewma.get("source", "aaronfit_engine_ewma"),
+        "is_official_garmin_metric": False,
+        "disponible": has_load,
+    }
+
+    def _pace_hr_block(comp: Dict[str, Any]) -> Dict[str, Any]:
+        c = comp["current"]
+        d = comp["deltas"]
+        return {
+            "periodo": c["period"],
+            "activities_count": c["activities_count"],
+            "run_avg_pace_sec": c.get("run_avg_pace_sec"),
+            "run_avg_pace_str": c.get("run_avg_pace_str"),
+            "avg_hr": c.get("avg_hr"),
+            "pace_delta_sec_vs_prev": d.get("run_pace_sec_diff") if comp["sample_quality"] == "reliable" else None,
+            "hr_delta_vs_prev": d.get("avg_hr_diff") if comp["sample_quality"] == "reliable" else None,
+        }
+
+    evolucion_ritmo_y_fc = {
+        "semana_actual": _pace_hr_block(w1),
+        "ultimas_6_semanas": _pace_hr_block(w6),
+        "ultimos_3_meses": _pace_hr_block(m3),
+        "ultimos_12_meses": _pace_hr_block(m12),
+    }
+
+    distribucion_deportes = {
+        "ultimas_6_semanas": _sport_distribution_from_period(w6_curr),
+        "ultimos_12_meses": _sport_distribution_from_period(m12["current"]),
+        "hr_zones_distribution": hr_zones if hr_zones.get("status") == "ok" else {
+            "status": hr_zones.get("status", "insufficient_sample"),
+            "activities_with_streams": hr_zones.get("activities_with_streams", 0),
+        },
+    }
+
+    # Sleep & wellness ONLY when real wellness or subjective check-in data exists; absent fields stay None (null)
+    sueno_y_bienestar: Optional[Dict[str, Any]] = None
+    w_row = (wellness_payload or {}).get("wellness") if isinstance(wellness_payload, dict) else None
+    w_chk = (wellness_payload or {}).get("checkin") if isinstance(wellness_payload, dict) else None
+    w_base = (wellness_payload or {}).get("baselines") if isinstance(wellness_payload, dict) else None
+    w_ready = (wellness_payload or {}).get("readiness") if isinstance(wellness_payload, dict) else None
+    has_real_wellness = isinstance(w_row, dict) and w_row.get("day_status") not in (None, "unavailable")
+    has_checkin = isinstance(w_chk, dict) and any(
+        w_chk.get(k) is not None for k in ("energy_score", "stress_score", "soreness_score", "sleep_quality_subjective")
+    )
+    if has_real_wellness or has_checkin:
+        sueno_y_bienestar = {
+            "fecha": (w_row or {}).get("date") or (w_chk or {}).get("date") or today.isoformat(),
+            "day_status": (w_row or {}).get("day_status", "unavailable"),
+            "sleep_hours": (w_row or {}).get("sleep_hours"),
+            "sleep_score": (w_row or {}).get("sleep_score"),
+            "resting_hr": (w_row or {}).get("resting_hr"),
+            "hrv_ms": (w_row or {}).get("hrv_ms"),
+            "body_battery_max": (w_row or {}).get("body_battery_max"),
+            "body_battery_min": (w_row or {}).get("body_battery_min"),
+            "steps": (w_row or {}).get("steps"),
+            "baselines_7d": (w_base or {}).get("7d") if isinstance(w_base, dict) else None,
+            "baselines_28d": (w_base or {}).get("28d") if isinstance(w_base, dict) else None,
+            "readiness": {
+                "estado": (w_ready or {}).get("estado"),
+                "score": (w_ready or {}).get("score"),
+                "motivos": (w_ready or {}).get("motivos", []),
+            } if isinstance(w_ready, dict) else None,
+            "checkin_subjetivo": {
+                "energy_score": (w_chk or {}).get("energy_score"),
+                "stress_score": (w_chk or {}).get("stress_score"),
+                "soreness_score": (w_chk or {}).get("soreness_score"),
+                "sleep_quality_subjective": (w_chk or {}).get("sleep_quality_subjective"),
+            } if has_checkin else None,
+        }
+
+    latest_act_date = None
+    if activities:
+        dates = [str(a.get("start_date") or a.get("date") or a.get("start_time") or "")[:10] for a in activities if (a.get("start_date") or a.get("date") or a.get("start_time"))]
+        latest_act_date = max(dates) if dates else None
+
+    metadatos_metricas = {
+        "actividades_y_volumen": {
+            "procedencia": "garmin_real",
+            "fecha_referencia": today.isoformat(),
+            "ultima_actividad": latest_act_date,
+            "activities_analyzed": len(activities),
+            "calidad": "high" if len(activities) >= 12 else ("medium" if len(activities) >= 3 else "insufficient"),
+        },
+        "comparacion_6_semanas": {
+            "procedencia": "aaronfit_engine",
+            "ventana": f"{w6_prev['period']['start']}..{w6_curr['period']['end']}",
+            "calidad": w6["sample_quality"],
+        },
+        "ctl_atl_tsb": {
+            "procedencia": "aaronfit_engine_ewma",
+            "fecha_referencia": carga_y_recuperacion["fecha"],
+            "calidad": load_quality,
+        },
+        "eficiencia_aerobica": {
+            "procedencia": "aaronfit_engine",
+            "ventana": "42d_vs_42d",
+            "calidad": "high" if efficiency.get("status") == "ok" else "insufficient",
+        },
+        "sueno_y_bienestar": {
+            "procedencia": "garmin_real_y_checkin_subjetivo",
+            "fecha_referencia": sueno_y_bienestar["fecha"] if sueno_y_bienestar else None,
+            "calidad": (
+                sueno_y_bienestar["day_status"]
+                if sueno_y_bienestar
+                else "unavailable"
+            ),
+            "hrv_disponible": bool(sueno_y_bienestar and sueno_y_bienestar.get("hrv_ms") is not None),
+        },
+    }
+
+    efficiency_clean = {k: v for k, v in efficiency.items() if k != "meta"}
+
+    memoria_deportiva = None
+    memoria_estable_hash_part = None
+    athlete_id_for_hash = "aaron"
+    if isinstance(coach_memory, dict):
+        athlete_id_for_hash = str(coach_memory.get("athlete_id") or "aaron")
+        memoria_deportiva = {
+            "athlete_id": athlete_id_for_hash,
+            "memory_version": coach_memory.get("memory_version", 0),
+            "memory_hash": coach_memory.get("memory_hash", ""),
+            "datos_confirmados_usuario": coach_memory.get("datos_confirmados_usuario") or {},
+            "datos_calculados_aaronfit": coach_memory.get("datos_calculados_aaronfit") or {},
+            "recomendaciones_previas_coach": coach_memory.get("recomendaciones_previas_coach") or [],
+            "hipotesis_pendientes": coach_memory.get("hipotesis_pendientes") or [],
+        }
+        has_stable_memory = bool(
+            coach_memory.get("memory_version")
+            or (coach_memory.get("datos_confirmados_usuario") or {}).get("preferencias_y_disponibilidad")
+            or (coach_memory.get("datos_confirmados_usuario") or {}).get("objetivos_vigentes")
+            or (coach_memory.get("datos_confirmados_usuario") or {}).get("objetivos_caducados_excluidos")
+            or coach_memory.get("datos_calculados_aaronfit")
+            or coach_memory.get("hipotesis_pendientes")
+        )
+        if has_stable_memory:
+            memoria_estable_hash_part = {
+                "athlete_id": athlete_id_for_hash,
+                "memory_version": coach_memory.get("memory_version", 0),
+                "memory_hash": coach_memory.get("memory_hash", ""),
+                "datos_confirmados_usuario": coach_memory.get("datos_confirmados_usuario") or {},
+                "datos_calculados_aaronfit": coach_memory.get("datos_calculados_aaronfit") or {},
+                "hipotesis_pendientes": coach_memory.get("hipotesis_pendientes") or [],
+            }
+
+    context_core = {
+        "schema_version": "gemini_coach_context_v1",
+        "reference_date": today.isoformat(),
+        "perfil_y_objetivos": perfil_y_objetivos,
+        "ultimas_6_semanas": ultimas_6_semanas,
+        "comparacion_6_semanas_anteriores": comparacion_6_semanas,
+        "carga_y_recuperacion": carga_y_recuperacion,
+        "eficiencia_aerobica": efficiency_clean,
+        "evolucion_ritmo_y_fc": evolucion_ritmo_y_fc,
+        "distribucion_deportes": distribucion_deportes,
+        "sueno_y_bienestar": sueno_y_bienestar,
+        "memoria_deportiva": memoria_deportiva,
+        "metadatos_metricas": metadatos_metricas,
+    }
+    hash_core = dict(context_core)
+    hash_core["athlete_id"] = athlete_id_for_hash
+    hash_core["memoria_deportiva"] = memoria_estable_hash_part
+    hash_input = json.dumps(hash_core, sort_keys=True, ensure_ascii=False, default=str)
+    context_core["source_data_hash"] = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+    return context_core
+
 
 

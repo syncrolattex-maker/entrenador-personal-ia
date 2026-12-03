@@ -554,13 +554,17 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
   gap: 20px;
 }
 
-/* Limpieza determinista: ocultar tarjeta de Coach IA en Summit */
+/* Gemini Coach v1: tarjeta visible y responsive en Summit / Análisis */
 #summit-ai-card {
-  display: none !important;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
-#tab-metrics .stride-ai-eff-grid {
-  grid-template-columns: 1fr !important;
+@media (max-width: 899px) {
+  #tab-metrics .stride-ai-eff-grid {
+    grid-template-columns: 1fr !important;
+  }
 }
 
 /* 1. Tarjetas de Exploración y Comparativa */

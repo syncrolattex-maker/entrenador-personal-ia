@@ -3,10 +3,11 @@ ai_coach.py — Phase 4: Grounded Gemini AI Interpretation Layer for AaronFit.
 Consumes ONLY the aggregated, sanitized output of analytics_engine.build_ai_ready_analytics_snapshot().
 Never accesses GPS coordinates, polylines, passwords, tokens, private notes, or raw payloads.
 """
+import hashlib
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 import perf_monitor
 
@@ -27,15 +28,16 @@ _FORBIDDEN_KEYS = {
 }
 
 _AI_CACHE: Dict[str, Any] = {"key": None, "expires_at": 0.0, "data": None}
+_COACH_V1_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def invalidate_ai_cache() -> None:
     """Clears the in-memory and DB AI interpretation cache when sports/wellness data updates."""
     _AI_CACHE.update({"key": None, "expires_at": 0.0, "data": None})
+    _COACH_V1_CACHE.clear()
     try:
         import database
-        database.set_setting("analytics_ai_cache_v1", "")
-        database.set_setting("wellness_ai_cache_v1", "")
+        database.clear_coach_ai_caches()
     except Exception:
         pass
 
@@ -568,5 +570,328 @@ def generate_wellness_and_readiness_interpretation(
     except Exception as e:
         print(f"[AI Coach Wellness] Gemini fallback triggered: {e}")
         return _deterministic_wellness_interpretation(sanitized, question=question, mode="deterministic_fallback_on_error")
+
+
+# ==============================================================================
+# AARONFIT 2.0 — GEMINI COACH V1 (GROUNDED, EVIDENCE-BACKED INTERPRETATION)
+# ==============================================================================
+
+class NextWorkoutRecommendation(BaseModel):
+    titulo: str = Field(..., description="Título claro del siguiente entrenamiento recomendado.")
+    disciplina: Literal["Carrera", "Ciclismo", "Fuerza", "Descanso"] = Field(..., description="Disciplina recomendada.")
+    duracion_min: Optional[int] = Field(default=None, description="Duración sugerida en minutos o null si es descanso.")
+    intensidad_objetivo: str = Field(..., description="Zona o ritmo objetivo basado en datos reales.")
+    justificacion: str = Field(..., description="Justificación respaldada por métricas y periodos concretos.")
+
+
+class CoachConfidence(BaseModel):
+    nivel: Literal["alta", "media", "baja"] = Field(..., description="Nivel de confianza según cobertura y calidad de los datos.")
+    motivo: str = Field(..., description="Explicación breve de por qué la confianza es alta, media o baja.")
+
+
+class GeminiCoachV1Response(BaseModel):
+    observaciones: List[str] = Field(default_factory=list, description="Hechos observables directamente en el contexto JSON.")
+    evidencias: List[str] = Field(default_factory=list, description="Cifras, fechas, ventanas y deltas concretos que respaldan las observaciones.")
+    interpretacion: str = Field(..., description="Explicación del estado deportivo, evolución 6s vs 6s previas, carga/recuperación o respuesta a la pregunta.")
+    recomendacion_siguiente_entrenamiento: NextWorkoutRecommendation
+    confianza: CoachConfidence
+    limitaciones: List[str] = Field(default_factory=list, description="Limitaciones explícitas y métricas ausentes (null) sin inventar valores.")
+
+
+def _deterministic_coach_v1(
+    ctx: Dict[str, Any],
+    question: Optional[str] = None,
+    mode: str = "deterministic_fallback",
+) -> Dict[str, Any]:
+    """Produces a strictly data-grounded Coach v1 response when Gemini is unavailable or fails."""
+    perfil = ctx.get("perfil_y_objetivos") or {}
+    w6 = ctx.get("ultimas_6_semanas") or {}
+    comp6 = ctx.get("comparacion_6_semanas_anteriores") or {}
+    deltas6 = comp6.get("deltas") or {}
+    load = ctx.get("carga_y_recuperacion") or {}
+    eff = ctx.get("eficiencia_aerobica") or {}
+    wellness = ctx.get("sueno_y_bienestar")
+    meta = ctx.get("metadatos_metricas") or {}
+
+    acts_6w = int(w6.get("activities_count") or 0)
+    dist_6w = w6.get("distance_km")
+    dur_6w = w6.get("duration_min")
+    pace_6w_str = w6.get("run_avg_pace_str")
+    hr_6w = w6.get("avg_hr")
+
+    load_q = load.get("sample_quality", "insufficient")
+    load_available = bool(load.get("disponible")) and load_q != "insufficient"
+    ctl = load.get("ctl") if load_available else None
+    atl = load.get("atl") if load_available else None
+    tsb = load.get("tsb") if load_available else None
+
+    threshold_pace_sec = perfil.get("umbral_ritmo_sec_per_km")
+    has_validated_threshold = threshold_pace_sec is not None and float(threshold_pace_sec) > 0
+
+    observaciones: List[str] = []
+    evidencias: List[str] = []
+    limitaciones: List[str] = []
+
+    if acts_6w == 0:
+        observaciones.append("No hay actividades registradas en las últimas 6 semanas dentro del contexto actual.")
+        limitaciones.append("Sin actividades en las últimas 6 semanas para comparar volumen, ritmo o eficiencia.")
+    else:
+        p_curr = w6.get("periodo") or {}
+        observaciones.append(
+            f"En las últimas 6 semanas ({p_curr.get('start')} a {p_curr.get('end')}) acumulas {acts_6w} sesiones"
+            + (f" y {dist_6w} km ({dur_6w} min)." if dist_6w is not None else ".")
+        )
+        evidencias.append(
+            f"Últimas 6 semanas: {acts_6w} actividades, {dist_6w if dist_6w is not None else 'N/D'} km, "
+            f"ritmo medio carrera {pace_6w_str or 'N/D'}, FC media {hr_6w if hr_6w is not None else 'N/D'} ppm."
+        )
+
+    if comp6.get("sample_quality") == "reliable" and deltas6:
+        p_prev = comp6.get("periodo_previo") or {}
+        dist_pct = deltas6.get("distance_pct")
+        pace_diff = deltas6.get("run_pace_sec_diff")
+        observaciones.append(
+            f"Frente a las 6 semanas anteriores ({p_prev.get('start')} a {p_prev.get('end')}), "
+            f"la variación de distancia es {dist_pct if dist_pct is not None else 'N/D'}%."
+        )
+        evidencias.append(
+            f"Delta 6s vs 6s previas: distancia {deltas6.get('distance_km_diff')} km "
+            f"({dist_pct if dist_pct is not None else 'N/D'}%), ritmo carrera {pace_diff if pace_diff is not None else 'N/D'} s/km."
+        )
+    else:
+        limitaciones.append("Muestra insuficiente en alguna de las dos ventanas de 6 semanas para comparar tendencias con fiabilidad.")
+
+    if load_available and ctl is not None and atl is not None and tsb is not None:
+        observaciones.append(f"Carga AaronFit Engine (Banister EWMA, calidad {load_q}): CTL={ctl}, ATL={atl}, TSB={tsb}.")
+        evidencias.append(f"Carga a fecha {load.get('fecha')}: CTL={ctl}, ATL={atl}, TSB={tsb} ({load.get('recent_42d_active_days')} días activos/42d).")
+    else:
+        observaciones.append(f"Estado de carga (CTL/ATL/TSB) no disponible con fiabilidad suficiente (sample_quality={load_q}, días activos 42d={load.get('recent_42d_active_days', 0)}).")
+        limitaciones.append(f"Métricas CTL/ATL/TSB no disponibles o insuficientes (sample_quality={load_q}): no se pueden extraer conclusiones de carga ni fatiga EWMA.")
+
+    if eff.get("status") == "ok" and eff.get("comparable") is True:
+        evidencias.append(f"Eficiencia aeróbica (42d vs 42d): cambio {eff.get('ef_change_pct')}% ({eff.get('conclusion')}).")
+    elif eff.get("status") == "ok":
+        limitaciones.append(f"Eficiencia aeróbica inconclusa por baja comparabilidad de FC ({eff.get('conclusion')}).")
+    else:
+        limitaciones.append("Eficiencia aeróbica con muestra insuficiente (<3 carreras comparables con FC por ventana de 42 días).")
+
+    if not has_validated_threshold:
+        limitaciones.append("Sin umbral de ritmo validado en perfil: la intensidad recomendada se expresa por esfuerzo percibido, no por ritmo objetivo.")
+
+    if wellness is None:
+        limitaciones.append("Sin datos de sueño ni bienestar registrados para la fecha de referencia (valores ausentes en null).")
+    else:
+        if wellness.get("hrv_ms") is None:
+            limitaciones.append("HRV ausente (null): no se dispone de variabilidad cardíaca para confirmar recuperación autonómica.")
+        evidencias.append(
+            f"Bienestar ({wellness.get('fecha')}): sueño={wellness.get('sleep_hours') if wellness.get('sleep_hours') is not None else 'null'} h, "
+            f"FC reposo={wellness.get('resting_hr') if wellness.get('resting_hr') is not None else 'null'} ppm, "
+            f"readiness={((wellness.get('readiness') or {}).get('estado')) or 'null'}."
+        )
+
+    # Intensity guidance: NEVER invent a Z2 pace without a validated threshold
+    if has_validated_threshold:
+        tp_min = int(float(threshold_pace_sec) // 60)
+        tp_sec = int(round(float(threshold_pace_sec) % 60))
+        intensidad_suave = f"Esfuerzo aeróbico suave Z2 (umbral validado {tp_min}:{tp_sec:02d} min/km)"
+    else:
+        intensidad_suave = "Esfuerzo suave y conversacional (RPE 3-4/10, sin ritmo objetivo fijo por ausencia de umbral validado)"
+
+    # Next workout recommendation strictly grounded in available metrics
+    if wellness and ((wellness.get("readiness") or {}).get("estado") == "descanso_recomendado"):
+        rec = NextWorkoutRecommendation(
+            titulo="Descanso activo o pausa completa",
+            disciplina="Descanso",
+            duracion_min=None,
+            intensidad_objetivo="Recuperación",
+            justificacion=f"Readiness en 'descanso_recomendado' ({wellness.get('fecha')}) y prioridad de recuperación fisiológica.",
+        )
+    elif load_available and tsb is not None and tsb < -12:
+        rec = NextWorkoutRecommendation(
+            titulo="Rodaje suave regenerativo por esfuerzo",
+            disciplina="Carrera",
+            duracion_min=35,
+            intensidad_objetivo=intensidad_suave,
+            justificacion=f"TSB calculado={tsb} (< -12) indica fatiga aguda elevada; conviene reducir intensidad manteniendo hábito aeróbico.",
+        )
+    elif acts_6w == 0 or not load_available:
+        rec = NextWorkoutRecommendation(
+            titulo="Sesión aeróbica suave de toma de contacto",
+            disciplina="Carrera",
+            duracion_min=30,
+            intensidad_objetivo="Esfuerzo suave y conversacional (RPE 3-4/10; sin intensidad específica por datos insuficientes)",
+            justificacion=(
+                "No hay datos suficientes de carga EWMA (CTL/ATL/TSB no disponibles) para prescribir carga específica; "
+                "se prioriza sesión suave de control hasta acumular más registros."
+            ),
+        )
+    else:
+        if tsb is not None and atl is not None and ctl is not None and atl > ctl and tsb < 0:
+            load_desc = f"Carga aguda superior a la crónica (CTL={ctl}, ATL={atl}, TSB={tsb})"
+        else:
+            load_desc = f"Carga registrada (CTL={ctl}, ATL={atl}, TSB={tsb})"
+        rec = NextWorkoutRecommendation(
+            titulo="Rodaje aeróbico continuo suave",
+            disciplina="Carrera",
+            duracion_min=45,
+            intensidad_objetivo=intensidad_suave,
+            justificacion=f"{load_desc} y volumen reciente de {dist_6w} km en 6 semanas.",
+        )
+
+    conf_level: Literal["alta", "media", "baja"] = "alta"
+    conf_reason = "Cobertura sólida en actividades, comparación de 6 semanas y carga EWMA."
+    if acts_6w == 0 or not load_available:
+        conf_level = "baja"
+        conf_reason = "Faltan actividades recientes o días activos suficientes en la ventana de 42 días (CTL/ATL/TSB no disponibles)."
+    elif wellness is None or not (meta.get("sueno_y_bienestar") or {}).get("hrv_disponible") or eff.get("status") != "ok":
+        conf_level = "media"
+        conf_reason = "Datos históricos consistentes, pero faltan métricas fisiológicas complementarias (p. ej. HRV, umbral validado o streams)."
+
+    load_interp = (
+        f"Carga actual: CTL={ctl}, ATL={atl}, TSB={tsb}."
+        if (load_available and ctl is not None and atl is not None and tsb is not None)
+        else f"Carga actual: no disponible con fiabilidad suficiente (sample_quality={load_q})."
+    )
+    interp_parts = [
+        observaciones[0] if observaciones else "Sin observaciones suficientes.",
+        load_interp,
+    ]
+    if question:
+        interp_parts.append(f"Respecto a tu consulta ('{question}'): la respuesta se limita estrictamente a las métricas verificadas en el periodo {ctx.get('reference_date')}.")
+
+    validated = GeminiCoachV1Response(
+        observaciones=observaciones,
+        evidencias=evidencias,
+        interpretacion=" ".join(interp_parts),
+        recomendacion_siguiente_entrenamiento=rec,
+        confianza=CoachConfidence(nivel=conf_level, motivo=conf_reason),
+        limitaciones=limitaciones,
+    ).model_dump()
+    validated["source_mode"] = mode
+    validated["source_data_hash"] = ctx.get("source_data_hash")
+    validated["schema_version"] = "gemini_coach_v1"
+    return validated
+
+
+def generate_gemini_coach_v1(
+    context_v1: Dict[str, Any],
+    question: Optional[str] = None,
+    athlete_id: str = "aaron",
+    operation_type: Optional[str] = None,
+    use_cache: bool = True,
+    cache_ttl_sec: int = 1800,
+) -> Dict[str, Any]:
+    """
+    Generates a strictly grounded Gemini Coach v1 structured response from GeminiCoachContextV1.
+    Uses multi-key cache keyed by (athlete_id, source_data_hash, operation_type, question, schema_version)
+    and deterministic fallback when offline.
+    """
+    sanitized = sanitize_snapshot_for_gemini(context_v1)
+    q_norm = " ".join((question or "").strip().lower().split())
+    op_type = operation_type or ("ask" if q_norm else "briefing")
+    aid = str(athlete_id or ((sanitized.get("memoria_deportiva") or {}).get("athlete_id")) or "aaron").strip() or "aaron"
+    src_hash = str(sanitized.get("source_data_hash") or "")
+    schema_ver = str(sanitized.get("schema_version") or "gemini_coach_context_v1")
+    cache_key = hashlib.sha256(
+        f"gemini_coach_v1|{schema_ver}|{aid}|{src_hash}|{op_type}|{q_norm}".encode("utf-8")
+    ).hexdigest()
+    db_cache_key = f"gemini_coach_v1_cache:{cache_key[:24]}"
+
+    now = time.time()
+    mem_entry = _COACH_V1_CACHE.get(cache_key)
+    if use_cache and isinstance(mem_entry, dict) and now < float(mem_entry.get("expires_at") or 0) and isinstance(mem_entry.get("data"), dict):
+        perf_monitor.mark_cache_hit(True)
+        out = dict(mem_entry["data"])
+        out["cache_hit"] = True
+        return out
+
+    if use_cache:
+        try:
+            import database
+            raw_db = database.get_setting(db_cache_key)
+            if raw_db:
+                db_obj = json.loads(raw_db)
+                if (
+                    isinstance(db_obj, dict)
+                    and db_obj.get("key") == cache_key
+                    and now < float(db_obj.get("expires_at") or 0)
+                    and isinstance(db_obj.get("data"), dict)
+                ):
+                    _COACH_V1_CACHE[cache_key] = {"expires_at": float(db_obj["expires_at"]), "data": db_obj["data"]}
+                    perf_monitor.mark_cache_hit(True)
+                    out = dict(db_obj["data"])
+                    out["cache_hit"] = True
+                    return out
+        except Exception:
+            pass
+
+    if (sanitized.get("ultimas_6_semanas") or {}).get("activities_count", 0) == 0 and not (sanitized.get("carga_y_recuperacion") or {}).get("disponible"):
+        res = _deterministic_coach_v1(sanitized, question=question, mode="insufficient_data")
+        res["cache_hit"] = False
+        return res
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not HAS_GENAI or not api_key:
+        res = _deterministic_coach_v1(sanitized, question=question, mode="deterministic_no_key")
+        res["cache_hit"] = False
+        if use_cache:
+            if len(_COACH_V1_CACHE) >= 32:
+                _COACH_V1_CACHE.clear()
+            _COACH_V1_CACHE[cache_key] = {"expires_at": now + cache_ttl_sec, "data": dict(res)}
+        return res
+
+    system_instruction = (
+        "Eres Gemini Coach v1 de AaronFit, entrenador personal de Aarón (43 años, 1.83 m, 93 kg, mancuernas de 5 kg y cintas elásticas; NO realiza Yoga).\n"
+        "REGLAS ESTRICTAS DE VERACIDAD:\n"
+        "1. Usa EXCLUSIVAMENTE los valores presentes en el JSON GeminiCoachContextV1. PROHIBIDO inventar métricas, calcular cifras nuevas o extrapolar.\n"
+        "2. Todo campo en null significa dato ausente: nunca lo trates como 0 ni lo rellenes; inclúyelo en 'limitaciones'.\n"
+        "3. Separa claramente observaciones factuales, evidencias numéricas (con fechas/ventanas), interpretación, recomendación y limitaciones.\n"
+        "4. No presentes hipótesis como diagnósticos médicos ni atribuyas causalidad sin evidencia directa.\n"
+        "5. Justifica 'recomendacion_siguiente_entrenamiento' citando métricas y periodos concretos del JSON.\n"
+        "6. En 'memoria_deportiva', distingue estrictamente datos_confirmados_usuario, datos_calculados_aaronfit, recomendaciones_previas_coach (no son hechos ni están necesariamente vigentes) e hipotesis_pendientes."
+    )
+    prompt_text = f"Analiza este contexto deportivo GeminiCoachContextV1:\n{json.dumps(sanitized, ensure_ascii=False)}"
+    if q_norm:
+        prompt_text += f"\n\nPregunta específica del atleta: {q_norm}"
+
+    try:
+        with perf_monitor.measure_stage("gemini_ms"):
+            client = genai.Client(api_key=api_key, http_options={"timeout": 20000})
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt_text,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    response_schema=GeminiCoachV1Response,
+                    temperature=0.2,
+                ),
+            )
+        parsed = json.loads(resp.text)
+        validated = GeminiCoachV1Response(**parsed).model_dump()
+        validated["source_mode"] = "gemini_live"
+        validated["source_data_hash"] = src_hash
+        validated["schema_version"] = "gemini_coach_v1"
+        validated["cache_hit"] = False
+        if use_cache:
+            db_ttl = max(cache_ttl_sec, 3600)
+            if len(_COACH_V1_CACHE) >= 32:
+                _COACH_V1_CACHE.clear()
+            _COACH_V1_CACHE[cache_key] = {"expires_at": now + cache_ttl_sec, "data": dict(validated)}
+            try:
+                import database
+                database.set_setting(
+                    db_cache_key,
+                    json.dumps({"key": cache_key, "expires_at": now + db_ttl, "data": validated}, ensure_ascii=False),
+                )
+            except Exception:
+                pass
+        return validated
+    except Exception as e:
+        print(f"[Gemini Coach v1] Gemini fallback triggered: {e}")
+        res = _deterministic_coach_v1(sanitized, question=question, mode="deterministic_fallback_on_error")
+        res["cache_hit"] = False
+        return res
+
 
 
