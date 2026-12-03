@@ -1,5 +1,5 @@
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -15,6 +15,9 @@ load_dotenv()
 
 from google import genai
 from google.genai import types
+import auth
+import adaptive_history
+import adaptive_service
 import garmin_client
 import strava_client
 import fit_encoder
@@ -71,14 +74,49 @@ async def perf_and_db_session_middleware(request: Request, call_next):
             perf_monitor.log_perf_summary(summary)
     return response
 
-# Enable CORS for local testing
+# Strict CORS policy with explicit origin allow-list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=auth.get_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
 )
+
+
+async def require_owner_session(
+    request: Request,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+) -> str:
+    """
+    Enforces authenticated session + CSRF on unsafe methods and rejects client-supplied
+    athlete_id spoofing attempts (query params or JSON body).
+    """
+    req_athlete = (request.query_params.get("athlete_id") or "").strip().lower()
+    if req_athlete and req_athlete != auth_athlete.lower():
+        raise HTTPException(
+            status_code=403,
+            detail="No autorizado: no puedes consultar ni modificar datos de otro atleta.",
+        )
+    if request.method.upper() in ("POST", "PUT", "PATCH") and "application/json" in (
+        request.headers.get("content-type") or ""
+    ).lower():
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("athlete_id") is not None:
+                    body_athlete = str(parsed.get("athlete_id") or "").strip().lower()
+                    if body_athlete and body_athlete != auth_athlete.lower():
+                        raise HTTPException(
+                            status_code=403,
+                            detail="No autorizado: no puedes operar sobre otro atleta.",
+                        )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    return auth_athlete
 
 from datetime import datetime, timedelta
 yesterday_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -954,7 +992,7 @@ async def registrar_en_intervals(payload: ActividadCompletadaPayload) -> bool:
 
 # --- API Endpoints ---
 
-@app.get("/estado-db")
+@app.get("/estado-db", dependencies=[Depends(require_owner_session)])
 async def get_estado_db():
     """
     Helper endpoint to check current athlete status dynamically calculated from Intervals.icu.
@@ -967,7 +1005,7 @@ async def get_estado_db():
     response["historial_entrenamientos"] = history
     return response
 
-@app.post("/webhook-iphone")
+@app.post("/webhook-iphone", dependencies=[Depends(require_owner_session)])
 def webhook_iphone(payload: WebhookPayload):
     """
     Endpoint for iOS shortcut webhook.
@@ -1008,7 +1046,7 @@ def webhook_iphone(payload: WebhookPayload):
 
 
 
-@app.post("/registrar-actividad")
+@app.post("/registrar-actividad", dependencies=[Depends(require_owner_session)])
 async def post_registrar_actividad(payload: ActividadCompletadaPayload):
     """
     Called by the PWA guided session on completion.
@@ -1133,14 +1171,14 @@ GYM_EXERCISE_CATALOG = [
     }
 ]
 
-@app.get("/api/ejercicios-catalogo")
+@app.get("/api/ejercicios-catalogo", dependencies=[Depends(require_owner_session)])
 async def get_ejercicios_catalogo_endpoint():
     """
     Returns the complete Gym Exercise Catalog structured after Kaggle Gym Exercise Dataset.
     """
     return {"status": "ok", "ejercicios": GYM_EXERCISE_CATALOG}
 
-@app.get("/api/rapidapi-exercises/{muscle}")
+@app.get("/api/rapidapi-exercises/{muscle}", dependencies=[Depends(require_owner_session)])
 async def get_rapidapi_exercises(muscle: str):
     """
     Proxy endpoint to fetch exercise data directly from Gym and Home Exercises RapidAPI.
@@ -1180,8 +1218,8 @@ async def get_rapidapi_exercises(muscle: str):
         "data": filtered
     }
 
-@app.get("/api/musclewiki/ejercicios")
-@app.get("/api/musclewiki/{category}")
+@app.get("/api/musclewiki/ejercicios", dependencies=[Depends(require_owner_session)])
+@app.get("/api/musclewiki/{category}", dependencies=[Depends(require_owner_session)])
 async def get_musclewiki_exercises(category: str = "all", categoria: str = None, lang: str = "es-es"):
     """
     Official MuscleWiki REST API Proxy & Exercise Library Endpoint.
@@ -1238,7 +1276,7 @@ async def get_musclewiki_exercises(category: str = "all", categoria: str = None,
         "data": filtered
     }
 
-@app.get("/api/yoga-poses")
+@app.get("/api/yoga-poses", dependencies=[Depends(require_owner_session)])
 async def get_yoga_poses():
     """
     Yoga API Proxy Endpoint.
@@ -1322,7 +1360,7 @@ async def get_yoga_poses():
 
 
 
-@app.get("/historial-actividades")
+@app.get("/historial-actividades", dependencies=[Depends(require_owner_session)])
 async def get_historial_actividades_endpoint():
     """
     Returns real activity history from Intervals.icu immediately for display on Metrics tab.
@@ -1587,7 +1625,7 @@ async def generar_analisis_plan_b(real_history: List[dict], db: dict, wko5_data:
     }
 
 
-@app.get("/ejercicio-detalle/{exercise_id}")
+@app.get("/ejercicio-detalle/{exercise_id}", dependencies=[Depends(require_owner_session)])
 async def get_ejercicio_detalle(exercise_id: str):
     """
     Returns full ExerciseDB detail for a given exerciseId:
@@ -1603,7 +1641,7 @@ async def get_ejercicio_detalle(exercise_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/ejercicio-detalle/bodyparts")
+@app.get("/ejercicio-detalle/bodyparts", dependencies=[Depends(require_owner_session)])
 async def get_ejercicio_bodyparts():
     """Returns the ExerciseDB body-part catalog with image URLs."""
     try:
@@ -1616,7 +1654,7 @@ async def get_ejercicio_bodyparts():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/recomendacion-hoy")
+@app.get("/recomendacion-hoy", dependencies=[Depends(require_owner_session)])
 async def get_recomendacion_hoy():
     """
     Generates today's personalized recommendation for Aarón (43, 1.83m, 93kg)
@@ -1696,7 +1734,7 @@ async def get_recomendacion_hoy():
         return await generar_analisis_plan_b([], db)
 
 
-@app.post("/generar-entrenamiento")
+@app.post("/generar-entrenamiento", dependencies=[Depends(require_owner_session)])
 async def post_generar_entrenamiento(payload: GenerarEntrenamientoPayload):
     """
     Generates a detailed workout routine (exercises for Strength, or phases for Running)
@@ -1808,7 +1846,7 @@ async def post_generar_entrenamiento(payload: GenerarEntrenamientoPayload):
         return fallback
 
 
-@app.post("/sincronizar-carrera")
+@app.post("/sincronizar-carrera", dependencies=[Depends(require_owner_session)])
 async def post_sincronizar_carrera(payload: SincronizarCarreraPayload):
     """
     Explicitly triggered by the user to sync their generated Carrera workout to Intervals.icu
@@ -1904,7 +1942,7 @@ class RutinaHoyResponse(BaseModel):
     ejercicios: List[EjercicioRutina]
 
 
-@app.get("/rutina-hoy")
+@app.get("/rutina-hoy", dependencies=[Depends(require_owner_session)])
 async def get_rutina_hoy(
     lat: Optional[float] = 39.3739,
     lon: Optional[float] = -0.4439,
@@ -1995,7 +2033,7 @@ class GarminMfaPayload(BaseModel):
 class GarminKeyPayload(BaseModel):
     api_key: str
 
-@app.post("/api/garmin/set-key")
+@app.post("/api/garmin/set-key", dependencies=[Depends(require_owner_session)])
 async def garmin_set_key(payload: GarminKeyPayload):
     key = payload.api_key.strip()
     if not key.startswith("GCDC_"):
@@ -2008,7 +2046,7 @@ async def garmin_set_key(payload: GarminKeyPayload):
     cached_recommendation_data["data"] = None
     return {"status": "connected", "message": "Clave GCDC_ de Garmin Connect activada correctamente."}
 
-@app.get("/api/garmin/status")
+@app.get("/api/garmin/status", dependencies=[Depends(require_owner_session)])
 async def garmin_status():
     write_connected = garmin_client.has_garmin_write_session()
     readonly = garmin_client.is_garmin_readonly()
@@ -2022,7 +2060,7 @@ async def garmin_status():
         "profile": profile,
     }
 
-@app.post("/api/garmin/login")
+@app.post("/api/garmin/login", dependencies=[Depends(require_owner_session)])
 async def garmin_login(payload: GarminLoginPayload):
     res = garmin_client.start_garmin_login(payload.email, payload.password)
     if isinstance(res, dict) and res.get("status") == "connected":
@@ -2038,7 +2076,7 @@ class GarminTokenImportPayload(BaseModel):
     tokens: str
 
 
-@app.post("/api/garmin/import-tokens")
+@app.post("/api/garmin/import-tokens", dependencies=[Depends(require_owner_session)])
 async def garmin_import_tokens(payload: GarminTokenImportPayload):
     res = garmin_client.import_garth_tokens(payload.tokens)
     if isinstance(res, dict) and res.get("status") == "connected":
@@ -2051,7 +2089,7 @@ async def garmin_import_tokens(payload: GarminTokenImportPayload):
     return res
 
 
-@app.post("/api/garmin/mfa")
+@app.post("/api/garmin/mfa", dependencies=[Depends(require_owner_session)])
 async def garmin_mfa(payload: GarminMfaPayload):
     res = garmin_client.complete_garmin_mfa(payload.code)
     if isinstance(res, dict) and res.get("status") == "connected":
@@ -2063,7 +2101,7 @@ async def garmin_mfa(payload: GarminMfaPayload):
             print(f"[Garmin] Auto-sync after MFA warning: {e}")
     return res
 
-@app.get("/api/garmin/sync")
+@app.get("/api/garmin/sync", dependencies=[Depends(require_owner_session)])
 async def garmin_sync(backfill: bool = False, max_batches: int = 4):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2144,7 +2182,7 @@ async def garmin_sync(backfill: bool = False, max_batches: int = 4):
     }
 
 
-@app.get("/api/data/health")
+@app.get("/api/data/health", dependencies=[Depends(require_owner_session)])
 async def api_data_health():
     return {
         "status": "ok",
@@ -2156,7 +2194,7 @@ async def api_data_health():
     }
 
 
-@app.post("/api/garmin/send-workout")
+@app.post("/api/garmin/send-workout", dependencies=[Depends(require_owner_session)])
 async def garmin_send_workout(workout: dict):
     """
     Sends a generated workout (Fuerza or Carrera) directly to the user's Garmin watch
@@ -2171,7 +2209,7 @@ async def garmin_send_workout(workout: dict):
     return res
 
 
-@app.post("/api/garmin/export-fit")
+@app.post("/api/garmin/export-fit", dependencies=[Depends(require_owner_session)])
 async def garmin_export_fit(workout: dict):
     """Encodes a generated workout (Fuerza or Carrera) as a native binary Garmin .FIT file."""
     tipo = workout.get("tipo_sesion", "Carrera")
@@ -2825,7 +2863,31 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
             summary["errors"].append(f"{d.get('dia')} ({f_str}): {e}")
 
     if changed:
-        database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
+        sync_fields_by_date = {
+            str(d.get("fecha")): {
+                k: d[k]
+                for k in ("garmin_workout_id", "garmin_scheduled", "garmin_sync_status")
+                if k in d
+            }
+            for d in (plan.get("dias") or [])
+            if isinstance(d, dict) and d.get("fecha")
+        }
+
+        def _merge_sync_fields(current_raw: Optional[str]) -> Optional[str]:
+            if not current_raw:
+                return json.dumps(plan, ensure_ascii=False)
+            try:
+                cur_plan = json.loads(current_raw)
+            except Exception:
+                return json.dumps(plan, ensure_ascii=False)
+            if not isinstance(cur_plan, dict) or not isinstance(cur_plan.get("dias"), list):
+                return json.dumps(plan, ensure_ascii=False)
+            for day in cur_plan["dias"]:
+                if isinstance(day, dict) and str(day.get("fecha")) in sync_fields_by_date:
+                    day.update(sync_fields_by_date[str(day.get("fecha"))])
+            return json.dumps(cur_plan, ensure_ascii=False)
+
+        database.atomic_update_setting("locked_weekly_plan", _merge_sync_fields)
     return {"plan": plan, "summary": summary, "needs_login": False}
 
 
@@ -2862,7 +2924,24 @@ def _get_or_create_locked_weekly_plan(
                 pass
 
     plan = _construir_plan_semanal(history, carrera_obj)
-    database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
+    serialized_plan = json.dumps(plan, ensure_ascii=False)
+
+    def _save_locked_plan(current_raw: Optional[str]) -> Optional[str]:
+        if not force_rebuild and current_raw:
+            try:
+                cur_p = json.loads(current_raw)
+                if cur_p.get("semana_inicio") == monday_str and len(cur_p.get("dias", [])) == 7:
+                    return None  # Another writer already created this week's plan
+            except Exception:
+                pass
+        return serialized_plan
+
+    final_raw = database.atomic_update_setting("locked_weekly_plan", _save_locked_plan)
+    try:
+        if final_raw:
+            plan = json.loads(final_raw)
+    except Exception:
+        pass
     if sync_garmin:
         return _sync_weekly_plan_to_garmin_calendar(plan)
     readonly = garmin_client.is_garmin_readonly()
@@ -2876,19 +2955,40 @@ class CancelPlanDayPayload(BaseModel):
     cancel: bool = True
 
 
-@app.post("/api/training/cancel-day")
+@app.post("/api/training/cancel-day", dependencies=[Depends(require_owner_session)])
 async def post_cancel_plan_day(payload: CancelPlanDayPayload):
-    try:
-        raw = database.get_setting("cancelled_plan_dates")
-        dates = set(json.loads(raw)) if raw else set()
-    except Exception:
-        dates = set()
     f_str = payload.fecha.strip()[:10]
-    if payload.cancel:
-        dates.add(f_str)
-    else:
-        dates.discard(f_str)
-    database.set_setting("cancelled_plan_dates", json.dumps(sorted(dates)))
+
+    def _update_cancelled_dates(current_raw: Optional[str]) -> str:
+        try:
+            dates = set(json.loads(current_raw)) if current_raw else set()
+        except Exception:
+            dates = set()
+        if payload.cancel:
+            dates.add(f_str)
+        else:
+            dates.discard(f_str)
+        return json.dumps(sorted(dates))
+
+    database.atomic_update_setting("cancelled_plan_dates", _update_cancelled_dates)
+
+    def _apply_cancel_to_locked_plan(current_raw: Optional[str]) -> Optional[str]:
+        if not current_raw:
+            return None
+        try:
+            cur_p = json.loads(current_raw)
+        except Exception:
+            return None
+        if not isinstance(cur_p, dict) or not isinstance(cur_p.get("dias"), list):
+            return None
+        changed_day = False
+        for d in cur_p["dias"]:
+            if isinstance(d, dict) and str(d.get("fecha") or "")[:10] == f_str:
+                d["cancelado"] = bool(payload.cancel)
+                changed_day = True
+        return json.dumps(cur_p, ensure_ascii=False) if changed_day else None
+
+    database.atomic_update_setting("locked_weekly_plan", _apply_cancel_to_locked_plan)
     state_data = _load_plan_state()
     history = await get_intervals_history()
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
@@ -2896,7 +2996,7 @@ async def post_cancel_plan_day(payload: CancelPlanDayPayload):
     return {"status": "ok", "plan": plan}
 
 
-@app.get("/api/carrera-objetivo")
+@app.get("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
 async def get_carrera_objetivo():
     state_data = _load_plan_state()
     history = await get_intervals_history()
@@ -2908,7 +3008,7 @@ async def get_carrera_objetivo():
     }
 
 
-@app.post("/api/carrera-objetivo")
+@app.post("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
 async def post_carrera_objetivo(payload: CarreraObjetivoPayload):
     state_data = _load_plan_state()
     if not payload.activo or not payload.nombre.strip() or not payload.fecha.strip():
@@ -2928,7 +3028,7 @@ async def post_carrera_objetivo(payload: CarreraObjetivoPayload):
     return {"status": "ok", "carrera_objetivo": state_data["carrera_objetivo"], "plan": plan}
 
 
-@app.get("/api/plan-semanal")
+@app.get("/api/plan-semanal", dependencies=[Depends(require_owner_session)])
 async def get_plan_semanal():
     state_data = _load_plan_state()
     db_acts = database.get_all_activities(limit=30, include_polyline=False)
@@ -2948,7 +3048,7 @@ async def get_plan_semanal():
     return plan
 
 
-@app.post("/api/training/sync-garmin-calendar")
+@app.post("/api/training/sync-garmin-calendar", dependencies=[Depends(require_owner_session)])
 async def post_sync_weekly_to_garmin():
     if garmin_client.is_garmin_readonly():
         return {
@@ -2998,8 +3098,24 @@ async def post_sync_weekly_to_garmin():
         except Exception:
             plan = None
     if plan is None:
-        plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
-        database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
+        built_plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
+        built_raw = json.dumps(built_plan, ensure_ascii=False)
+
+        def _init_if_missing(current_raw: Optional[str]) -> Optional[str]:
+            if current_raw:
+                try:
+                    cur_p = json.loads(current_raw)
+                    if cur_p.get("semana_inicio") == monday_str and len(cur_p.get("dias", [])) == 7:
+                        return None
+                except Exception:
+                    pass
+            return built_raw
+
+        saved_raw = database.atomic_update_setting("locked_weekly_plan", _init_if_missing)
+        try:
+            plan = _refresh_locked_plan_progress(json.loads(saved_raw), history)
+        except Exception:
+            plan = built_plan
 
     result = _sync_weekly_plan_sessions(plan)
     plan = result["plan"]
@@ -3036,7 +3152,7 @@ class TrainingGoalsPayload(BaseModel):
     goal_strength_sessions: int = 2
 
 
-@app.post("/api/training/goals")
+@app.post("/api/training/goals", dependencies=[Depends(require_owner_session)])
 async def post_training_goals(payload: TrainingGoalsPayload):
     pt = payload.plan_type.strip().lower()
     if pt not in ("mantenimiento", "10k", "21k", "ciclismo"):
@@ -3055,7 +3171,7 @@ async def post_training_goals(payload: TrainingGoalsPayload):
 # ============================================================
 # FASE 1-4: ACTIVITIES FEED, DETAIL STREAMS, SUMMIT ANALYTICS & GEAR
 # ============================================================
-@app.get("/api/activities")
+@app.get("/api/activities", dependencies=[Depends(require_owner_session)])
 async def api_list_activities(
     limit: int = 20,
     offset: int = 0,
@@ -3263,7 +3379,7 @@ def _find_matched_runs(current_act: dict) -> list:
     return matched
 
 
-@app.get("/api/activities/{external_id}")
+@app.get("/api/activities/{external_id}", dependencies=[Depends(require_owner_session)])
 async def api_activity_detail(external_id: str):
     detail = database.get_activity_detail(external_id)
     if not detail:
@@ -3332,7 +3448,7 @@ async def api_activity_detail(external_id: str):
     return detail
 
 
-@app.get("/api/activity/{external_id}/analysis")
+@app.get("/api/activity/{external_id}/analysis", dependencies=[Depends(require_owner_session)])
 async def api_activity_deep_analysis(external_id: str, refresh: bool = False):
     """
     Paso 4: Deep interval & cycling analysis endpoint.
@@ -3404,14 +3520,14 @@ class ThresholdPacePayload(BaseModel):
     threshold_pace_sec: int = 285
 
 
-@app.get("/api/settings/threshold-pace")
+@app.get("/api/settings/threshold-pace", dependencies=[Depends(require_owner_session)])
 async def get_threshold_pace():
     raw = database.get_setting("threshold_pace_sec")
     sec = int(float(raw)) if raw else 285
     return {"threshold_pace_sec": sec, "threshold_pace_str": f"{_fmt_mmss(sec)} /km"}
 
 
-@app.post("/api/settings/threshold-pace")
+@app.post("/api/settings/threshold-pace", dependencies=[Depends(require_owner_session)])
 async def set_threshold_pace(payload: ThresholdPacePayload):
     sec = max(150, min(600, int(payload.threshold_pace_sec)))
     database.set_setting("threshold_pace_sec", str(sec))
@@ -3424,7 +3540,7 @@ class ActivityUpdatePayload(BaseModel):
     gear_id: Optional[int] = None
 
 
-@app.patch("/api/activities/{external_id}")
+@app.patch("/api/activities/{external_id}", dependencies=[Depends(require_owner_session)])
 async def api_patch_activity(external_id: str, payload: ActivityUpdatePayload):
     updated = database.update_activity_metadata(
         external_id,
@@ -3437,7 +3553,7 @@ async def api_patch_activity(external_id: str, payload: ActivityUpdatePayload):
     return {"status": "ok", "activity": updated}
 
 
-@app.get("/api/activities/{external_id}/gpx")
+@app.get("/api/activities/{external_id}/gpx", dependencies=[Depends(require_owner_session)])
 async def api_export_activity_gpx(external_id: str):
     from xml.sax.saxutils import escape
     detail = database.get_activity_detail(external_id)
@@ -3482,7 +3598,7 @@ async def api_export_activity_gpx(external_id: str):
     )
 
 
-@app.get("/api/analytics/summit")
+@app.get("/api/analytics/summit", dependencies=[Depends(require_owner_session)])
 async def api_summit_analytics():
     from datetime import date, timedelta
     today = date.today()
@@ -3544,7 +3660,7 @@ async def api_summit_analytics():
     }
 
 
-@app.get("/api/analytics/overview")
+@app.get("/api/analytics/overview", dependencies=[Depends(require_owner_session)])
 async def api_analytics_overview(days: int = 730):
     safe_days = max(30, min(1825, days))
     acts = database.get_activities_for_analytics(days=safe_days)
@@ -3553,13 +3669,13 @@ async def api_analytics_overview(days: int = 730):
     return analytics_engine.build_ai_ready_analytics_snapshot(acts, summaries, hr_streams)
 
 
-@app.get("/api/analytics/efficiency")
+@app.get("/api/analytics/efficiency", dependencies=[Depends(require_owner_session)])
 async def api_analytics_efficiency(recent_days: int = 42, baseline_days: int = 42):
     acts = database.get_activities_for_analytics(days=recent_days + baseline_days + 30)
     return analytics_engine.compute_aerobic_efficiency(acts, recent_days=recent_days, baseline_days=baseline_days)
 
 
-@app.get("/api/analytics/ai-interpretation")
+@app.get("/api/analytics/ai-interpretation", dependencies=[Depends(require_owner_session)])
 async def api_analytics_ai_interpretation(days: int = 730, refresh: bool = False):
     if not garmin_client.is_garmin_connected():
         raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
@@ -3589,23 +3705,63 @@ class CoachMemoryUpdatePayload(BaseModel):
     pending_hypotheses: Optional[list] = None
 
 
-def _resolve_coach_athlete_id(requested_athlete_id: Optional[str] = None) -> str:
+class AuthLoginPayload(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(payload: AuthLoginPayload, request: Request):
+    athlete_id = auth.verify_owner_credentials(payload.username, payload.password)
+    if not athlete_id:
+        raise HTTPException(status_code=401, detail="Credenciales incorrectas.")
+    session_info = auth.create_session_token(athlete_id=athlete_id)
+    resp = JSONResponse({"status": "ok", "athlete_id": athlete_id, "csrf_token": session_info["csrf_token"]})
+    auth.set_session_cookies(resp, request, session_info)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    session_payload = auth.get_authenticated_session(request)
+    auth.revoke_session_jti(str(session_payload.get("jti") or ""), int(session_payload.get("exp") or 0))
+    resp = JSONResponse({"status": "ok"})
+    auth.clear_session_cookies(resp, request)
+    return resp
+
+
+@app.get("/api/auth/session")
+async def api_auth_session(request: Request):
+    session_payload = auth.get_authenticated_session(request)
+    return {
+        "authenticated": True,
+        "athlete_id": str(session_payload["sub"]),
+        "csrf_token": str(session_payload["csrf"]),
+    }
+
+
+def _resolve_coach_athlete_id(
+    requested_athlete_id: Optional[str] = None,
+    authenticated_athlete_id: str = "aaron",
+) -> str:
     """
-    Centralized server-side athlete resolver for single-user mode ('aaron').
-    Rejects any alternative athlete_id with HTTP 403.
-    NOTE: This prevents cross-athlete selection, NOT public unauthenticated access.
+    Derives athlete identity strictly from the authenticated session.
+    Rejects any mismatched athlete_id parameter with HTTP 403 to prevent impersonation/IDOR.
     """
-    if requested_athlete_id is not None and str(requested_athlete_id).strip() not in ("", "aaron"):
+    auth_id = str(authenticated_athlete_id or "").strip()
+    if not auth_id:
+        raise HTTPException(status_code=401, detail="Autenticación requerida.")
+    if requested_athlete_id is not None and str(requested_athlete_id).strip() not in ("", auth_id):
         raise HTTPException(
             status_code=403,
-            detail="Acceso denegado: AaronFit opera en modo monousuario ('aaron').",
+            detail="Acceso denegado: no se permite suplantar ni acceder a otro atleta.",
         )
-    return "aaron"
+    return auth_id
 
 
 def _build_coach_context_v1_from_db(athlete_id: str = "aaron") -> dict:
     from datetime import date
-    resolved_id = _resolve_coach_athlete_id(athlete_id)
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=athlete_id)
     acts = database.get_activities_for_analytics(days=730)
     summaries = database.get_daily_summaries()
     hr_streams = database.get_cached_hr_zones(limit=200)
@@ -3647,8 +3803,11 @@ def _build_coach_context_v1_from_db(athlete_id: str = "aaron") -> dict:
 
 
 @app.get("/api/coach/context")
-async def api_coach_context(athlete_id: Optional[str] = None):
-    resolved_id = _resolve_coach_athlete_id(athlete_id)
+async def api_coach_context(
+    athlete_id: Optional[str] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=auth_athlete)
     if not garmin_client.is_garmin_connected():
         raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
     ctx = _build_coach_context_v1_from_db(athlete_id=resolved_id)
@@ -3656,8 +3815,12 @@ async def api_coach_context(athlete_id: Optional[str] = None):
 
 
 @app.get("/api/coach/briefing")
-async def api_coach_briefing(refresh: bool = False, athlete_id: Optional[str] = None):
-    resolved_id = _resolve_coach_athlete_id(athlete_id)
+async def api_coach_briefing(
+    refresh: bool = False,
+    athlete_id: Optional[str] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=auth_athlete)
     if not garmin_client.is_garmin_connected():
         raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
     ctx = _build_coach_context_v1_from_db(athlete_id=resolved_id)
@@ -3692,8 +3855,11 @@ async def api_coach_briefing(refresh: bool = False, athlete_id: Optional[str] = 
 
 
 @app.post("/api/coach/ask")
-async def api_coach_ask(payload: CoachAskPayload):
-    resolved_id = _resolve_coach_athlete_id(payload.athlete_id)
+async def api_coach_ask(
+    payload: CoachAskPayload,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id, authenticated_athlete_id=auth_athlete)
     if not garmin_client.is_garmin_connected():
         raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
     q = (payload.question or "").strip()
@@ -3732,15 +3898,21 @@ async def api_coach_ask(payload: CoachAskPayload):
 
 
 @app.get("/api/coach/memory")
-async def api_get_coach_memory(athlete_id: Optional[str] = None):
-    resolved_id = _resolve_coach_athlete_id(athlete_id)
+async def api_get_coach_memory(
+    athlete_id: Optional[str] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=auth_athlete)
     snap = database.build_coach_memory_snapshot(athlete_id=resolved_id)
     return {"status": "ok", "memory": snap}
 
 
 @app.post("/api/coach/memory")
-async def api_upsert_coach_memory(payload: CoachMemoryUpdatePayload):
-    resolved_id = _resolve_coach_athlete_id(payload.athlete_id)
+async def api_upsert_coach_memory(
+    payload: CoachMemoryUpdatePayload,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id, authenticated_athlete_id=auth_athlete)
     try:
         updated = database.upsert_coach_memory(
             athlete_id=resolved_id,
@@ -3754,7 +3926,272 @@ async def api_upsert_coach_memory(payload: CoachMemoryUpdatePayload):
     return {"status": "ok", "memory": updated}
 
 
-@app.get("/api/analytics/compare")
+# ==============================================================================
+# SUBFASE 6.6.2B / 6.6.2C — ADAPTIVE COACH API ENDPOINTS
+# ==============================================================================
+
+import uuid as _uuid_mod
+from pydantic import ConfigDict
+
+# Configurable cooldown (seconds) per authenticated athlete for POST /api/coach/adaptive/evaluate.
+# Persisted in app_settings for best-effort sharing across Vercel instances + in-memory fast-path.
+# Note: without an external atomic store (e.g. Redis), concurrent cold-start bursts on different
+# Vercel instances still have a small best-effort window.
+ADAPTIVE_EVALUATE_COOLDOWN_SEC = 10.0
+ADAPTIVE_REJECT_REASON_MAX_LEN = 500
+_ADAPTIVE_EVAL_RL_MEM: dict = {}
+
+
+def _enforce_adaptive_evaluate_rate_limit(athlete_id: str) -> None:
+    cooldown = float(ADAPTIVE_EVALUATE_COOLDOWN_SEC)
+    if cooldown <= 0:
+        return
+    now = time.time()
+    last_mem = float(_ADAPTIVE_EVAL_RL_MEM.get(athlete_id) or 0.0)
+    if (now - last_mem) < cooldown:
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiadas solicitudes de evaluación adaptativa. Espera unos segundos antes de reintentar.",
+        )
+    rl_key = f"adaptive_eval_rl:{athlete_id}"
+    try:
+        raw_ts = database.get_setting(rl_key)
+        if raw_ts:
+            last_db = float(raw_ts)
+            if (now - last_db) < cooldown:
+                _ADAPTIVE_EVAL_RL_MEM[athlete_id] = last_db
+                raise HTTPException(
+                    status_code=429,
+                    detail="Demasiadas solicitudes de evaluación adaptativa. Espera unos segundos antes de reintentar.",
+                )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    _ADAPTIVE_EVAL_RL_MEM[athlete_id] = now
+    try:
+        database.set_setting(rl_key, str(now))
+    except Exception:
+        pass
+
+
+def _validate_iso_date_str(raw_date: str, field_name: str = "week_start") -> str:
+    from datetime import date as _date_cls
+    val = str(raw_date or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+        raise HTTPException(status_code=422, detail=f"Formato inválido para '{field_name}' (esperado YYYY-MM-DD).")
+    try:
+        _date_cls.fromisoformat(val)
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"Fecha inválida para '{field_name}'.")
+    return val
+
+
+def _validate_proposal_uuid(proposal_id: str) -> str:
+    raw = str(proposal_id or "").strip()
+    try:
+        return str(_uuid_mod.UUID(raw))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="El identificador 'proposal_id' debe ser un UUID válido.")
+
+
+class AdaptiveEvaluatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    use_gemini: bool = True
+    athlete_id: Optional[str] = None
+
+
+class AdaptiveAcceptPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    athlete_id: Optional[str] = None
+
+
+class AdaptiveRejectPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str
+    athlete_id: Optional[str] = None
+
+
+class AdaptiveApplyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: bool = False
+    athlete_id: Optional[str] = None
+
+
+def _summarize_proposal_for_api(prop: dict) -> dict:
+    dec = prop.get("decision") or {}
+    return {
+        "proposal_id": prop.get("proposal_uuid"),
+        "week_start": prop.get("week_start"),
+        "status": prop.get("status"),
+        "applicable": bool(prop.get("applicable")),
+        "triggered_rule_id": prop.get("triggered_rule_id"),
+        "allowed_action": dec.get("allowed_action"),
+        "volume_delta_pct": float(prop.get("volume_delta_pct") or 0.0),
+        "confidence_level": prop.get("confidence_level"),
+        "source_data_hash": prop.get("source_data_hash"),
+        "original_plan_hash": prop.get("original_plan_hash"),
+        "rules_version": prop.get("rules_version"),
+        "evidences": list(prop.get("evidences") or []),
+        "limitations": list(prop.get("limitations") or []),
+        "diffs": list(prop.get("diffs") or []),
+        "explanation": prop.get("explanation"),
+        "explanation_source_mode": prop.get("explanation_source_mode"),
+        "created_at": prop.get("created_at"),
+        "updated_at": prop.get("updated_at"),
+    }
+
+
+def _raise_http_for_adaptive_error(exc: Exception) -> None:
+    if isinstance(exc, adaptive_history.AdaptiveProposalNotFoundError):
+        raise HTTPException(status_code=404, detail="Propuesta adaptativa no encontrada.")
+    if isinstance(exc, adaptive_history.AdaptiveProposalConflictError):
+        raise HTTPException(status_code=409, detail="Conflicto de estado: la propuesta no admite esta transición.")
+    if isinstance(exc, adaptive_history.AdaptiveProposalValidationError):
+        msg_low = str(exc).lower()
+        if any(tok in msg_low for tok in ("hash", "obsoleta", "cambiado", "vigencia")):
+            raise HTTPException(status_code=409, detail="Conflicto de vigencia: el plan o contexto han cambiado.")
+        raise HTTPException(status_code=422, detail="Datos o condiciones de la propuesta no válidos.")
+    if isinstance(exc, adaptive_service.AdaptiveServiceStageError):
+        raise HTTPException(status_code=503, detail="Servicio adaptativo temporalmente no disponible.")
+    raise HTTPException(status_code=503, detail="Error interno en el servicio adaptativo.")
+
+
+@app.post("/api/coach/adaptive/evaluate")
+async def api_adaptive_evaluate(
+    payload: Optional[AdaptiveEvaluatePayload] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    body = payload or AdaptiveEvaluatePayload()
+    resolved_id = _resolve_coach_athlete_id(body.athlete_id, authenticated_athlete_id=auth_athlete)
+    _enforce_adaptive_evaluate_rate_limit(resolved_id)
+    try:
+        res = adaptive_service.run_adaptive_coach_cycle(
+            athlete_id=resolved_id,
+            use_gemini=bool(body.use_gemini),
+            use_cache=True,
+        )
+    except Exception as exc:
+        _raise_http_for_adaptive_error(exc)
+
+    return {
+        "status": "ok",
+        "service_status": res["service_status"],
+        "source_mode": res["source_mode"],
+        "persistence": res["persistence"],
+        "recommendation": {
+            "proposal_id": res["proposal_id"],
+            "week_start": res["week_start"],
+            "status": res["status"],
+            "applicable": res["applicable"],
+            "triggered_rule_id": res["triggered_rule_id"],
+            "allowed_action": res["allowed_action"],
+            "volume_delta_pct": res["volume_delta_pct"],
+            "confidence_level": res["confidence_level"],
+            "source_data_hash": res["source_data_hash"],
+            "original_plan_hash": res["original_plan_hash"],
+            "rules_version": res["rules_version"],
+            "evidences": res["evidences"],
+            "limitations": res["limitations"],
+            "diffs": res["diffs"],
+            "explanation": res["explanation"],
+        },
+    }
+
+
+@app.get("/api/coach/adaptive/active")
+async def api_adaptive_active(
+    week_start: Optional[str] = None,
+    include_history: bool = False,
+    history_limit: int = 10,
+    athlete_id: Optional[str] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    from datetime import date, timedelta
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=auth_athlete)
+    if not week_start:
+        today = date.today()
+        w_start = (today - timedelta(days=today.weekday())).isoformat()
+    else:
+        w_start = _validate_iso_date_str(week_start, "week_start")
+
+    active = adaptive_service.get_active_recommendation(athlete_id=resolved_id, week_start=w_start)
+    history_items = []
+    if include_history:
+        lim = max(1, min(25, int(history_limit or 10)))
+        rows = adaptive_history.list_adaptive_proposals(athlete_id=resolved_id, week_start=w_start, limit=lim)
+        history_items = [_summarize_proposal_for_api(r) for r in rows]
+
+    return {
+        "status": "ok",
+        "week_start": w_start,
+        "active_recommendation": _summarize_proposal_for_api(active) if active else None,
+        "history": history_items,
+    }
+
+
+@app.post("/api/coach/adaptive/proposals/{proposal_id}/accept")
+async def api_adaptive_accept(
+    proposal_id: str,
+    payload: Optional[AdaptiveAcceptPayload] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    body = payload or AdaptiveAcceptPayload()
+    resolved_id = _resolve_coach_athlete_id(body.athlete_id, authenticated_athlete_id=auth_athlete)
+    pid = _validate_proposal_uuid(proposal_id)
+    try:
+        updated = adaptive_service.accept_proposal(pid, athlete_id=resolved_id)
+    except Exception as exc:
+        _raise_http_for_adaptive_error(exc)
+    return {"status": "ok", "proposal": _summarize_proposal_for_api(updated)}
+
+
+@app.post("/api/coach/adaptive/proposals/{proposal_id}/reject")
+async def api_adaptive_reject(
+    proposal_id: str,
+    payload: AdaptiveRejectPayload,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id, authenticated_athlete_id=auth_athlete)
+    pid = _validate_proposal_uuid(proposal_id)
+    clean_reason = re.sub(r"[\x00-\x1f\x7f]+", " ", (payload.reason or "")).strip()
+    if not clean_reason:
+        raise HTTPException(status_code=422, detail="El motivo de rechazo es obligatorio.")
+    if len(clean_reason) > ADAPTIVE_REJECT_REASON_MAX_LEN:
+        raise HTTPException(
+            status_code=422,
+            detail=f"El motivo de rechazo supera la longitud máxima ({ADAPTIVE_REJECT_REASON_MAX_LEN} caracteres).",
+        )
+    try:
+        updated = adaptive_service.reject_proposal(pid, athlete_id=resolved_id, reason=clean_reason)
+    except Exception as exc:
+        _raise_http_for_adaptive_error(exc)
+    return {"status": "ok", "proposal": _summarize_proposal_for_api(updated)}
+
+
+@app.post("/api/coach/adaptive/proposals/{proposal_id}/apply")
+async def api_adaptive_apply(
+    proposal_id: str,
+    payload: AdaptiveApplyPayload,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(payload.athlete_id, authenticated_athlete_id=auth_athlete)
+    pid = _validate_proposal_uuid(proposal_id)
+    if payload.confirm is not True:
+        raise HTTPException(status_code=422, detail="Se requiere confirmación explícita (confirm=true) para aplicar la propuesta.")
+    try:
+        applied = adaptive_service.apply_proposal(pid, athlete_id=resolved_id)
+    except Exception as exc:
+        _raise_http_for_adaptive_error(exc)
+    return {
+        "status": "ok",
+        "applied": bool(applied.get("applied")),
+        "changes_applied": int(applied.get("changes_applied") or 0),
+        "proposal": _summarize_proposal_for_api(applied["proposal"]),
+    }
+
+
+@app.get("/api/analytics/compare", dependencies=[Depends(require_owner_session)])
 async def api_analytics_compare(start_a: str, end_a: str, start_b: str, end_b: str, label: str = "Periodo personalizado"):
     acts = database.get_activities_for_analytics(days=1095)
     return analytics_engine.compare_periods(acts, start_a[:10], end_a[:10], start_b[:10], end_b[:10], label=label)
@@ -3768,12 +4205,12 @@ class GearCreatePayload(BaseModel):
     alert_km: float = 650.0
 
 
-@app.get("/api/gear")
+@app.get("/api/gear", dependencies=[Depends(require_owner_session)])
 async def api_get_gear():
     return {"gear": database.get_gear_list()}
 
 
-@app.post("/api/gear")
+@app.post("/api/gear", dependencies=[Depends(require_owner_session)])
 async def api_add_gear(payload: GearCreatePayload):
     gear = database.add_or_update_gear(
         payload.name, payload.gear_type, payload.brand, payload.initial_km, payload.alert_km
@@ -3786,7 +4223,7 @@ class ActivityRpePayload(BaseModel):
     rpe: int
 
 
-@app.post("/api/activities/{external_id}/rpe")
+@app.post("/api/activities/{external_id}/rpe", dependencies=[Depends(require_owner_session)])
 async def api_set_activity_rpe(external_id: str, payload: ActivityRpePayload):
     if payload.rpe < 1 or payload.rpe > 10:
         raise HTTPException(status_code=400, detail="RPE debe estar entre 1 y 10")
@@ -3804,7 +4241,7 @@ class OfficialPrPayload(BaseModel):
     achieved_date: str = ""
 
 
-@app.post("/api/personal-records/official")
+@app.post("/api/personal-records/official", dependencies=[Depends(require_owner_session)])
 async def api_upsert_official_pr(payload: OfficialPrPayload):
     records = database.upsert_official_pr(
         payload.category, payload.label, payload.best_value, payload.achieved_date
@@ -3825,12 +4262,12 @@ class SegmentCreatePayload(BaseModel):
     elevation_gain: float = 0.0
 
 
-@app.get("/api/segments")
+@app.get("/api/segments", dependencies=[Depends(require_owner_session)])
 async def api_get_segments():
     return {"segments": database.get_segments_with_efforts()}
 
 
-@app.post("/api/segments")
+@app.post("/api/segments", dependencies=[Depends(require_owner_session)])
 async def api_create_segment(payload: SegmentCreatePayload):
     s_lat, s_lon = payload.start_lat, payload.start_lon
     e_lat, e_lon = payload.end_lat, payload.end_lon
@@ -3974,7 +4411,7 @@ def _build_daily_wellness_context(
     return result
 
 
-@app.get("/api/wellness/today")
+@app.get("/api/wellness/today", dependencies=[Depends(require_owner_session)])
 def api_get_wellness_today(
     date: Optional[str] = None,
     sync: bool = False,
@@ -3987,7 +4424,7 @@ def api_get_wellness_today(
     )
 
 
-@app.get("/api/wellness/history")
+@app.get("/api/wellness/history", dependencies=[Depends(require_owner_session)])
 def api_get_wellness_history(
     days: int = 28,
     end_date: Optional[str] = None,
@@ -4019,7 +4456,7 @@ def api_get_wellness_history(
     }
 
 
-@app.get("/api/wellness/readiness")
+@app.get("/api/wellness/readiness", dependencies=[Depends(require_owner_session)])
 def api_get_wellness_readiness(
     date: Optional[str] = None,
     include_ai: bool = True,
@@ -4042,7 +4479,7 @@ def api_get_wellness_readiness(
     }
 
 
-@app.post("/api/wellness/sync")
+@app.post("/api/wellness/sync", dependencies=[Depends(require_owner_session)])
 def api_sync_wellness(payload: Optional[WellnessSyncPayload] = None):
     req = payload or WellnessSyncPayload()
     bounded_days = max(1, min(int(req.days or 14), 90))
@@ -4064,7 +4501,7 @@ def api_sync_wellness(payload: Optional[WellnessSyncPayload] = None):
     }
 
 
-@app.get("/api/wellness/checkin")
+@app.get("/api/wellness/checkin", dependencies=[Depends(require_owner_session)])
 def api_get_wellness_checkin(date: Optional[str] = None):
     date_str = (date or datetime.now().strftime("%Y-%m-%d"))[:10]
     checkin = database.get_daily_checkin(date_str)
@@ -4075,7 +4512,7 @@ def api_get_wellness_checkin(date: Optional[str] = None):
     }
 
 
-@app.post("/api/wellness/checkin")
+@app.post("/api/wellness/checkin", dependencies=[Depends(require_owner_session)])
 def api_save_wellness_checkin(payload: DailyCheckinPayload):
     date_str = (payload.date or payload.checkin_date or datetime.now().strftime("%Y-%m-%d"))[:10]
     saved = database.upsert_daily_checkin({
@@ -4102,7 +4539,7 @@ def api_save_wellness_checkin(payload: DailyCheckinPayload):
     }
 
 
-@app.get("/api/dashboard/summary")
+@app.get("/api/dashboard/summary", dependencies=[Depends(require_owner_session)])
 async def api_dashboard_summary(refresh: bool = False):
     """
     Phase 5.3: Consolidated Dashboard Summary endpoint.

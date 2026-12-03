@@ -3284,3 +3284,291 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
 
 
 
+
+
+/* ==========================================================================
+   Subfase 6.6.3A — Auth Gate, Login Card & Logout Controls (Stitch Tokens)
+   ========================================================================== */
+
+body.auth-locked .app-topbar,
+body.auth-locked .app-container,
+body.auth-locked .mobile-bottom-nav,
+body.auth-locked .bottom-nav,
+body.auth-locked .guided-overlay,
+body.auth-locked .flyover-modal-overlay {
+  display: none !important;
+}
+
+.auth-gate-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--stitch-bg, #F5F5F4);
+  font-family: var(--stitch-font-sans, 'Geist', sans-serif);
+}
+
+.auth-login-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--stitch-surface, #FFFFFF);
+  border: 1px solid var(--stitch-border, #ECECEA);
+  border-radius: var(--stitch-radius-card, 26px);
+  box-shadow: var(--stitch-shadow-card, 0 10px 30px rgba(0, 0, 0, 0.06));
+  padding: 28px 24px;
+}
+
+.auth-brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.auth-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 11px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--stitch-border, #ECECEA);
+  background: #FAFAF9;
+  font-family: inherit;
+  font-size: 0.95rem;
+  color: #151415;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.auth-input:focus {
+  border-color: var(--stitch-accent, #EE5A2B);
+  background: #FFFFFF;
+}
+
+.auth-submit-btn {
+  width: 100%;
+  padding: 12px 16px;
+  border: none;
+  border-radius: 9999px;
+  background: var(--stitch-accent, #EE5A2B);
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.auth-submit-btn:hover:not(:disabled) {
+  background: #C2421A;
+}
+
+.auth-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.auth-error-banner {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(186, 26, 26, 0.08);
+  border: 1px solid rgba(186, 26, 26, 0.22);
+  color: #BA1A1A;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.auth-logout-btn {
+  padding: 9px 18px;
+  border-radius: 9999px;
+  border: 1px solid rgba(186, 26, 26, 0.25);
+  background: rgba(186, 26, 26, 0.06);
+  color: #BA1A1A;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.auth-logout-btn:hover:not(:disabled) {
+  background: rgba(186, 26, 26, 0.12);
+}
+
+/* ==========================================================================
+   Subfase 6.6.3B — Adaptive Coach Panel (Dark Stitch Card Alignment)
+   ========================================================================== */
+
+.adaptive-coach-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.adaptive-coach-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.adaptive-btn-primary {
+  padding: 7px 14px;
+  border-radius: 9999px;
+  border: none;
+  background: var(--stitch-accent, #EE5A2B);
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.adaptive-btn-primary:hover:not(:disabled) {
+  background: var(--stitch-accent-hover, #C2421A);
+}
+
+.adaptive-btn-primary:disabled,
+.adaptive-btn-secondary:disabled,
+.adaptive-btn-danger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.adaptive-btn-secondary {
+  padding: 7px 13px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.adaptive-btn-danger {
+  padding: 7px 13px;
+  border-radius: 9999px;
+  border: 1px solid rgba(252, 165, 165, 0.35);
+  background: rgba(186, 26, 26, 0.22);
+  color: #FCA5A5;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.adaptive-error-box {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(186, 26, 26, 0.2);
+  border: 1px solid rgba(252, 165, 165, 0.4);
+  color: #FECACA;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.adaptive-feedback-box {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(21, 128, 61, 0.22);
+  border: 1px solid rgba(134, 239, 172, 0.38);
+  color: #DCFCE7;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+.adaptive-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.adaptive-subcard {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 18px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adaptive-diff-row {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.8rem;
+}
+
+.adaptive-actions-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.adaptive-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.adaptive-confirm-box {
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(238, 90, 43, 0.12);
+  border: 1px solid rgba(255, 122, 51, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adaptive-history-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.78rem;
+}
+
+.adaptive-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: rgba(255, 255, 255, 0.1);
+  color: #E5E7EB;
+  white-space: nowrap;
+}
+
+.adaptive-status-badge.is-proposed { background: rgba(0, 102, 179, 0.28); color: #BAE6FD; }
+.adaptive-status-badge.is-accepted { background: rgba(180, 83, 9, 0.32); color: #FDE68A; }
+.adaptive-status-badge.is-applied { background: rgba(21, 128, 61, 0.32); color: #BBF7D0; }
+.adaptive-status-badge.is-rejected { background: rgba(186, 26, 26, 0.28); color: #FECACA; }
+.adaptive-status-badge.is-invalid,
+.adaptive-status-badge.is-expired,
+.adaptive-status-badge.is-failed { background: rgba(107, 114, 128, 0.32); color: #D1D5DB; }

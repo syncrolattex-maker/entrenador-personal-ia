@@ -242,26 +242,31 @@ class TestGeminiCoachV1(unittest.TestCase):
         summaries = _make_daily_summaries(ref)
         client = TestClient(main.app)
 
-        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
-             patch.object(garmin_client, "is_garmin_connected", return_value=True), \
-             patch.object(database, "get_activities_for_analytics", return_value=acts), \
-             patch.object(database, "get_daily_summaries", return_value=summaries), \
-             patch.object(database, "get_cached_hr_zones", return_value=[]):
-            r_ctx = client.get("/api/coach/context")
-            self.assertEqual(r_ctx.status_code, 200)
-            self.assertEqual(r_ctx.json()["context"]["schema_version"], "gemini_coach_context_v1")
+        import auth
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        try:
+            with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+                 patch.object(garmin_client, "is_garmin_connected", return_value=True), \
+                 patch.object(database, "get_activities_for_analytics", return_value=acts), \
+                 patch.object(database, "get_daily_summaries", return_value=summaries), \
+                 patch.object(database, "get_cached_hr_zones", return_value=[]):
+                r_ctx = client.get("/api/coach/context")
+                self.assertEqual(r_ctx.status_code, 200)
+                self.assertEqual(r_ctx.json()["context"]["schema_version"], "gemini_coach_context_v1")
 
-            r_brief = client.get("/api/coach/briefing")
-            self.assertEqual(r_brief.status_code, 200)
-            coach = r_brief.json()["coach"]
-            ai_coach.GeminiCoachV1Response(**coach)
+                r_brief = client.get("/api/coach/briefing")
+                self.assertEqual(r_brief.status_code, 200)
+                coach = r_brief.json()["coach"]
+                ai_coach.GeminiCoachV1Response(**coach)
 
-            r_ask = client.post("/api/coach/ask", json={"question": "¿Debo subir volumen esta semana?"})
-            self.assertEqual(r_ask.status_code, 200)
-            ai_coach.GeminiCoachV1Response(**r_ask.json()["coach"])
+                r_ask = client.post("/api/coach/ask", json={"question": "¿Debo subir volumen esta semana?"})
+                self.assertEqual(r_ask.status_code, 200)
+                ai_coach.GeminiCoachV1Response(**r_ask.json()["coach"])
 
-            r_empty = client.post("/api/coach/ask", json={"question": "   "})
-            self.assertEqual(r_empty.status_code, 400)
+                r_empty = client.post("/api/coach/ask", json={"question": "   "})
+                self.assertEqual(r_empty.status_code, 400)
+        finally:
+            main.app.dependency_overrides.pop(auth.require_authenticated_athlete, None)
 
         # Mocked PostgreSQL cache persistence check (%s path)
         pg_store = {}

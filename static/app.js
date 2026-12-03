@@ -170,17 +170,327 @@ let guided = {
 const CIRCUMFERENCE = 2 * Math.PI * 54; // r=54
 
 // ============================================================
+// AUTH & SESSION MANAGEMENT (Subfase 6.6.3A)
+// ============================================================
+var _aaronfitAuthState = {
+  checked: false,
+  authenticated: false,
+  csrfToken: null,
+  initialized: false,
+  checking: false,
+  loggingIn: false,
+  loggingOut: false,
+};
+
+function getAaronFitCsrfToken() {
+  if (_aaronfitAuthState.csrfToken) return _aaronfitAuthState.csrfToken;
+  if (typeof document !== "undefined" && document.cookie) {
+    const match = document.cookie.match(/(?:^|;\s*)aaronfit_csrf=([^;]+)/);
+    if (match && match[1]) {
+      return decodeURIComponent(match[1]);
+    }
+  }
+  return "";
+}
+
+function _setAuthGateView(mode, message = "") {
+  const gate = document.getElementById("auth-gate-screen");
+  const checkingPanel = document.getElementById("auth-checking-panel");
+  const loginCard = document.getElementById("auth-login-card");
+  const retryPanel = document.getElementById("auth-retry-panel");
+  const errBox = document.getElementById("auth-login-error");
+  const retryMsg = document.getElementById("auth-retry-message");
+
+  if (mode === "authenticated") {
+    document.body.classList.remove("auth-locked");
+    if (gate) gate.style.display = "none";
+    if (errBox) {
+      errBox.style.display = "none";
+      errBox.textContent = "";
+    }
+    return;
+  }
+
+  document.body.classList.add("auth-locked");
+  if (gate) gate.style.display = "flex";
+  if (checkingPanel) checkingPanel.style.display = mode === "checking" ? "block" : "none";
+  if (loginCard) loginCard.style.display = mode === "login" ? "block" : "none";
+  if (retryPanel) retryPanel.style.display = mode === "retry" ? "block" : "none";
+
+  if (mode === "login" && errBox) {
+    if (message) {
+      errBox.textContent = message;
+      errBox.style.display = "block";
+    } else {
+      errBox.textContent = "";
+      errBox.style.display = "none";
+    }
+  }
+  if (mode === "retry" && retryMsg && message) {
+    retryMsg.textContent = message;
+  }
+}
+
+function handleUnauthorizedSession(reasonMessage = "Tu sesión ha caducado o no es válida. Inicia sesión de nuevo.") {
+  if (!_aaronfitAuthState.authenticated && _aaronfitAuthState.checked) {
+    return; // Avoid duplicate redirects / auth loops
+  }
+  _aaronfitAuthState.authenticated = false;
+  _aaronfitAuthState.csrfToken = null;
+  _aaronfitAuthState.checked = true;
+  _setAuthGateView("login", reasonMessage);
+}
+
+async function aaronfitAuthFetch(url, options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
+  const headers = Object.assign({}, options.headers || {});
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) {
+    const csrf = getAaronFitCsrfToken();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+  }
+  const fetchOpts = Object.assign({}, options, {
+    credentials: "include",
+    headers,
+  });
+  const res = await fetch(url, fetchOpts);
+  if (res && res.status === 401 && url !== "/api/auth/login" && url !== "/api/auth/session") {
+    try {
+      const check = await fetch("/api/auth/session", { credentials: "include" });
+      if (check.status === 401) {
+        handleUnauthorizedSession();
+      }
+    } catch (_) {
+      // Network issue: do not force-logout blindly
+    }
+  }
+  return res;
+}
+
+function _clearPrivateSessionDataOnLogout() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem("cached_recommendation");
+      localStorage.removeItem("cached_recommendation_date");
+      localStorage.removeItem("cached_workout");
+      localStorage.removeItem("cached_workout_date");
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("cached_activity_detail_")) {
+          localStorage.removeItem(k);
+        }
+      }
+    }
+  } catch (_) {}
+
+  if (typeof _coachV1RenderedOnce !== "undefined") _coachV1RenderedOnce = false;
+  if (typeof _coachLastContext !== "undefined") _coachLastContext = null;
+  if (typeof _summitLoadedOnce !== "undefined") _summitLoadedOnce = false;
+  if (typeof _adaptiveCoachState !== "undefined" && _adaptiveCoachState) {
+    _adaptiveCoachState.activeData = null;
+    _adaptiveCoachState.contextData = null;
+    _adaptiveCoachState.briefingData = null;
+    _adaptiveCoachState.lastExplanation = null;
+    _adaptiveCoachState.lastEvaluatedRecommendation = null;
+    _adaptiveCoachState.lastServiceStatus = null;
+    _adaptiveCoachState.lastSourceMode = null;
+    _adaptiveCoachState.confirmApplyOpen = false;
+    _adaptiveCoachState.rejectBoxOpen = false;
+  }
+
+  const clearIds = [
+    "coach-v1-briefing",
+    "activities-feed",
+    "history-list",
+    "dashboard-summary-cards",
+    "adaptive-coach-body",
+  ];
+  clearIds.forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  });
+  ["adaptive-coach-error", "adaptive-coach-feedback"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.style.display = "none";
+      el.textContent = "";
+    }
+  });
+  const askResEl = document.getElementById("coach-ask-result");
+  if (askResEl) {
+    askResEl.style.display = "none";
+    askResEl.innerHTML = "";
+  }
+  const recTipo = document.getElementById("rec-tipo-label");
+  if (recTipo) recTipo.textContent = "—";
+  const recRazon = document.getElementById("rec-razon-text");
+  if (recRazon) recRazon.textContent = "";
+
+  [
+    "guided-overlay",
+    "activity-detail-modal",
+    "planned-workout-modal",
+    "wellness-checkin-modal",
+    "flyover-3d-modal",
+  ].forEach((id) => {
+    const modal = document.getElementById(id);
+    if (modal) modal.style.display = "none";
+  });
+}
+
+function bootstrapAuthenticatedApp() {
+  const isFirstInit = !_aaronfitAuthState.initialized;
+  _aaronfitAuthState.initialized = true;
+  if (typeof loadDashboardSummary === "function") loadDashboardSummary(!isFirstInit);
+  if (typeof initApp === "function") initApp();
+  if (typeof loadActivitiesFeed === "function") loadActivitiesFeed();
+  if (isFirstInit) {
+    if (typeof initWellnessCheckinEvents === "function") initWellnessCheckinEvents();
+    window.addEventListener("popstate", syncRouteFromLocation);
+  }
+  if (typeof syncRouteFromLocation === "function") syncRouteFromLocation();
+}
+
+async function checkAaronFitSession() {
+  if (_aaronfitAuthState.checking) return;
+  _aaronfitAuthState.checking = true;
+  _setAuthGateView("checking");
+  try {
+    const res = await fetch("/api/auth/session", { credentials: "include" });
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      if (data && data.authenticated) {
+        _aaronfitAuthState.checked = true;
+        _aaronfitAuthState.authenticated = true;
+        _aaronfitAuthState.csrfToken = data.csrf_token || getAaronFitCsrfToken() || null;
+        _setAuthGateView("authenticated");
+        bootstrapAuthenticatedApp();
+        return;
+      }
+    }
+    if (res.status === 401) {
+      _aaronfitAuthState.checked = true;
+      _aaronfitAuthState.authenticated = false;
+      _aaronfitAuthState.csrfToken = null;
+      _setAuthGateView("login", "");
+      return;
+    }
+    _aaronfitAuthState.checked = true;
+    _setAuthGateView("retry", "El servidor devolvió un error temporal al comprobar tu sesión. Inténtalo de nuevo.");
+  } catch (_) {
+    _aaronfitAuthState.checked = true;
+    _setAuthGateView("retry", "No se pudo conectar con el servidor para verificar tu sesión.");
+  } finally {
+    _aaronfitAuthState.checking = false;
+  }
+}
+
+async function submitAaronFitLogin(event) {
+  if (event && event.preventDefault) event.preventDefault();
+  if (_aaronfitAuthState.loggingIn) return;
+
+  const userEl = document.getElementById("auth-login-username");
+  const passEl = document.getElementById("auth-login-password");
+  const btnEl = document.getElementById("auth-login-submit");
+  const username = (userEl ? userEl.value : "").trim();
+  const password = passEl ? passEl.value : "";
+
+  if (!username || !password) {
+    _setAuthGateView("login", "Introduce tu usuario y contraseña.");
+    return;
+  }
+
+  _aaronfitAuthState.loggingIn = true;
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Accediendo...";
+  }
+  _setAuthGateView("login", "");
+
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    if (res.status === 200) {
+      const data = await res.json().catch(() => ({}));
+      if (passEl) passEl.value = "";
+      _aaronfitAuthState.checked = true;
+      _aaronfitAuthState.authenticated = true;
+      _aaronfitAuthState.csrfToken = data.csrf_token || getAaronFitCsrfToken() || null;
+      _setAuthGateView("authenticated");
+      bootstrapAuthenticatedApp();
+      return;
+    }
+    if (res.status === 401) {
+      _setAuthGateView("login", "Usuario o contraseña incorrectos.");
+      return;
+    }
+    _setAuthGateView("login", "Error temporal del servidor al iniciar sesión. Inténtalo de nuevo.");
+  } catch (_) {
+    _setAuthGateView("login", "Error de red al iniciar sesión. Comprueba tu conexión.");
+  } finally {
+    _aaronfitAuthState.loggingIn = false;
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Iniciar sesión";
+    }
+  }
+}
+
+async function logoutAaronFitSession() {
+  if (_aaronfitAuthState.loggingOut) return;
+  const logoutBtn = document.getElementById("btn-auth-logout");
+  const errEl = document.getElementById("profile-logout-error");
+  if (errEl) {
+    errEl.style.display = "none";
+    errEl.textContent = "";
+  }
+  _aaronfitAuthState.loggingOut = true;
+  if (logoutBtn) {
+    logoutBtn.disabled = true;
+    logoutBtn.textContent = "Cerrando...";
+  }
+  try {
+    const res = await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "include",
+      headers: { "X-CSRF-Token": getAaronFitCsrfToken() },
+    });
+    if (!res.ok) {
+      if (errEl) {
+        errEl.textContent = "No se pudo cerrar la sesión en el servidor. Inténtalo de nuevo.";
+        errEl.style.display = "block";
+      }
+      return;
+    }
+    _aaronfitAuthState.authenticated = false;
+    _aaronfitAuthState.csrfToken = null;
+    _aaronfitAuthState.checked = true;
+    _clearPrivateSessionDataOnLogout();
+    _setAuthGateView("login", "Sesión cerrada correctamente.");
+  } catch (_) {
+    if (errEl) {
+      errEl.textContent = "Error de conexión al cerrar sesión.";
+      errEl.style.display = "block";
+    }
+  } finally {
+    _aaronfitAuthState.loggingOut = false;
+    if (logoutBtn) {
+      logoutBtn.disabled = false;
+      logoutBtn.textContent = "Cerrar sesión";
+    }
+  }
+}
+
+// ============================================================
 // INIT
 // ============================================================
 let _summitLoadedOnce = false;
 
 document.addEventListener("DOMContentLoaded", () => {
-  loadDashboardSummary();
-  initApp();
-  loadActivitiesFeed();
-  initWellnessCheckinEvents();
-  syncRouteFromLocation();
-  window.addEventListener("popstate", syncRouteFromLocation);
+  checkAaronFitSession();
 
   // Selection events (safe null checks)
   if (elBtnSelectFuerza) elBtnSelectFuerza.addEventListener("click", () => iniciarGeneracionEntrenamiento("Fuerza"));
@@ -247,7 +557,7 @@ function renderStrideHomeHeader() {
 
 async function loadDashboardSummary(force = false) {
   try {
-    const res = await fetch(force ? "/api/dashboard/summary?refresh=true" : "/api/dashboard/summary");
+    const res = await aaronfitAuthFetch(force ? "/api/dashboard/summary?refresh=true" : "/api/dashboard/summary");
     if (!res.ok) {
       // Fallback to individual endpoints if consolidated summary is unavailable
       checkGarminStatus();
@@ -367,7 +677,7 @@ async function initApp() {
     }
 
     // 3. Fetch recommendation in background (non-blocking for rest of dashboard)
-    const recRes = await fetch("/recomendacion-hoy");
+    const recRes = await aaronfitAuthFetch("/recomendacion-hoy");
     if (recRes.ok) {
       const recommendation = await recRes.json();
       if (recommendation.historial_real) {
@@ -818,7 +1128,7 @@ async function iniciarGeneracionEntrenamiento(tipo, modoRescate = false) {
   const loadingMsg = modoRescate ? "Preparando algo suave para ti..." : "La IA está diseñando tu entrenamiento...";
   showLoading(true, loadingMsg);
   try {
-    const res = await fetch("/generar-entrenamiento", {
+    const res = await aaronfitAuthFetch("/generar-entrenamiento", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tipo: tipo, modo_rescate: modoRescate })
@@ -829,7 +1139,7 @@ async function iniciarGeneracionEntrenamiento(tipo, modoRescate = false) {
       // If Yoga, enrich poses with vector graphics from alexcumplido/yoga-api
       if (tipo === "Yoga") {
         try {
-          const yogaRes = await fetch("/api/yoga-poses");
+          const yogaRes = await aaronfitAuthFetch("/api/yoga-poses");
           if (yogaRes.ok) {
             const yogaData = await yogaRes.json();
             const posesList = yogaData.poses || [];
@@ -885,7 +1195,7 @@ async function sincronizarAppleWatch() {
   
   showLoading(true, "Sincronizando con Apple Watch...");
   try {
-    const res = await fetch("/sincronizar-carrera", {
+    const res = await aaronfitAuthFetch("/sincronizar-carrera", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ phases: workout.phases })
@@ -925,7 +1235,7 @@ async function handleRest() {
     localStorage.removeItem("cached_recommendation");
     localStorage.removeItem("cached_recommendation_date");
 
-    const res = await fetch("/webhook-iphone", {
+    const res = await aaronfitAuthFetch("/webhook-iphone", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tipo: "Descanso", completado: true })
@@ -1756,7 +2066,7 @@ async function onGuardarSesion() {
 
 
   try {
-    const res = await fetch("/registrar-actividad", {
+    const res = await aaronfitAuthFetch("/registrar-actividad", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -2556,7 +2866,7 @@ async function saveTrainingGoals(overridePlanType = null) {
   const goalStrength = parseInt(document.getElementById("input-goal-strength-ses")?.value || "2", 10);
 
   try {
-    const res = await fetch("/api/training/goals", {
+    const res = await aaronfitAuthFetch("/api/training/goals", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2582,7 +2892,7 @@ async function saveTrainingRaceGoal() {
     return;
   }
   try {
-    const res = await fetch("/api/carrera-objetivo", {
+    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nombre: name, fecha: dateVal, distancia_km: distVal, activo: true })
@@ -2748,7 +3058,7 @@ function startPlannedWorkout(dayIdx) {
 
 async function toggleCancelPlannedDay(fecha, cancel = true) {
   try {
-    const res = await fetch("/api/training/cancel-day", {
+    const res = await aaronfitAuthFetch("/api/training/cancel-day", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ fecha, cancel })
@@ -2772,7 +3082,7 @@ async function syncWeeklyPlanToGarmin() {
     btn.textContent = "⏳ Enviando a Garmin...";
   }
   try {
-    const res = await fetch("/api/training/sync-garmin-calendar", { method: "POST" });
+    const res = await aaronfitAuthFetch("/api/training/sync-garmin-calendar", { method: "POST" });
     const data = await res.json();
     if (data.plan) renderWeeklyPlan(data.plan);
     const sm = data.sync_summary;
@@ -2798,7 +3108,7 @@ async function syncWeeklyPlanToGarmin() {
 }
 
 async function exportWorkoutFitFile(workout, filename = "aaronfit_sesion.fit", successMessage = "") {
-  const fitRes = await fetch("/api/garmin/export-fit", {
+  const fitRes = await aaronfitAuthFetch("/api/garmin/export-fit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(workout)
@@ -2836,7 +3146,7 @@ async function sendPlannedDayToGarmin(dayIdx) {
   const workout = _buildWorkoutFromPlannedDay(d);
   showSuccessBanner(`⌚ Enviando "${d.titulo}" a Garmin Connect...`);
   try {
-    const sendRes = await fetch("/api/garmin/send-workout", {
+    const sendRes = await aaronfitAuthFetch("/api/garmin/send-workout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(workout)
@@ -2934,12 +3244,13 @@ function switchTab(tabId, updateUrl = true) {
       _summitLoadedOnce = true;
       loadSummitAnalytics();
       loadGeminiCoachV1();
+      if (typeof loadAdaptiveCoachPanel === "function") loadAdaptiveCoachPanel(false);
     }
     loadWellnessHistory(state.wellnessHistoryDays || 28);
     if (Array.isArray(state.history) && state.history.length > 0) {
       renderMetricsTab(state.history, state.lastCoachText || "");
     } else {
-      fetch("/historial-actividades")
+      aaronfitAuthFetch("/historial-actividades")
         .then(res => res.json())
         .then(data => {
           if (data.status === "ok" && data.historial) {
@@ -3034,7 +3345,7 @@ function renderMetricsTab(history, coachText) {
 
   // Fetch Garmin wellness (HRV / Body Battery) silently
   if (hrvEl) {
-    fetch("/api/garmin/sync")
+    aaronfitAuthFetch("/api/garmin/sync")
       .then(r => r.ok ? r.json() : null)
       .then(g => {
         if (!g || !g.wellness) return;
@@ -3484,7 +3795,7 @@ function openExerciseVideoModal(arg1, arg2, arg3) {
         }
       } catch(e) {}
     } else {
-      fetch(`/ejercicio-detalle/${exerciseId}`)
+      aaronfitAuthFetch(`/ejercicio-detalle/${exerciseId}`)
         .then(r => r.json())
         .then(res => {
           if (res.status === "ok" && res.data) {
@@ -3553,7 +3864,7 @@ function syncGarminReadonlyButtons() {
 
 async function checkGarminStatus() {
   try {
-    const res = await fetch("/api/garmin/status");
+    const res = await aaronfitAuthFetch("/api/garmin/status");
     if (!res.ok) return;
     const data = await res.json();
     window._garminReadonlyMode = Boolean(data.readonly);
@@ -3617,7 +3928,7 @@ async function saveGarminPersonalKey() {
   }
   showLoading(true, "Validando clave de Garmin Connect...");
   try {
-    const res = await fetch("/api/garmin/set-key", {
+    const res = await aaronfitAuthFetch("/api/garmin/set-key", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: key })
@@ -3654,7 +3965,7 @@ async function connectGarminAccount() {
 
   if (btn) btn.textContent = "Conectando...";
   try {
-    const res = await fetch("/api/garmin/login", {
+    const res = await aaronfitAuthFetch("/api/garmin/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password })
@@ -3687,7 +3998,7 @@ async function importGarminTokens() {
     return;
   }
   try {
-    const res = await fetch("/api/garmin/import-tokens", {
+    const res = await aaronfitAuthFetch("/api/garmin/import-tokens", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tokens })
@@ -3712,7 +4023,7 @@ async function submitGarminMfa() {
   if (!mfaEl || !mfaEl.value.trim()) return;
 
   try {
-    const res = await fetch("/api/garmin/mfa", {
+    const res = await aaronfitAuthFetch("/api/garmin/mfa", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code: mfaEl.value.trim() })
@@ -3735,7 +4046,7 @@ async function submitGarminMfa() {
 async function syncGarminNow() {
   try {
     showSuccessBanner("🔄 Sincronizando actividades y telemetría de Garmin...");
-    const res = await fetch("/api/garmin/sync");
+    const res = await aaronfitAuthFetch("/api/garmin/sync");
     if (!res.ok) {
       showSuccessBanner("⚠️ No se pudo sincronizar con Garmin.");
       return;
@@ -3767,7 +4078,7 @@ async function sendWorkoutToGarminWatch() {
   if (!state.currentWorkout) return;
   showLoading(true, "Enviando entrenamiento a Garmin Connect...");
   try {
-    const res = await fetch("/api/garmin/send-workout", {
+    const res = await aaronfitAuthFetch("/api/garmin/send-workout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(state.currentWorkout)
@@ -3797,7 +4108,7 @@ async function sendWorkoutToGarminWatch() {
 // ============================================================
 async function loadWeeklyPlanAndRaceGoal() {
   try {
-    const res = await fetch("/api/plan-semanal");
+    const res = await aaronfitAuthFetch("/api/plan-semanal");
     if (!res.ok) return;
     const plan = await res.json();
     renderWeeklyPlan(plan);
@@ -3987,7 +4298,7 @@ async function saveRaceGoal() {
     return;
   }
   try {
-    const res = await fetch("/api/carrera-objetivo", {
+    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nombre: name, fecha: dateVal, distancia_km: distVal, activo: true })
@@ -4003,7 +4314,7 @@ async function saveRaceGoal() {
 
 async function clearRaceGoal() {
   try {
-    const res = await fetch("/api/carrera-objetivo", {
+    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nombre: "", fecha: "", distancia_km: 10, activo: false })
@@ -4023,7 +4334,7 @@ let _detailMapInstance = null;
 
 async function loadSummitAnalytics() {
   try {
-    const res = await fetch("/api/analytics/summit");
+    const res = await aaronfitAuthFetch("/api/analytics/summit");
     if (!res.ok) return;
     _summitData = await res.json();
     renderTrainingLogBubbles("Todo");
@@ -4178,7 +4489,7 @@ async function saveOfficialPr() {
   const dt = document.getElementById("official-pr-date")?.value || "";
   if (!val) return;
   try {
-    const res = await fetch("/api/personal-records/official", {
+    const res = await aaronfitAuthFetch("/api/personal-records/official", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ category: cat, label, best_value: val, achieved_date: dt })
@@ -4196,7 +4507,7 @@ async function loadSegmentsList() {
   const listEl = document.getElementById("summit-segments-list");
   if (!listEl) return;
   try {
-    const res = await fetch("/api/segments");
+    const res = await aaronfitAuthFetch("/api/segments");
     if (!res.ok) return;
     const data = await res.json();
     const segs = data.segments || [];
@@ -4228,7 +4539,7 @@ async function createSegmentFromActivity(externalId, defaultName) {
   const segName = window.prompt("Nombre del segmento (ej. Subida al Garbí):", defaultName || "Segmento Personal");
   if (!segName || !segName.trim()) return;
   try {
-    const res = await fetch("/api/segments", {
+    const res = await aaronfitAuthFetch("/api/segments", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: segName.trim(), activity_id: externalId })
@@ -4573,7 +4884,7 @@ async function loadActivitiesFeed(limit = _feedPageSize, offset = 0, append = fa
   }
 
   try {
-    const res = await fetch(`/api/activities?limit=${limit}&offset=${offset}`);
+    const res = await aaronfitAuthFetch(`/api/activities?limit=${limit}&offset=${offset}`);
     if (!res.ok) return;
     const data = await res.json();
     const pageActs = data.activities || [];
@@ -5065,7 +5376,7 @@ async function saveActivityNotes() {
   const description = document.getElementById("detail-input-description")?.value ?? "";
   const private_notes = document.getElementById("detail-input-notes")?.value ?? "";
   try {
-    const res = await fetch(`/api/activities/${_currentDetailActivity.external_id}`, {
+    const res = await aaronfitAuthFetch(`/api/activities/${_currentDetailActivity.external_id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ description, private_notes })
@@ -5078,7 +5389,7 @@ async function saveActivityGear(gearIdVal) {
   if (!_currentDetailActivity) return;
   const gear_id = parseInt(gearIdVal || "0", 10);
   try {
-    const res = await fetch(`/api/activities/${_currentDetailActivity.external_id}`, {
+    const res = await aaronfitAuthFetch(`/api/activities/${_currentDetailActivity.external_id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gear_id })
@@ -5475,7 +5786,7 @@ async function openActivityDetail(externalId, updateUrl = true) {
   }
 
   try {
-    const res = await fetch(`/api/activities/${externalId}`);
+    const res = await aaronfitAuthFetch(`/api/activities/${externalId}`);
     if (!res.ok) return;
     const act = await res.json();
     _currentDetailActivity = act;
@@ -5488,7 +5799,7 @@ async function openActivityDetail(externalId, updateUrl = true) {
     const gearSel = document.getElementById("detail-gear-select");
     if (gearSel) {
       try {
-        const gRes = await fetch("/api/gear");
+        const gRes = await aaronfitAuthFetch("/api/gear");
         if (gRes.ok) {
           const gData = await gRes.json();
           const opts = [`<option value="0">Sin asignar</option>`].concat(
@@ -5619,7 +5930,7 @@ function closeActivityDetailModal(updateUrl = true) {
 
 async function setActivityRpe(externalId, rpe) {
   try {
-    const res = await fetch(`/api/activities/${externalId}/rpe`, {
+    const res = await aaronfitAuthFetch(`/api/activities/${externalId}/rpe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ rpe })
@@ -5670,7 +5981,7 @@ async function loadGearList() {
   const dashCont = document.getElementById("dashboard-gear-list");
   if (!cont && !dashCont) return;
   try {
-    const res = await fetch("/api/gear");
+    const res = await aaronfitAuthFetch("/api/gear");
     if (!res.ok) return;
     const data = await res.json();
     renderGearListItems(data.gear || []);
@@ -5688,7 +5999,7 @@ async function saveNewGear() {
   const alertKm = parseFloat(document.getElementById("gear-input-alert")?.value || "650");
   if (!name) return;
   try {
-    await fetch("/api/gear", {
+    await aaronfitAuthFetch("/api/gear", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, gear_type: type, brand: "", initial_km: 0, alert_km: alertKm })
@@ -5715,7 +6026,7 @@ async function saveNewGear() {
 // ============================================================
 async function loadThresholdPace() {
   try {
-    const res = await fetch("/api/settings/threshold-pace");
+    const res = await aaronfitAuthFetch("/api/settings/threshold-pace");
     if (!res.ok) return;
     const data = await res.json();
     const sec = Number(data.threshold_pace_sec || 285);
@@ -5740,7 +6051,7 @@ async function saveThresholdPace() {
   }
   const sec = parseInt(match[1], 10) * 60 + parseInt(match[2], 10);
   try {
-    const res = await fetch("/api/settings/threshold-pace", {
+    const res = await aaronfitAuthFetch("/api/settings/threshold-pace", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ threshold_pace_sec: sec })
@@ -5842,7 +6153,7 @@ async function loadActivityDeepAnalysis(externalId, chartSeries) {
   sec.style.display = "flex";
   sec.innerHTML = `<div class="skeleton-shimmer" style="height:160px; border-radius:var(--radius-row);"></div>`;
   try {
-    const res = await fetch(`/api/activity/${encodeURIComponent(externalId)}/analysis`);
+    const res = await aaronfitAuthFetch(`/api/activity/${encodeURIComponent(externalId)}/analysis`);
     if (!res.ok) {
       sec.style.display = "none";
       return;
@@ -6342,8 +6653,8 @@ async function loadAnalyticsOverviewAndAI(forceRefresh = false) {
 
   try {
     const [overviewRes, aiRes] = await Promise.all([
-      fetch("/api/analytics/overview?days=730").catch(() => null),
-      fetch(aiUrl).catch(() => null),
+      aaronfitAuthFetch("/api/analytics/overview?days=730").catch(() => null),
+      aaronfitAuthFetch(aiUrl).catch(() => null),
     ]);
 
     if (overviewRes && overviewRes.ok) {
@@ -6631,7 +6942,7 @@ async function loadWellnessToday(force = false) {
   }
 
   try {
-    const res = await fetch(`/api/wellness/today?sync=${force ? 'true' : 'false'}`);
+    const res = await aaronfitAuthFetch(`/api/wellness/today?sync=${force ? 'true' : 'false'}`);
     if (!res.ok) {
       console.warn("[Wellness] /api/wellness/today returned", res.status);
       return;
@@ -6972,7 +7283,7 @@ async function handleWellnessCheckinSubmit(event) {
   }
 
   try {
-    const res = await fetch("/api/wellness/checkin", {
+    const res = await aaronfitAuthFetch("/api/wellness/checkin", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -7016,7 +7327,7 @@ async function syncWellnessData(event) {
   showSuccessBanner("🔄 Sincronizando sueño, pasos y HRV con Garmin Connect...");
 
   try {
-    const res = await fetch("/api/wellness/sync", {
+    const res = await aaronfitAuthFetch("/api/wellness/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ days: 14, force: true })
@@ -7069,7 +7380,7 @@ async function loadWellnessHistory(days = 28, force = false) {
   }
 
   try {
-    const res = await fetch(`/api/wellness/history?days=${boundedDays}`);
+    const res = await aaronfitAuthFetch(`/api/wellness/history?days=${boundedDays}`);
     if (!res.ok) {
       console.warn("[Wellness] /api/wellness/history error:", res.status);
       return;
@@ -7705,7 +8016,7 @@ async function loadWellnessAnalysisAndAI(force = false) {
   }
 
   try {
-    const res = await fetch(`/api/wellness/readiness?include_ai=true${force ? '&sync=true' : ''}`);
+    const res = await aaronfitAuthFetch(`/api/wellness/readiness?include_ai=true${force ? '&sync=true' : ''}`);
     if (!res.ok) throw new Error("Error en lectura IA");
     const data = await res.json();
     const interp = data.readiness?.ai_interpretation || data.ai_interpretation;
@@ -7963,18 +8274,23 @@ async function loadGeminiCoachV1(forceRefresh = false) {
     refreshBtn.textContent = "Actualizando...";
   }
   try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
     const briefingUrl = forceRefresh ? "/api/coach/briefing?refresh=1" : "/api/coach/briefing";
     const [briefRes, ctxRes] = await Promise.all([
-      fetch(briefingUrl).catch(() => null),
-      fetch("/api/coach/context").catch(() => null),
+      _authFetch(briefingUrl).catch(() => null),
+      _authFetch("/api/coach/context").catch(() => null),
     ]);
 
     if (briefRes && briefRes.status === 401) {
-      if (badge) {
-        badge.className = "coach-source-pill is-preview";
-        badge.textContent = "Garmin no vinculado";
+      const errBody = await briefRes.json().catch(() => ({}));
+      const detail = String(errBody.detail || "").toLowerCase();
+      if (!detail || detail.includes("garmin")) {
+        if (badge) {
+          badge.className = "coach-source-pill is-preview";
+          badge.textContent = "Garmin no vinculado";
+        }
+        container.innerHTML = `<p class="stride-ai-summary">Conecta Garmin Connect en Perfil para activar Gemini Coach v1.</p>`;
       }
-      container.innerHTML = `<p class="stride-ai-summary">Conecta Garmin Connect en Perfil para activar Gemini Coach v1.</p>`;
       return;
     }
 
@@ -8032,7 +8348,8 @@ async function submitGeminiCoachQuestion(event) {
   resultBox.innerHTML = `<p class="body-xs" style="color:rgba(255,255,255,0.8);">Consultando a Gemini Coach con tu contexto real...</p>`;
 
   try {
-    const res = await fetch("/api/coach/ask", {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const res = await _authFetch("/api/coach/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, refresh: false }),
@@ -8066,6 +8383,540 @@ async function submitGeminiCoachQuestion(event) {
       submitBtn.disabled = false;
       submitBtn.textContent = "Preguntar";
     }
+  }
+}
+
+// ============================================================
+// ADAPTIVE COACH UI (Subfase 6.6.3B)
+// ============================================================
+var _adaptiveCoachState = {
+  loading: false,
+  evaluating: false,
+  acting: false,
+  activeData: null,
+  contextData: null,
+  briefingData: null,
+  lastExplanation: null,
+  lastEvaluatedRecommendation: null,
+  lastServiceStatus: null,
+  lastSourceMode: null,
+  confirmApplyOpen: false,
+  rejectBoxOpen: false,
+};
+
+var _ADAPTIVE_STATUS_LABELS = {
+  proposed: "Propuesta",
+  accepted: "Aceptada",
+  rejected: "Rechazada",
+  applied: "Aplicada",
+  invalid: "Obsoleta",
+  expired: "Expirada",
+  failed: "Fallida",
+};
+
+var _ADAPTIVE_ACTION_LABELS = {
+  HOLD_PLAN: "Mantener plan actual",
+  ABSTAIN: "Abstenerse (sin cambios)",
+  ABSTAIN_INSUFFICIENT_DATA: "Abstenerse por datos insuficientes",
+  REDUCE_VOLUME: "Reducir volumen semanal",
+  INCREASE_VOLUME: "Incrementar volumen moderadamente",
+  REDUCE_INTENSITY: "Reducir intensidad",
+  SWAP_HARD_TO_EASY: "Cambiar sesión exigente por suave",
+  RECOMMEND_REST: "Recomendar descanso",
+};
+
+function _setAdaptiveBanner(kind, message) {
+  const errEl = document.getElementById("adaptive-coach-error");
+  const okEl = document.getElementById("adaptive-coach-feedback");
+  if (errEl) {
+    errEl.style.display = (kind === "error" && message) ? "block" : "none";
+    errEl.textContent = (kind === "error" && message) ? message : "";
+  }
+  if (okEl) {
+    okEl.style.display = (kind === "ok" && message) ? "block" : "none";
+    okEl.textContent = (kind === "ok" && message) ? message : "";
+  }
+}
+
+function _isAdaptiveAbstention(prop) {
+  if (!prop) return true;
+  if (prop.applicable === false) return true;
+  const action = String(prop.allowed_action || "").toUpperCase();
+  return action === "ABSTAIN" || action === "ABSTAIN_INSUFFICIENT_DATA" || action === "HOLD_PLAN";
+}
+
+function _formatAdaptiveAction(action) {
+  const key = String(action || "").toUpperCase();
+  return _ADAPTIVE_ACTION_LABELS[key] || key || "Sin acción";
+}
+
+function _formatAdaptiveStatus(status) {
+  const key = String(status || "").toLowerCase();
+  return _ADAPTIVE_STATUS_LABELS[key] || key || "Desconocido";
+}
+
+function _renderAdaptiveDiffRow(diff) {
+  const before = (diff && diff.before) || {};
+  const after = (diff && diff.after) || {};
+  const dayLabel = [diff && diff.dia, diff && diff.fecha].filter(Boolean).join(" · ") || "Sesión";
+  const beforeVol = [
+    before.duracion_min !== undefined && before.duracion_min !== null ? `${before.duracion_min} min` : null,
+    before.distancia_km !== undefined && before.distancia_km !== null ? `${before.distancia_km} km` : null,
+  ].filter(Boolean).join(" / ");
+  const afterVol = [
+    after.duracion_min !== undefined && after.duracion_min !== null ? `${after.duracion_min} min` : null,
+    after.distancia_km !== undefined && after.distancia_km !== null ? `${after.distancia_km} km` : null,
+  ].filter(Boolean).join(" / ");
+
+  return `
+    <div class="adaptive-diff-row">
+      <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+        <strong style="color:#FFFFFF;">${_escHtml(dayLabel)}</strong>
+        <span class="body-xs" style="color:#FFB088;">${_escHtml(diff && diff.change_type ? diff.change_type : "ajuste")}</span>
+      </div>
+      <div class="body-xs tabular-num" style="color:rgba(255,255,255,0.78);">
+        <span>Actual:</span> ${_escHtml(before.titulo || "—")}${beforeVol ? ` (${_escHtml(beforeVol)})` : ""}${before.zona_objetivo ? ` · ${_escHtml(before.zona_objetivo)}` : ""}
+      </div>
+      <div class="body-xs tabular-num" style="color:#86EFAC;">
+        <span>Propuesto:</span> ${_escHtml(after.titulo || "—")}${afterVol ? ` (${_escHtml(afterVol)})` : ""}${after.zona_objetivo ? ` · ${_escHtml(after.zona_objetivo)}` : ""}
+      </div>
+      ${diff && diff.reason ? `<div class="body-xs" style="color:rgba(255,255,255,0.65);">${_escHtml(diff.reason)}</div>` : ""}
+    </div>
+  `;
+}
+
+function renderAdaptiveCoachPanel() {
+  const container = document.getElementById("adaptive-coach-body");
+  const pill = document.getElementById("adaptive-coach-status-pill");
+  if (!container) return;
+
+  const activeData = _adaptiveCoachState.activeData || {};
+  const ctx = _adaptiveCoachState.contextData || (typeof _coachLastContext !== "undefined" ? _coachLastContext : null) || {};
+  const activeProp = activeData.active_recommendation || null;
+  const prop = activeProp || _adaptiveCoachState.lastEvaluatedRecommendation || null;
+  const history = Array.isArray(activeData.history) ? activeData.history : [];
+  const load = ctx.carga_y_recuperacion || {};
+  const well = ctx.sueno_y_bienestar || null;
+  const eff = ctx.eficiencia_aerobica || {};
+
+  if (pill) {
+    if (!prop) {
+      pill.className = "coach-source-pill is-deterministic";
+      pill.textContent = "Sin propuesta activa";
+    } else if (_isAdaptiveAbstention(prop)) {
+      pill.className = "coach-source-pill is-preview";
+      pill.textContent = "Abstención / Mantener";
+    } else {
+      pill.className = "coach-source-pill is-gemini";
+      pill.textContent = _formatAdaptiveStatus(prop.status);
+    }
+  }
+
+  // A. Estado actual
+  const dataQuality = load.disponible
+    ? `Carga disponible (calidad: ${load.sample_quality || "ok"} · CTL ${load.ctl ?? "--"} · ATL ${load.atl ?? "--"} · TSB ${load.tsb ?? "--"})`
+    : `Datos insuficientes (${load.sample_quality || "sin histórico suficiente"})`;
+  const effText = (eff.status === "ok" && eff.comparable)
+    ? `Eficiencia comparable (${eff.ef_change_pct >= 0 ? "+" : ""}${eff.ef_change_pct}%)`
+    : "Eficiencia no concluyente o sin muestra";
+  const wellText = well
+    ? `Sueño ${well.sleep_hours ?? "null"}h · RHR ${well.resting_hr ?? "null"} · HRV ${well.hrv_ms ?? "null"}`
+    : "Sin datos de bienestar recientes";
+  const lastEvalText = prop ? (prop.updated_at || prop.created_at || "Reciente") : "Sin evaluación activa esta semana";
+
+  const blockA = `
+    <div class="adaptive-subcard">
+      <div class="stride-ai-section-title">A. Estado actual</div>
+      <div class="coach-meta-grid tabular-num">
+        <div class="coach-meta-cell"><span>Semana analizada</span>${_escHtml(activeData.week_start || "--")}</div>
+        <div class="coach-meta-cell"><span>Última evaluación</span>${_escHtml(lastEvalText)}</div>
+        <div class="coach-meta-cell"><span>Recomendación activa</span>${activeProp ? `Sí (${_escHtml(_formatAdaptiveStatus(activeProp.status))})` : (prop ? "No (abstención registrada)" : "No")}</div>
+        <div class="coach-meta-cell"><span>Disponibilidad de datos</span>${_escHtml(dataQuality)}</div>
+      </div>
+      <div class="body-xs" style="color:rgba(255,255,255,0.72);">${_escHtml(effText)} · ${_escHtml(wellText)}</div>
+    </div>
+  `;
+
+  // B. Recomendación
+  let blockB = "";
+  if (!prop) {
+    blockB = `
+      <div class="adaptive-subcard">
+        <div class="stride-ai-section-title">B. Recomendación</div>
+        <p class="stride-ai-summary">No hay ninguna propuesta adaptativa activa para esta semana. Pulsa «Evaluar semana» para analizar tus datos reales sin modificar el calendario.</p>
+      </div>
+    `;
+  } else {
+    const isAbst = _isAdaptiveAbstention(prop);
+    const evs = Array.isArray(prop.evidences) ? prop.evidences : [];
+    const lims = Array.isArray(prop.limitations) ? prop.limitations : [];
+    const deltaStr = Number(prop.volume_delta_pct || 0) !== 0
+      ? `${Number(prop.volume_delta_pct) > 0 ? "+" : ""}${Number(prop.volume_delta_pct).toFixed(1)}%`
+      : "0%";
+    blockB = `
+      <div class="adaptive-subcard">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div class="stride-ai-section-title">B. Recomendación determinista</div>
+          <span class="adaptive-status-badge is-${_escHtml(String(prop.status || "").toLowerCase())}">${_escHtml(_formatAdaptiveStatus(prop.status))}</span>
+        </div>
+        <div class="body-xs" style="color:#FFFFFF;">
+          <strong>Acción propuesta:</strong> ${_escHtml(_formatAdaptiveAction(prop.allowed_action))}
+          ${isAbst ? " <em>(No aplicable al calendario)</em>" : ` · <span class="tabular-num">Δ Volumen: ${_escHtml(deltaStr)}</span>`}
+        </div>
+        <div class="body-xs" style="color:#FFB088;">
+          <strong>Regla activada:</strong> <code>${_escHtml(prop.triggered_rule_id || "—")}</code> · <strong>Confianza:</strong> ${_escHtml(prop.confidence_level || "—")}
+        </div>
+        ${evs.length ? `<div class="body-xs" style="color:rgba(255,255,255,0.85);"><strong>Datos que justifican la decisión:</strong><ul class="stride-ai-list">${evs.map(e => `<li>${_escHtml(e)}</li>`).join("")}</ul></div>` : `<div class="body-xs" style="color:rgba(255,255,255,0.7);">Sin evidencias suficientes registradas.</div>`}
+        ${lims.length ? `<div class="body-xs" style="color:#FDE68A;"><strong>Limitaciones de la evaluación:</strong><ul class="stride-ai-list">${lims.map(l => `<li>${_escHtml(l)}</li>`).join("")}</ul></div>` : ""}
+      </div>
+    `;
+  }
+
+  // C. Explicación de Gemini (separada explícitamente de la decisión determinista)
+  const persistedExp = (prop && prop.explanation && typeof prop.explanation === "object") ? prop.explanation : null;
+  const memExp = (_adaptiveCoachState.lastExplanation && prop && _adaptiveCoachState.lastExplanation.proposal_id === prop.proposal_id)
+    ? _adaptiveCoachState.lastExplanation
+    : null;
+  const exp = persistedExp || memExp;
+  let blockC = "";
+  if (exp) {
+    const expSrcMeta = _formatCoachSourceMeta(exp.source_mode);
+    const expLims = Array.isArray(exp.limitations) ? exp.limitations : [];
+    const expBenefits = Array.isArray(exp.expected_benefits) ? exp.expected_benefits : [];
+    const expTradeoffs = Array.isArray(exp.potential_tradeoffs) ? exp.potential_tradeoffs : [];
+    blockC = `
+      <div class="adaptive-subcard">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div class="stride-ai-section-title">C. Explicación de Gemini</div>
+          <span class="coach-source-pill ${expSrcMeta.cls}">${_escHtml(expSrcMeta.label)}</span>
+        </div>
+        <p class="stride-ai-summary">${_escHtml(exp.summary || "")}</p>
+        ${exp.decision_explanation ? `<div class="body-xs" style="color:rgba(255,255,255,0.86);"><strong>Por qué se activó:</strong> ${_escHtml(exp.decision_explanation)}</div>` : ""}
+        ${exp.evidence_interpretation ? `<div class="body-xs" style="color:rgba(255,255,255,0.82);"><strong>Evidencias interpretadas:</strong> ${_escHtml(exp.evidence_interpretation)}</div>` : ""}
+        ${expBenefits.length ? `<div class="body-xs" style="color:#BBF7D0;"><strong>Beneficios potenciales:</strong><ul class="stride-ai-list">${expBenefits.map(b => `<li>${_escHtml(b)}</li>`).join("")}</ul></div>` : ""}
+        ${expTradeoffs.length ? `<div class="body-xs" style="color:#FECACA;"><strong>Compromisos / riesgos:</strong><ul class="stride-ai-list">${expTradeoffs.map(t => `<li>${_escHtml(t)}</li>`).join("")}</ul></div>` : ""}
+        ${expLims.length ? `<div class="body-xs" style="color:#FDE68A;"><strong>Qué no se puede concluir:</strong><ul class="stride-ai-list">${expLims.map(l => `<li>${_escHtml(l)}</li>`).join("")}</ul></div>` : ""}
+        <div class="body-xs" style="color:rgba(255,255,255,0.6);">
+          <em>Separación de roles: el motor determinista (<code>${_escHtml(prop ? prop.rules_version || "v1" : "v1")}</code>) decide la acción y los límites; Gemini solo redacta la explicación sin alterar cifras ni sesiones.</em>
+        </div>
+      </div>
+    `;
+  } else {
+    const briefInterp = (_adaptiveCoachState.briefingData && _adaptiveCoachState.briefingData.interpretacion)
+      ? _adaptiveCoachState.briefingData.interpretacion
+      : "";
+    blockC = `
+      <div class="adaptive-subcard">
+        <div class="stride-ai-section-title">C. Explicación de Gemini</div>
+        ${briefInterp ? `<p class="body-xs" style="color:rgba(255,255,255,0.82);">${_escHtml(briefInterp)}</p>` : ""}
+        <p class="body-xs" style="color:rgba(255,255,255,0.68);">
+          ${prop ? "Pulsa «Evaluar semana» para obtener o refrescar la interpretación narrativa de Gemini sobre esta propuesta." : "Cuando exista una propuesta evaluada, aquí verás la explicación de Gemini separada de la regla determinista."}
+        </p>
+      </div>
+    `;
+  }
+
+  // D. Comparación de planificación
+  const diffs = prop && Array.isArray(prop.diffs) ? prop.diffs : [];
+  const blockD = `
+    <div class="adaptive-subcard">
+      <div class="stride-ai-section-title">D. Comparación de planificación</div>
+      ${diffs.length
+        ? `<div style="display:flex; flex-direction:column; gap:8px;">${diffs.map(_renderAdaptiveDiffRow).join("")}</div>`
+        : `<p class="body-xs" style="color:rgba(255,255,255,0.72);">Sin cambios propuestos sobre sesiones del plan actual.</p>`}
+    </div>
+  `;
+
+  // E. Acciones
+  let blockE = "";
+  if (prop && !_isAdaptiveAbstention(prop)) {
+    const st = String(prop.status || "").toLowerCase();
+    const pid = _escHtml(prop.proposal_id || "");
+    if (st === "proposed") {
+      blockE = `
+        <div class="adaptive-subcard">
+          <div class="stride-ai-section-title">E. Acciones sobre la propuesta</div>
+          <div class="body-xs" style="color:rgba(255,255,255,0.78);">
+            Aceptar registra tu visto bueno <strong>sin modificar todavía el calendario</strong>. Solo cambiará cuando confirmes la aplicación.
+          </div>
+          <div class="adaptive-actions-bar">
+            <div class="adaptive-action-row">
+              <button type="button" id="adaptive-btn-accept" class="adaptive-btn-primary" onclick="acceptAdaptiveProposal('${pid}')">Aceptar propuesta</button>
+              <button type="button" id="adaptive-btn-toggle-reject" class="adaptive-btn-danger" onclick="toggleAdaptiveRejectBox(true)">Rechazar</button>
+            </div>
+            <div id="adaptive-reject-box" style="display:${_adaptiveCoachState.rejectBoxOpen ? "flex" : "none"}; flex-direction:column; gap:6px;">
+              <input id="adaptive-reject-reason" type="text" class="coach-ask-input" maxlength="280" placeholder="Motivo del rechazo (obligatorio)" />
+              <div class="adaptive-action-row">
+                <button type="button" id="adaptive-btn-reject-submit" class="adaptive-btn-danger" onclick="rejectAdaptiveProposal('${pid}')">Confirmar rechazo</button>
+                <button type="button" class="adaptive-btn-secondary" onclick="toggleAdaptiveRejectBox(false)">Cancelar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (st === "accepted") {
+      blockE = `
+        <div class="adaptive-subcard">
+          <div class="stride-ai-section-title">E. Aplicar propuesta aceptada</div>
+          <div class="adaptive-confirm-box">
+            <div class="body-xs" style="color:#FDE68A;">
+              Al aplicar se actualizarán únicamente las ${diffs.length} sesiones autorizadas en tu plan local. Garmin permanece en modo solo lectura (sin envíos).
+            </div>
+            <label class="body-xs" style="display:flex; align-items:center; gap:8px; color:#FFFFFF; cursor:pointer;">
+              <input type="checkbox" id="adaptive-apply-confirm-check" />
+              <span>Confirmo que quiero aplicar estos cambios al plan semanal</span>
+            </label>
+            <div class="adaptive-action-row">
+              <button type="button" id="adaptive-btn-apply" class="adaptive-btn-primary" onclick="applyAdaptiveProposal('${pid}')">Aplicar al plan semanal</button>
+              <button type="button" id="adaptive-btn-toggle-reject" class="adaptive-btn-danger" onclick="toggleAdaptiveRejectBox(true)">Rechazar</button>
+            </div>
+            <div id="adaptive-reject-box" style="display:${_adaptiveCoachState.rejectBoxOpen ? "flex" : "none"}; flex-direction:column; gap:6px;">
+              <input id="adaptive-reject-reason" type="text" class="coach-ask-input" maxlength="280" placeholder="Motivo del rechazo (obligatorio)" />
+              <div class="adaptive-action-row">
+                <button type="button" id="adaptive-btn-reject-submit" class="adaptive-btn-danger" onclick="rejectAdaptiveProposal('${pid}')">Confirmar rechazo</button>
+                <button type="button" class="adaptive-btn-secondary" onclick="toggleAdaptiveRejectBox(false)">Cancelar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    } else {
+      blockE = `
+        <div class="adaptive-subcard">
+          <div class="stride-ai-section-title">E. Estado de la propuesta</div>
+          <div class="body-xs" style="color:rgba(255,255,255,0.78);">
+            Estado actual: <strong>${_escHtml(_formatAdaptiveStatus(st))}</strong>. No requiere acciones pendientes.
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  // F. Historial
+  const blockF = `
+    <div class="adaptive-subcard">
+      <div class="stride-ai-section-title">F. Historial reciente</div>
+      ${history.length
+        ? `<div style="display:flex; flex-direction:column; gap:6px;">${history.map(item => {
+            const hStatus = String(item.status || "").toLowerCase();
+            const hDiffCount = Array.isArray(item.diffs) ? item.diffs.length : 0;
+            return `
+              <div class="adaptive-history-item">
+                <div style="display:flex; flex-direction:column; gap:2px;">
+                  <strong style="color:#FFFFFF;">${_escHtml(_formatAdaptiveAction(item.allowed_action))}</strong>
+                  <span class="body-xs tabular-num" style="color:rgba(255,255,255,0.65);">
+                    Semana ${_escHtml(item.week_start || "--")} · ${_escHtml(item.updated_at || item.created_at || "--")} · ${_escHtml(item.triggered_rule_id || "—")} · ${hDiffCount} cambios
+                  </span>
+                </div>
+                <span class="adaptive-status-badge is-${_escHtml(hStatus)}">${_escHtml(_formatAdaptiveStatus(hStatus))}</span>
+              </div>
+            `;
+          }).join("")}</div>`
+        : `<p class="body-xs" style="color:rgba(255,255,255,0.68);">Sin propuestas previas registradas para esta semana.</p>`}
+    </div>
+  `;
+
+  container.innerHTML = `
+    <div class="adaptive-grid">
+      ${blockA}
+      ${blockB}
+    </div>
+    ${blockC}
+    ${blockD}
+    ${blockE}
+    ${blockF}
+  `;
+}
+
+function toggleAdaptiveRejectBox(open) {
+  _adaptiveCoachState.rejectBoxOpen = Boolean(open);
+  const box = document.getElementById("adaptive-reject-box");
+  if (box) box.style.display = _adaptiveCoachState.rejectBoxOpen ? "flex" : "none";
+}
+
+async function loadAdaptiveCoachPanel(forceRefresh = false) {
+  if (_adaptiveCoachState.loading) return;
+  const container = document.getElementById("adaptive-coach-body");
+  const refreshBtn = document.getElementById("adaptive-coach-refresh-btn");
+  if (!container) return;
+
+  _adaptiveCoachState.loading = true;
+  if (forceRefresh) _setAdaptiveBanner("", "");
+  if (refreshBtn && forceRefresh) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Actualizando...";
+  }
+  try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const [activeRes, ctxRes, briefRes] = await Promise.all([
+      _authFetch("/api/coach/adaptive/active?include_history=true&history_limit=10").catch(() => null),
+      _authFetch("/api/coach/context").catch(() => null),
+      _authFetch("/api/coach/briefing").catch(() => null),
+    ]);
+
+    if (!activeRes || !activeRes.ok) {
+      const errBody = activeRes ? await activeRes.json().catch(() => ({})) : {};
+      _setAdaptiveBanner("error", errBody.detail || "No se pudo cargar el estado del Adaptive Coach.");
+      renderAdaptiveCoachPanel();
+      return;
+    }
+
+    _adaptiveCoachState.activeData = await activeRes.json();
+    if (ctxRes && ctxRes.ok) {
+      const ctxJson = await ctxRes.json().catch(() => ({}));
+      if (ctxJson && ctxJson.context) _adaptiveCoachState.contextData = ctxJson.context;
+    }
+    if (briefRes && briefRes.ok) {
+      const briefJson = await briefRes.json().catch(() => ({}));
+      if (briefJson && briefJson.coach) _adaptiveCoachState.briefingData = briefJson.coach;
+    }
+    _adaptiveCoachState.rejectBoxOpen = false;
+    renderAdaptiveCoachPanel();
+  } catch (_) {
+    _setAdaptiveBanner("error", "Error de red al consultar Adaptive Coach.");
+  } finally {
+    _adaptiveCoachState.loading = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = "Actualizar";
+    }
+  }
+}
+
+async function evaluateAdaptiveCoach(useGemini = true) {
+  if (_adaptiveCoachState.evaluating) return;
+  const evalBtn = document.getElementById("adaptive-coach-evaluate-btn");
+  _adaptiveCoachState.evaluating = true;
+  _setAdaptiveBanner("", "");
+  if (evalBtn) {
+    evalBtn.disabled = true;
+    evalBtn.textContent = "Evaluando...";
+  }
+  try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const res = await _authFetch("/api/coach/adaptive/evaluate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ use_gemini: Boolean(useGemini) }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      _setAdaptiveBanner("error", errBody.detail || "No se pudo evaluar la semana.");
+      return;
+    }
+    const data = await res.json();
+    const rec = data.recommendation || null;
+    _adaptiveCoachState.lastEvaluatedRecommendation = rec;
+    _adaptiveCoachState.lastServiceStatus = data.service_status || null;
+    _adaptiveCoachState.lastSourceMode = data.source_mode || null;
+    _adaptiveCoachState.lastExplanation = (rec && rec.explanation) ? rec.explanation : null;
+    _setAdaptiveBanner("ok", "Evaluación semanal completada sin modificar el calendario.");
+    await loadAdaptiveCoachPanel(false);
+  } catch (_) {
+    _setAdaptiveBanner("error", "Error de conexión al evaluar el Adaptive Coach.");
+  } finally {
+    _adaptiveCoachState.evaluating = false;
+    if (evalBtn) {
+      evalBtn.disabled = false;
+      evalBtn.textContent = "Evaluar semana";
+    }
+  }
+}
+
+async function acceptAdaptiveProposal(proposalId) {
+  if (_adaptiveCoachState.acting || !proposalId) return;
+  _adaptiveCoachState.acting = true;
+  _setAdaptiveBanner("", "");
+  try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const res = await _authFetch(`/api/coach/adaptive/proposals/${encodeURIComponent(proposalId)}/accept`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      _setAdaptiveBanner("error", errBody.detail || "No se pudo aceptar la propuesta.");
+      await loadAdaptiveCoachPanel(false);
+      return;
+    }
+    _adaptiveCoachState.lastEvaluatedRecommendation = null;
+    _setAdaptiveBanner("ok", "Propuesta aceptada. El calendario no se ha modificado; confirma la aplicación si deseas aplicarla.");
+    await loadAdaptiveCoachPanel(false);
+  } catch (_) {
+    _setAdaptiveBanner("error", "Error de conexión al aceptar la propuesta.");
+  } finally {
+    _adaptiveCoachState.acting = false;
+  }
+}
+
+async function rejectAdaptiveProposal(proposalId) {
+  if (_adaptiveCoachState.acting || !proposalId) return;
+  const reasonEl = document.getElementById("adaptive-reject-reason");
+  const reason = (reasonEl ? reasonEl.value : "").trim();
+  if (!reason) {
+    _setAdaptiveBanner("error", "Indica un motivo para rechazar la propuesta.");
+    return;
+  }
+  _adaptiveCoachState.acting = true;
+  _setAdaptiveBanner("", "");
+  try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const res = await _authFetch(`/api/coach/adaptive/proposals/${encodeURIComponent(proposalId)}/reject`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      _setAdaptiveBanner("error", errBody.detail || "No se pudo rechazar la propuesta.");
+      await loadAdaptiveCoachPanel(false);
+      return;
+    }
+    _adaptiveCoachState.rejectBoxOpen = false;
+    _adaptiveCoachState.lastEvaluatedRecommendation = null;
+    _setAdaptiveBanner("ok", "Propuesta rechazada correctamente.");
+    await loadAdaptiveCoachPanel(false);
+  } catch (_) {
+    _setAdaptiveBanner("error", "Error de conexión al rechazar la propuesta.");
+  } finally {
+    _adaptiveCoachState.acting = false;
+  }
+}
+
+async function applyAdaptiveProposal(proposalId) {
+  if (_adaptiveCoachState.acting || !proposalId) return;
+  const confirmEl = document.getElementById("adaptive-apply-confirm-check");
+  if (!confirmEl || !confirmEl.checked) {
+    _setAdaptiveBanner("error", "Debes marcar la casilla de confirmación explícita antes de aplicar los cambios al plan.");
+    return;
+  }
+  _adaptiveCoachState.acting = true;
+  _setAdaptiveBanner("", "");
+  try {
+    const _authFetch = (typeof aaronfitAuthFetch === "function") ? aaronfitAuthFetch : fetch;
+    const res = await _authFetch(`/api/coach/adaptive/proposals/${encodeURIComponent(proposalId)}/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      _setAdaptiveBanner("error", errBody.detail || "No se pudo aplicar la propuesta (puede estar obsoleta o en conflicto).");
+      await loadAdaptiveCoachPanel(false);
+      return;
+    }
+    const data = await res.json();
+    const count = Number(data.changes_applied || 0);
+    _adaptiveCoachState.lastEvaluatedRecommendation = null;
+    _setAdaptiveBanner("ok", `Propuesta aplicada al plan semanal (${count} cambios aplicados; Garmin sigue en solo lectura).`);
+    await loadAdaptiveCoachPanel(false);
+    if (typeof loadWeeklyPlan === "function") loadWeeklyPlan();
+    if (typeof loadDashboardSummary === "function") loadDashboardSummary(true);
+  } catch (_) {
+    _setAdaptiveBanner("error", "Error de conexión al aplicar la propuesta.");
+  } finally {
+    _adaptiveCoachState.acting = false;
   }
 }
 

@@ -257,8 +257,69 @@ def _ensure_coach_tables(cur, id_col: str) -> None:
     )
 
 
+def _ensure_adaptive_tables(cur, id_col: str) -> None:
+    """Idempotently creates Adaptive Coach v1 proposal and event tables without touching historical data."""
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS adaptive_proposals (
+            id {id_col},
+            proposal_uuid TEXT NOT NULL UNIQUE,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            athlete_id TEXT NOT NULL DEFAULT 'aaron',
+            week_start TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'proposed',
+            applicable INTEGER NOT NULL DEFAULT 1,
+            triggered_rule_id TEXT NOT NULL,
+            rules_version TEXT NOT NULL,
+            source_data_hash TEXT NOT NULL,
+            original_plan_hash TEXT NOT NULL,
+            original_plan_json TEXT NOT NULL,
+            proposed_plan_json TEXT,
+            diffs_json TEXT NOT NULL,
+            decision_json TEXT NOT NULL,
+            evidences_json TEXT NOT NULL,
+            limitations_json TEXT NOT NULL,
+            confidence_level TEXT NOT NULL,
+            volume_delta_pct REAL NOT NULL DEFAULT 0.0,
+            explanation_json TEXT,
+            explanation_source_mode TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    if id_col.startswith("SERIAL"):
+        cur.execute("ALTER TABLE adaptive_proposals ADD COLUMN IF NOT EXISTS explanation_json TEXT")
+        cur.execute("ALTER TABLE adaptive_proposals ADD COLUMN IF NOT EXISTS explanation_source_mode TEXT")
+    else:
+        cur.execute("PRAGMA table_info(adaptive_proposals)")
+        existing_cols = {str(r[1]) for r in cur.fetchall()}
+        if "explanation_json" not in existing_cols:
+            cur.execute("ALTER TABLE adaptive_proposals ADD COLUMN explanation_json TEXT")
+        if "explanation_source_mode" not in existing_cols:
+            cur.execute("ALTER TABLE adaptive_proposals ADD COLUMN explanation_source_mode TEXT")
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS adaptive_proposal_events (
+            id {id_col},
+            proposal_uuid TEXT NOT NULL,
+            athlete_id TEXT NOT NULL DEFAULT 'aaron',
+            event_type TEXT NOT NULL,
+            from_status TEXT,
+            to_status TEXT NOT NULL,
+            reason TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_adaptive_proposals_athlete_week "
+        "ON adaptive_proposals(athlete_id, week_start, status)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_adaptive_events_proposal "
+        "ON adaptive_proposal_events(proposal_uuid, created_at)"
+    )
+
+
 def init_db() -> None:
-    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach)."""
+    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive)."""
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
@@ -268,36 +329,46 @@ def init_db() -> None:
     id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
     ph = "%s" if is_pg else "?"
 
-    # Fast-path on Vercel cold starts: check independent Garmin and Coach schema versions
+    # Fast-path on Vercel cold starts: check independent Garmin, Coach, and Adaptive schema versions
     garmin_v3_ok = False
     coach_v1_ok = False
+    adaptive_v1_ok = False
     try:
         cur.execute(
-            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph})",
-            ("schema_version_garmin_sync_v3", "schema_version_coach_v1"),
+            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph})",
+            ("schema_version_garmin_sync_v3", "schema_version_coach_v1", "schema_version_adaptive_v1"),
         )
         ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
         garmin_v3_ok = ver_map.get("schema_version_garmin_sync_v3") == "1"
         coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
+        adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
 
-    if garmin_v3_ok and coach_v1_ok:
+    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok:
         conn.close()
         _DB_INITIALIZED = True
         return
 
-    if garmin_v3_ok and not coach_v1_ok:
+    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok):
         try:
-            _ensure_coach_tables(cur, id_col)
-            cur.execute(
-                f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
-                f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                ("schema_version_coach_v1", "1"),
-            )
+            if not coach_v1_ok:
+                _ensure_coach_tables(cur, id_col)
+                cur.execute(
+                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    ("schema_version_coach_v1", "1"),
+                )
+            if not adaptive_v1_ok:
+                _ensure_adaptive_tables(cur, id_col)
+                cur.execute(
+                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    ("schema_version_adaptive_v1", "2"),
+                )
             conn.commit()
             _DB_INITIALIZED = True
             return
@@ -593,6 +664,7 @@ def init_db() -> None:
     """)
 
     _ensure_coach_tables(cur, id_col)
+    _ensure_adaptive_tables(cur, id_col)
 
     alter_stmts = (
         [
@@ -661,15 +733,17 @@ def init_db() -> None:
         )
 
     ph = "%s" if is_pg else "?"
-    for ver_key in ("schema_version_garmin_sync_v3", "schema_version_coach_v1"):
+    for ver_key in ("schema_version_garmin_sync_v3", "schema_version_coach_v1", "schema_version_adaptive_v1"):
+        ver_val = "2" if ver_key == "schema_version_adaptive_v1" else "1"
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            (ver_key, "1"),
+            (ver_key, ver_val),
         )
 
     conn.commit()
     conn.close()
+
     _DB_INITIALIZED = True
 
 
@@ -1020,6 +1094,7 @@ def rebuild_daily_summaries(date_from: Optional[str] = None) -> int:
         )
     conn.commit()
     conn.close()
+
     try:
         import ai_coach
         ai_coach.invalidate_ai_cache()
@@ -1155,6 +1230,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
     conn.commit()
     conn.close()
 
+
     if inserted > 0 or touched > 0:
         rebuild_daily_summaries()
         if inserted > 0:
@@ -1260,6 +1336,7 @@ def save_activity_stream(
 
     conn.commit()
     conn.close()
+
     recalculate_gear_and_prs()
     return act_result
 
@@ -1650,6 +1727,7 @@ def recalculate_gear_and_prs() -> None:
     conn.close()
 
 
+
 def update_activity_metadata(
     external_id: str,
     description: Optional[str] = None,
@@ -1679,6 +1757,7 @@ def update_activity_metadata(
         cur.execute(f"UPDATE activities SET {', '.join(sets)} WHERE external_id = {p}", tuple(vals))
         conn.commit()
     conn.close()
+
     return get_activity_detail(external_id)
 
 
@@ -1714,6 +1793,7 @@ def save_activity_analysis(
     conn.close()
 
 
+
 def update_activity_rpe(external_id: str, rpe: int) -> Optional[Dict[str, Any]]:
     """Stores RPE (1-10) and recalculates relative_effort when HR zones are absent (or updates RPE)."""
     init_db()
@@ -1745,6 +1825,7 @@ def update_activity_rpe(external_id: str, rpe: int) -> Optional[Dict[str, Any]]:
     )
     conn.commit()
     conn.close()
+
     return {"external_id": external_id, "rpe": int(rpe), "relative_effort": rel_effort}
 
 
@@ -1770,6 +1851,7 @@ def upsert_official_pr(category: str, label: str, best_value: str, achieved_date
         )
     conn.commit()
     conn.close()
+
     return get_personal_records()
 
 
@@ -1811,6 +1893,7 @@ def create_segment(
             )
     conn.commit()
     conn.close()
+
     return {"status": "ok", "name": name.strip()}
 
 
@@ -1878,6 +1961,7 @@ def add_or_update_gear(name: str, gear_type: str, brand: str, initial_km: float,
     )
     conn.commit()
     conn.close()
+
     recalculate_gear_and_prs()
     return get_gear_list()
 
@@ -1905,6 +1989,50 @@ def set_setting(key: str, value: str) -> None:
         cur.execute(f"INSERT INTO app_settings (key, value) VALUES ({p}, {p})", (key, value))
     conn.commit()
     conn.close()
+
+
+def atomic_update_setting(key: str, transform_fn) -> str:
+    """
+    Atomically reads, transforms, and updates an app_settings row inside a locked
+    transaction (BEGIN IMMEDIATE on SQLite, SELECT ... FOR UPDATE + CAS on PostgreSQL).
+    transform_fn(current_raw: Optional[str]) -> Optional[str]:
+      returns new string value to write, or None to leave unchanged.
+    """
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    is_pg = (p == "%s")
+    for_update = " FOR UPDATE" if is_pg else ""
+    try:
+        if not is_pg:
+            cur.execute("BEGIN IMMEDIATE")
+        cur.execute(f"SELECT value FROM app_settings WHERE key = {p}{for_update}", (key,))
+        row = cur.fetchone()
+        current_raw = row[0] if row else None
+        new_val = transform_fn(current_raw)
+        if new_val is None:
+            conn.rollback()
+            return str(current_raw or "")
+        if row is not None:
+            cur.execute(
+                f"UPDATE app_settings SET value = {p} WHERE key = {p} AND value = {p}",
+                (new_val, key, current_raw),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError(f"Conflicto CAS al actualizar setting '{key}'.")
+        else:
+            cur.execute(f"INSERT INTO app_settings (key, value) VALUES ({p}, {p})", (key, new_val))
+        conn.commit()
+        return new_val
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 # ==============================================================================
@@ -2040,6 +2168,7 @@ def upsert_daily_wellness(records: List[Dict[str, Any]]) -> int:
 
     conn.commit()
     conn.close()
+
     return touched
 
 
@@ -2140,6 +2269,7 @@ def upsert_daily_checkin(checkin: Dict[str, Any]) -> Dict[str, Any]:
     )
     conn.commit()
     conn.close()
+
     return get_daily_checkin(d_str) or {"date": d_str}
 
 
@@ -2476,6 +2606,7 @@ def upsert_garmin_workout_sync(
     )
     conn.commit()
     conn.close()
+
     return get_garmin_workout_sync(acct, sess) or {"local_session_id": sess, "garmin_account_id": acct}
 
 

@@ -1,0 +1,443 @@
+"""
+adaptive_service.py — AaronFit 2.0 Subphase 6.4: Adaptive Coach Orchestration Service.
+Connects analytics_engine, wellness_engine, adaptive_rules, adaptive_plan,
+adaptive_history, and adaptive_coach into a single traceable, idempotent pipeline.
+
+Authority invariants:
+- Deterministic engine holds 100% authority over decisions, bounds, volume, and sessions.
+- Gemini only explains and never mutates decisions or proposals.
+- NEVER modifies locked_weekly_plan, calendar, completed/canceled sessions, or Garmin.
+"""
+import copy
+import json
+from datetime import date, datetime
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, Field
+
+import adaptive_coach
+import adaptive_history
+import adaptive_plan
+import adaptive_rules
+import analytics_engine
+import database
+import wellness_engine
+
+
+class AdaptiveServiceStageError(RuntimeError):
+    """Explicit stage-tagged error so callers can distinguish context, plan, rules, proposal, and persistence failures."""
+
+    def __init__(self, stage: Literal["context", "plan", "rules", "proposal", "persistence"], message: str):
+        super().__init__(f"[{stage}] {message}")
+        self.stage = stage
+        self.message = message
+
+
+class AdaptiveServiceResult(BaseModel):
+    proposal_id: str
+    proposal_uuid: str
+    week_start: str
+    status: str
+    applicable: bool
+    triggered_rule_id: str
+    allowed_action: str
+    volume_delta_pct: float
+    confidence_level: Literal["alta", "media", "baja"]
+    source_data_hash: str
+    original_plan_hash: str
+    rules_version: str
+    evidences: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+    diffs: List[Dict[str, Any]] = Field(default_factory=list)
+    decision: Dict[str, Any]
+    proposal: Dict[str, Any]
+    explanation: Dict[str, Any]
+    persistence: Dict[str, Any]
+    source_mode: str
+    service_status: Literal["ok", "abstained", "fallback_explanation", "obsolete_proposal"]
+
+
+def _load_locked_weekly_plan_readonly() -> Dict[str, Any]:
+    """Reads locked_weekly_plan from app_settings in read-only mode without ever modifying it."""
+    raw = database.get_setting("locked_weekly_plan")
+    if not raw:
+        raise ValueError("No existe un plan semanal bloqueado (locked_weekly_plan) disponible.")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("dias"), list):
+        raise ValueError("locked_weekly_plan tiene un formato inválido.")
+    return copy.deepcopy(parsed)
+
+
+def _load_wellness_snapshot_readonly(ref_day: date) -> Optional[Dict[str, Any]]:
+    """Builds a read-only wellness snapshot from local DB tables if records exist."""
+    try:
+        today_iso = ref_day.isoformat()
+        rows = database.get_daily_wellness(date_from=today_iso, date_to=today_iso) if hasattr(database, "get_daily_wellness") else []
+        today_w = rows[0] if rows else None
+        hist_rows = database.get_daily_wellness(limit=35) if hasattr(database, "get_daily_wellness") else []
+        trends = wellness_engine.compute_wellness_trends(hist_rows, ref_date=ref_day) if hist_rows else {}
+        chk = database.get_daily_checkin(today_iso) if hasattr(database, "get_daily_checkin") else None
+        readiness = wellness_engine.compute_readiness(today_w, trends, chk)
+        return wellness_engine.build_ai_wellness_snapshot(today_w, trends, readiness, chk)
+    except Exception:
+        return None
+
+
+def _compute_days_since_last_activity(activities: List[Dict[str, Any]], ref_day: date) -> Optional[int]:
+    latest_dt: Optional[date] = None
+    for act in activities or []:
+        raw_dt = str(act.get("start_date") or "")[:10]
+        if len(raw_dt) == 10:
+            try:
+                d = date.fromisoformat(raw_dt)
+                if d <= ref_day and (latest_dt is None or d > latest_dt):
+                    latest_dt = d
+            except ValueError:
+                pass
+    if latest_dt is None:
+        return None
+    return max(0, (ref_day - latest_dt).days)
+
+
+def _load_context_v1_from_db(athlete_id: str, ref_day: date) -> Dict[str, Any]:
+    """Constructs GeminiCoachContextV1 strictly from persisted analytics & wellness DB data."""
+    database.init_db()
+    activities = database.get_activities_for_analytics(days=730)
+    daily_summaries = database.get_daily_summaries()
+    coach_memory = database.get_coach_memory(athlete_id=athlete_id)
+    wellness_payload = _load_wellness_snapshot_readonly(ref_day)
+
+    raw_state = database.get_setting("app_state")
+    race_goal = None
+    training_goals = None
+    if raw_state:
+        try:
+            st = json.loads(raw_state)
+            if isinstance(st, dict):
+                race_goal = st.get("carrera_objetivo")
+                training_goals = st.get("objetivos_semanales")
+        except Exception:
+            pass
+
+    return analytics_engine.build_gemini_coach_context_v1(
+        activities,
+        daily_summaries,
+        streams_rows=None,
+        race_goal=race_goal,
+        training_goals=training_goals,
+        wellness_payload=wellness_payload,
+        coach_memory=coach_memory,
+        ref_date=ref_day,
+    )
+
+
+def run_adaptive_coach_cycle(
+    *,
+    athlete_id: str = "aaron",
+    context_v1: Optional[Dict[str, Any]] = None,
+    weekly_plan: Optional[Dict[str, Any]] = None,
+    athlete_report: Optional[Dict[str, Any]] = None,
+    consecutive_build_weeks: Optional[int] = None,
+    days_since_last_activity: Optional[int] = None,
+    ref_date: Optional[date] = None,
+    use_gemini: bool = True,
+    use_cache: bool = True,
+    invalidate_stale: bool = True,
+) -> Dict[str, Any]:
+    """
+    Executes the full Subphase 6.4 adaptive orchestration pipeline:
+    1. Load/validate GeminiCoachContextV1.
+    2. Load/snapshot weekly_plan without modifying locked_weekly_plan.
+    3. Evaluate deterministic adaptive rules.
+    4. Build bounded adaptive weekly proposal.
+    5. Invalidate stale proposals (if enabled) and transactionally persist proposal + event.
+    6. Retrieve and verify persisted proposal identity and hashes.
+    7. Generate validated Gemini (or deterministic fallback/preview) explanation.
+    8. Return structured AdaptiveServiceResult without altering decisions or calendar.
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    ref_day = ref_date or date.today()
+
+    # Stage 1: Context
+    try:
+        if context_v1 is not None:
+            if not isinstance(context_v1, dict):
+                raise ValueError("context_v1 debe ser un diccionario válido.")
+            ctx = copy.deepcopy(context_v1)
+        else:
+            ctx = _load_context_v1_from_db(aid, ref_day)
+    except Exception as exc:
+        raise AdaptiveServiceStageError("context", str(exc)) from exc
+
+    # Stage 2: Original weekly plan (immutable snapshot)
+    try:
+        if weekly_plan is not None:
+            if not isinstance(weekly_plan, dict) or not isinstance(weekly_plan.get("dias"), list):
+                raise ValueError("weekly_plan debe ser un diccionario con lista 'dias'.")
+            plan_snapshot = copy.deepcopy(weekly_plan)
+        else:
+            plan_snapshot = _load_locked_weekly_plan_readonly()
+    except Exception as exc:
+        raise AdaptiveServiceStageError("plan", str(exc)) from exc
+
+    # Stage 3: Deterministic rules evaluation
+    try:
+        build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
+        days_idle = days_since_last_activity
+        if days_idle is None and context_v1 is None:
+            acts = database.get_activities_for_analytics(days=60)
+            days_idle = _compute_days_since_last_activity(acts, ref_day)
+        decision = adaptive_rules.evaluate_adaptive_rules(
+            ctx,
+            athlete_report=athlete_report,
+            consecutive_build_weeks=build_weeks,
+            days_since_last_activity=days_idle,
+        )
+    except Exception as exc:
+        raise AdaptiveServiceStageError("rules", str(exc)) from exc
+
+    # Stage 4: Proposal generation
+    try:
+        proposal = adaptive_plan.build_adaptive_proposal(
+            plan_snapshot,
+            decision,
+            ctx,
+            athlete_id=aid,
+        )
+    except Exception as exc:
+        raise AdaptiveServiceStageError("proposal", str(exc)) from exc
+
+    # Stage 5 & 6: Persistence & verification BEFORE invalidating prior proposals
+    # If save_adaptive_proposal fails, prior valid proposals remain untouched.
+    try:
+        saved = adaptive_history.save_adaptive_proposal(proposal)
+        persisted = adaptive_history.get_adaptive_proposal(saved["proposal_uuid"], athlete_id=aid)
+        if not persisted:
+            raise RuntimeError("No se pudo recuperar la propuesta recién persistida.")
+        if (
+            persisted.get("proposal_uuid") != proposal["proposal_uuid"]
+            or persisted.get("original_plan_hash") != proposal["original_plan_hash"]
+            or persisted.get("source_data_hash") != proposal["source_data_hash"]
+            or persisted.get("rules_version") != proposal["rules_version"]
+        ):
+            raise RuntimeError("Inconsistencia de identidad o hashes tras recuperar la propuesta persistida.")
+        if invalidate_stale:
+            adaptive_history.invalidate_stale_proposals(
+                athlete_id=aid,
+                week_start=proposal["week_start"],
+                current_original_plan_hash=proposal["original_plan_hash"],
+                current_source_data_hash=proposal["source_data_hash"],
+                new_status="invalid",
+                reason="Contexto deportivo o plan original actualizado.",
+            )
+    except Exception as exc:
+        raise AdaptiveServiceStageError("persistence", str(exc)) from exc
+
+    # Stage 7: Explanation (reuse persisted Gemini/fallback explanation if valid; otherwise generate & persist)
+    existing_exp = persisted.get("explanation")
+    existing_mode = str(existing_exp.get("source_mode") or "") if isinstance(existing_exp, dict) else ""
+    can_reuse_persisted = (
+        isinstance(existing_exp, dict)
+        and existing_exp.get("proposal_id") == persisted["proposal_uuid"]
+        and existing_exp.get("source_data_hash") == persisted["source_data_hash"]
+        and existing_exp.get("rules_version") == persisted["rules_version"]
+        and (existing_mode in ("gemini_live", "deterministic_fallback_on_error") or not use_gemini)
+    )
+    if can_reuse_persisted:
+        explanation = dict(existing_exp)
+        if use_cache:
+            explanation["cache_hit"] = True
+    else:
+        goals = (plan_snapshot.get("goals") if isinstance(plan_snapshot.get("goals"), list) else None) or []
+        memory = ctx.get("memoria_deportiva") if isinstance(ctx.get("memoria_deportiva"), dict) else None
+        explanation = adaptive_coach.explain_adaptive_proposal(
+            persisted,
+            context_v1=ctx,
+            goals=goals,
+            memory=memory,
+            use_gemini=use_gemini,
+            use_cache=use_cache,
+        )
+        try:
+            persisted = adaptive_history.save_proposal_explanation(
+                persisted["proposal_uuid"],
+                athlete_id=aid,
+                explanation=explanation,
+                source_data_hash=persisted["source_data_hash"],
+                original_plan_hash=persisted["original_plan_hash"],
+                rules_version=persisted["rules_version"],
+            )
+        except Exception:
+            pass
+
+    if persisted.get("status") in ("invalid", "expired"):
+        svc_status: Literal["ok", "abstained", "fallback_explanation", "obsolete_proposal"] = "obsolete_proposal"
+    elif explanation.get("source_mode") == "deterministic_fallback_on_error":
+        svc_status = "fallback_explanation"
+    elif decision.abstained:
+        svc_status = "abstained"
+    else:
+        svc_status = "ok"
+
+    is_abstention = bool(decision.abstained or decision.allowed_action == "ABSTAIN_INSUFFICIENT_DATA")
+    is_active_rec = bool(
+        persisted.get("status") == "proposed"
+        and persisted.get("applicable")
+        and not is_abstention
+    )
+
+    result = AdaptiveServiceResult(
+        proposal_id=persisted["proposal_uuid"],
+        proposal_uuid=persisted["proposal_uuid"],
+        week_start=persisted["week_start"],
+        status=persisted["status"],
+        applicable=bool(persisted["applicable"]) and not is_abstention,
+        triggered_rule_id=persisted["triggered_rule_id"],
+        allowed_action=decision.allowed_action,
+        volume_delta_pct=float(persisted["volume_delta_pct"]),
+        confidence_level=persisted["confidence_level"],
+        source_data_hash=persisted["source_data_hash"],
+        original_plan_hash=persisted["original_plan_hash"],
+        rules_version=persisted["rules_version"],
+        evidences=list(persisted.get("evidences") or []),
+        limitations=list(persisted.get("limitations") or []),
+        diffs=list(persisted.get("diffs") or []),
+        decision=decision.to_dict(),
+        proposal=persisted,
+        explanation=explanation,
+        persistence={
+            "saved": True,
+            "deduplicated": bool(saved.get("deduplicated")),
+            "verified_in_db": True,
+            "proposal_uuid": persisted["proposal_uuid"],
+            "audit_only": is_abstention,
+            "is_active_recommendation": is_active_rec,
+        },
+        source_mode=str(explanation.get("source_mode") or "deterministic_preview"),
+        service_status=svc_status,
+    )
+    return result.model_dump()
+
+
+def get_active_recommendation(
+    athlete_id: str = "aaron",
+    *,
+    week_start: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Returns the latest active, applicable, non-abstained proposal ('proposed' or 'accepted')
+    for (athlete_id, week_start).
+    Abstentions and terminal/invalidated/expired proposals are never returned as active recommendations.
+    """
+    rows = adaptive_history.list_adaptive_proposals(
+        athlete_id=athlete_id,
+        week_start=week_start,
+        limit=20,
+        statuses=("proposed", "accepted"),
+    )
+    for r in rows:
+        dec = r.get("decision") or {}
+        if (
+            r.get("status") in ("proposed", "accepted")
+            and r.get("applicable")
+            and not dec.get("abstained")
+            and dec.get("allowed_action") != "ABSTAIN_INSUFFICIENT_DATA"
+        ):
+            return r
+    return None
+
+
+def accept_proposal(
+    proposal_uuid: str,
+    athlete_id: str = "aaron",
+    *,
+    context_v1: Optional[Dict[str, Any]] = None,
+    weekly_plan: Optional[Dict[str, Any]] = None,
+    athlete_report: Optional[Dict[str, Any]] = None,
+    consecutive_build_weeks: Optional[int] = None,
+    days_since_last_activity: Optional[int] = None,
+    ref_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Service-layer acceptance: verifies current plan & context hashes against the stored proposal
+    before delegating atomic transition to adaptive_history.accept_adaptive_proposal().
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    ref_day = ref_date or date.today()
+    ctx = copy.deepcopy(context_v1) if isinstance(context_v1, dict) else _load_context_v1_from_db(aid, ref_day)
+    plan_snapshot = copy.deepcopy(weekly_plan) if isinstance(weekly_plan, dict) else _load_locked_weekly_plan_readonly()
+
+    build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
+    decision = adaptive_rules.evaluate_adaptive_rules(
+        ctx,
+        athlete_report=athlete_report,
+        consecutive_build_weeks=build_weeks,
+        days_since_last_activity=days_since_last_activity,
+    )
+    current_plan_hash = adaptive_plan.compute_plan_hash(plan_snapshot)
+    current_src_hash = adaptive_plan.compute_source_data_hash(ctx, decision)
+    return adaptive_history.accept_adaptive_proposal(
+        proposal_uuid,
+        athlete_id=aid,
+        current_original_plan_hash=current_plan_hash,
+        current_source_data_hash=current_src_hash,
+    )
+
+
+def reject_proposal(
+    proposal_uuid: str,
+    athlete_id: str = "aaron",
+    *,
+    reason: str,
+) -> Dict[str, Any]:
+    """Service-layer rejection with mandatory sanitized reason."""
+    return adaptive_history.reject_adaptive_proposal(
+        proposal_uuid,
+        athlete_id=athlete_id,
+        reason=reason,
+    )
+
+
+def apply_proposal(
+    proposal_uuid: str,
+    athlete_id: str = "aaron",
+    *,
+    context_v1: Optional[Dict[str, Any]] = None,
+    athlete_report: Optional[Dict[str, Any]] = None,
+    consecutive_build_weeks: Optional[int] = None,
+    days_since_last_activity: Optional[int] = None,
+    ref_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Service-layer controlled application of an explicitly accepted proposal onto locked_weekly_plan.
+    Recomputes current_source_data_hash from a verified context (never trusting the proposal's own stored hash)
+    before delegating to adaptive_history.apply_adaptive_proposal().
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    ref_day = ref_date or date.today()
+    try:
+        if context_v1 is not None:
+            if not isinstance(context_v1, dict) or not context_v1:
+                raise ValueError("context_v1 inválido o vacío.")
+            ctx = copy.deepcopy(context_v1)
+        else:
+            ctx = _load_context_v1_from_db(aid, ref_day)
+            if not isinstance(ctx, dict) or not ctx:
+                raise ValueError("No se pudo obtener el contexto deportivo actual desde la base de datos.")
+        build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
+        decision = adaptive_rules.evaluate_adaptive_rules(
+            ctx,
+            athlete_report=athlete_report,
+            consecutive_build_weeks=build_weeks,
+            days_since_last_activity=days_since_last_activity,
+        )
+        current_src_hash = adaptive_plan.compute_source_data_hash(ctx, decision)
+    except Exception as exc:
+        raise adaptive_history.AdaptiveProposalValidationError(
+            f"Contexto actual ausente o inválido para verificar vigencia al aplicar: {exc}"
+        ) from exc
+
+    return adaptive_history.apply_adaptive_proposal(
+        proposal_uuid,
+        athlete_id=aid,
+        current_source_data_hash=current_src_hash,
+    )

@@ -26,7 +26,57 @@
   <link rel="preload" href="/fonts/geist-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/geist-600.woff2" as="font" type="font/woff2" crossorigin>
 </head>
-<body>
+<body class="auth-locked">
+  <!-- Auth Gate Screen (Subfase 6.6.3A: Login & Session Verification) -->
+  <div id="auth-gate-screen" class="auth-gate-screen" role="region" aria-label="Acceso a AaronFit">
+    <div id="auth-checking-panel" class="auth-login-card">
+      <div class="auth-brand-row">
+        <div class="user-avatar-small" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FC5200" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </div>
+        <span class="app-brand-name">AARONFIT</span>
+        <span class="version-tag">STRIDE</span>
+      </div>
+      <p class="body-md-muted" style="margin:12px 0 0;">Verificando sesión...</p>
+    </div>
+
+    <div id="auth-login-card" class="auth-login-card" style="display:none;">
+      <div class="auth-brand-row">
+        <div class="user-avatar-small" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FC5200" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </div>
+        <span class="app-brand-name">AARONFIT</span>
+        <span class="version-tag">STRIDE</span>
+      </div>
+      <h1 class="headline-sm" style="margin:16px 0 4px;">Acceso del atleta</h1>
+      <p class="body-md-muted" style="margin:0 0 16px;">Inicia sesión para consultar tu entrenamiento y entrenador IA.</p>
+
+      <div id="auth-login-error" class="auth-error-banner" style="display:none;" role="alert"></div>
+
+      <form id="auth-login-form" onsubmit="submitAaronFitLogin(event)" novalidate>
+        <div class="auth-field-group">
+          <label for="auth-login-username" class="label-caps">Usuario</label>
+          <input id="auth-login-username" name="username" type="text" class="auth-input" autocomplete="username" placeholder="Tu usuario" required />
+        </div>
+        <div class="auth-field-group">
+          <label for="auth-login-password" class="label-caps">Contraseña</label>
+          <input id="auth-login-password" name="password" type="password" class="auth-input" autocomplete="current-password" placeholder="••••••••" required />
+        </div>
+        <button id="auth-login-submit" type="submit" class="auth-submit-btn">Iniciar sesión</button>
+      </form>
+    </div>
+
+    <div id="auth-retry-panel" class="auth-login-card" style="display:none;">
+      <div class="auth-brand-row">
+        <span class="app-brand-name">AARONFIT</span>
+        <span class="version-tag">STRIDE</span>
+      </div>
+      <h2 class="headline-sm" style="margin:14px 0 6px;">Error temporal de conexión</h2>
+      <p id="auth-retry-message" class="body-md-muted" style="margin:0 0 16px;">No se pudo comprobar tu sesión por un problema temporal del servidor.</p>
+      <button type="button" id="auth-retry-btn" class="auth-submit-btn" onclick="checkAaronFitSession()">Reintentar</button>
+    </div>
+  </div>
+
   <!-- Top Bar (Mobile Compact Header / Desktop Fixed Strava Web Navbar) -->
   <header class="app-topbar">
     <div class="topbar-inner">
@@ -57,6 +107,7 @@
           <span class="athlete-dot"></span>
           <span class="label-caps" style="color: var(--on-surface);">AARÓN</span>
         </a>
+        <button type="button" id="topbar-logout-btn" class="strava-chip-btn" onclick="logoutAaronFitSession()" title="Cerrar sesión" style="padding:6px 12px; font-size:0.75rem;">Salir</button>
       </div>
     </div>
   </header>
@@ -679,6 +730,26 @@
           </div>
         </div>
 
+        <!-- Adaptive Coach (Subfase 6.6.3B: Evaluación, Comparación, Aceptación/Rechazo, Aplicación e Historial) -->
+        <section id="adaptive-coach-card" class="stride-exp-dark-card adaptive-coach-card" aria-label="Adaptive Coach" style="margin-bottom:16px;">
+          <div class="adaptive-coach-header">
+            <div>
+              <span class="label-caps" style="color:#FF7A33;">ADAPTIVE COACH · CONTROL SEMANAL</span>
+              <h2 class="headline-sm" style="margin:2px 0 0; color:#FFFFFF;">Ajuste Adaptativo del Plan</h2>
+            </div>
+            <div class="adaptive-coach-header-actions">
+              <span id="adaptive-coach-status-pill" class="coach-source-pill is-deterministic">Sin evaluar</span>
+              <button type="button" id="adaptive-coach-refresh-btn" class="stride-ai-refresh-btn" onclick="loadAdaptiveCoachPanel(true)">Actualizar</button>
+              <button type="button" id="adaptive-coach-evaluate-btn" class="adaptive-btn-primary" onclick="evaluateAdaptiveCoach(true)">Evaluar semana</button>
+            </div>
+          </div>
+          <div id="adaptive-coach-error" class="adaptive-error-box" style="display:none;" role="alert"></div>
+          <div id="adaptive-coach-feedback" class="adaptive-feedback-box" style="display:none;" role="status"></div>
+          <div id="adaptive-coach-body" class="stride-ai-body">
+            <p class="stride-ai-summary">Cargando estado del Adaptive Coach...</p>
+          </div>
+        </section>
+
         <!-- Summit Wide Desktop Grid -->
         <div class="summit-desktop-grid">
           <!-- Fitness & Freshness (Curva 90 días CTL / ATL / TSB) — 100% arriba -->
@@ -1257,6 +1328,10 @@
                 <span class="label-caps">EDAD</span>
                 <span class="p-stat-val tabular-num">43 AÑOS</span>
               </div>
+            </div>
+            <div style="margin-top:14px; display:flex; flex-direction:column; gap:8px; align-items:center;">
+              <button type="button" id="btn-auth-logout" class="auth-logout-btn" onclick="logoutAaronFitSession()">Cerrar sesión</button>
+              <span id="profile-logout-error" class="body-xs" style="color:#BA1A1A; display:none;"></span>
             </div>
           </div>
 

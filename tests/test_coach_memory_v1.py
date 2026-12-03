@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 import ai_coach
 import analytics_engine as ae
+import auth
 import database
 import garmin_client
 import main
@@ -43,8 +44,10 @@ class TestCoachMemoryV1(unittest.TestCase):
         database._DB_INITIALIZED = False
         database.init_db()
         ai_coach.invalidate_ai_cache()
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
 
     def tearDown(self):
+        main.app.dependency_overrides.pop(auth.require_authenticated_athlete, None)
         ai_coach.invalidate_ai_cache()
         database.LOCAL_DB_PATH = self._orig_db_path
         database._DB_INITIALIZED = self._orig_db_init

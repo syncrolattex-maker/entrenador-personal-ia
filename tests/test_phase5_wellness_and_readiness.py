@@ -21,9 +21,22 @@ class TestPhase5WellnessAndReadiness(unittest.TestCase):
         database._get_conn = lambda: sqlite3.connect(self.db_path)
         database._DB_INITIALIZED = False
         database.init_db()
+        self._auth_patch = patch.dict(
+            os.environ,
+            {
+                "AARONFIT_SESSION_SECRET": "test-phase5-wellness-secret",
+                "AARONFIT_AUTH_USERNAME": "aaron",
+                "AARONFIT_AUTH_PASSWORD": "test-phase5-pass",
+            },
+        )
+        self._auth_patch.start()
         self.client = TestClient(main.app)
+        login_res = self.client.post("/api/auth/login", json={"username": "aaron", "password": "test-phase5-pass"})
+        self.assertEqual(login_res.status_code, 200)
+        self.client.headers["X-CSRF-Token"] = login_res.json()["csrf_token"]
 
     def tearDown(self):
+        self._auth_patch.stop()
         database._get_conn = self._orig_get_conn
         database._DB_INITIALIZED = False
         self.tmp_dir.cleanup()

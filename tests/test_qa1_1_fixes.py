@@ -12,6 +12,27 @@ import main
 
 
 class TestQA11Fixes(unittest.TestCase):
+    def setUp(self):
+        self._auth_patch = patch.dict(
+            os.environ,
+            {
+                "AARONFIT_SESSION_SECRET": "test-qa11-secret",
+                "AARONFIT_AUTH_USERNAME": "aaron",
+                "AARONFIT_AUTH_PASSWORD": "test-qa11-pass",
+            },
+        )
+        self._auth_patch.start()
+
+    def tearDown(self):
+        self._auth_patch.stop()
+
+    def _authed_client(self):
+        client = TestClient(main.app)
+        res = client.post("/api/auth/login", json={"username": "aaron", "password": "test-qa11-pass"})
+        self.assertEqual(res.status_code, 200)
+        client.headers["X-CSRF-Token"] = res.json()["csrf_token"]
+        return client
+
     def test_p0_garmin_readonly_blocks_writes_and_reports_status(self):
         with patch.dict(os.environ, {"AARONFIT_GARMIN_READONLY": "1"}):
             self.assertTrue(garmin_client.is_garmin_readonly())
@@ -23,7 +44,7 @@ class TestQA11Fixes(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 garmin_client._api_call(adapter, "/workout-service/workout", method="POST", json_body={})
 
-            client = TestClient(main.app)
+            client = self._authed_client()
             r_send = client.post("/api/garmin/send-workout", json={"tipo_sesion": "Carrera"})
             self.assertEqual(r_send.status_code, 200)
             self.assertEqual(r_send.json().get("status"), "readonly_blocked")
@@ -42,7 +63,7 @@ class TestQA11Fixes(unittest.TestCase):
                 self.assertTrue(st["write_connected"])
 
     def test_p1_data_health_endpoint_sqlite_and_mocked_postgres(self):
-        client = TestClient(main.app)
+        client = self._authed_client()
         res = client.get("/api/data/health")
         self.assertEqual(res.status_code, 200)
         body = res.json()
@@ -136,7 +157,7 @@ class TestQA11Fixes(unittest.TestCase):
              patch.object(database, "get_personal_records", return_value=[]), \
              patch.object(database, "get_activities_paginated", return_value={"activities": [], "has_more": False}), \
              patch.object(database, "get_gear_list", return_value=[]):
-            client = TestClient(main.app)
+            client = self._authed_client()
             ov = client.get("/api/analytics/overview?days=90").json()["training_load"]["latest"]
             sum_curve = client.get("/api/analytics/summit").json()["fitness_curve"]
             dash = client.get("/api/dashboard/summary").json()["training_load"]["latest"]

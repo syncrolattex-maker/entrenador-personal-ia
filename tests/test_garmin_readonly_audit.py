@@ -57,12 +57,29 @@ class TestGarminReadOnlyAudit(unittest.TestCase):
         database.LOCAL_DB_PATH = Path(self._tmp.name) / "audit_readonly.db"
         database._DB_INITIALIZED = False
         database.init_db()
+        self._auth_patch = patch.dict(
+            os.environ,
+            {
+                "AARONFIT_SESSION_SECRET": "test-readonly-audit-secret",
+                "AARONFIT_AUTH_USERNAME": "aaron",
+                "AARONFIT_AUTH_PASSWORD": "test-readonly-pass",
+            },
+        )
+        self._auth_patch.start()
 
     def tearDown(self):
+        self._auth_patch.stop()
         database.LOCAL_DB_PATH = self._orig_db_path
         database._DB_INITIALIZED = self._orig_db_init
         database.DATABASE_URL = self._orig_pg_url
         self._tmp.cleanup()
+
+    def _authed_client(self):
+        client = TestClient(main.app)
+        res = client.post("/api/auth/login", json={"username": "aaron", "password": "test-readonly-pass"})
+        self.assertEqual(res.status_code, 200)
+        client.headers["X-CSRF-Token"] = res.json()["csrf_token"]
+        return client
 
     def test_api_call_blocks_all_write_methods_before_http(self):
         spy = _SpyClient()
@@ -82,7 +99,7 @@ class TestGarminReadOnlyAudit(unittest.TestCase):
 
     def test_sync_functions_and_routes_block_writes_with_zero_http_and_zero_db_mutation(self):
         spy = _SpyClient()
-        client = TestClient(main.app)
+        client = self._authed_client()
         workout_payload = {
             "local_session_id": "weekly:2026-12-03:Carrera",
             "tipo_sesion": "Carrera",
@@ -227,7 +244,7 @@ class TestGarminReadOnlyAudit(unittest.TestCase):
                 self.assertIn("date", wellness)
 
             # 4. GET /api/garmin/status & GET /api/plan-semanal
-            client = TestClient(main.app)
+            client = self._authed_client()
             with patch.object(garmin_client, "has_garmin_write_session", return_value=True), \
                  patch.object(garmin_client, "get_saved_personal_key", return_value=""), \
                  patch.object(garmin_client, "get_garmin_athlete_profile", return_value={"nombre": "Aarón"}):
@@ -243,7 +260,7 @@ class TestGarminReadOnlyAudit(unittest.TestCase):
                     self.assertFalse(plan_json["garmin_write_ready"])
 
     def test_manual_fit_export_endpoint_still_works_in_readonly_mode(self):
-        client = TestClient(main.app)
+        client = self._authed_client()
         workout_payload = {
             "tipo_sesion": "Carrera",
             "fecha": "2026-12-03",
@@ -362,6 +379,7 @@ const sandbox = {
     }
     return { ok: true, json: async () => ({}) };
   },
+  aaronfitAuthFetch: async (url, opts) => sandbox.fetch(url, opts),
 };
 sandbox.window.window = sandbox.window;
 vm.createContext(sandbox);
