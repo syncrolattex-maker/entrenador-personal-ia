@@ -710,7 +710,7 @@ function renderWorkout(workout) {
         <i data-lucide="play" style="width: 20px; height: 20px;"></i>
         Comenzar Sesión Guiada
       </button>
-      <button id="btn-send-garmin-fuerza" class="btn btn-ghost" style="border: 1px solid rgba(0, 174, 239, 0.4); color: #00AEEF; font-weight: 700;" onclick="sendWorkoutToGarminWatch()">
+      <button id="btn-send-garmin-fuerza" data-garmin-write-btn="true" class="btn btn-ghost" style="border: 1px solid rgba(0, 174, 239, 0.4); color: #00AEEF; font-weight: 700;${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendWorkoutToGarminWatch()">
         <i data-lucide="watch" style="width: 18px; height: 18px;"></i>
         ${workout.enviado_al_reloj ? '✅ Enviado a Garmin Connect' : '⌚ Enviar a Garmin Connect'}
       </button>
@@ -793,7 +793,7 @@ function renderWorkout(workout) {
         <i data-lucide="play" style="width: 18px; height: 18px;"></i>
         Comenzar Carrera (Runna)
       </button>
-      <button id="btn-send-garmin-carrera" class="btn btn-ghost" style="border-radius:9999px; font-weight: 700;" onclick="sendWorkoutToGarminWatch()">
+      <button id="btn-send-garmin-carrera" data-garmin-write-btn="true" class="btn btn-ghost" style="border-radius:9999px; font-weight: 700;${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendWorkoutToGarminWatch()">
         <i data-lucide="watch" style="width: 18px; height: 18px;"></i>
         ${workout.enviado_al_reloj ? '✅ Enviado a Garmin Connect' : '⌚ Enviar a Garmin Connect'}
       </button>
@@ -2180,7 +2180,7 @@ function toggleHomeWeekDay(idx) {
     ${!isRest ? `
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button type="button" class="btn btn-primary" style="padding:8px 14px; font-size:0.82rem;" onclick="startPlannedWorkout(${idx})">Ver desglose / Iniciar</button>
-        <button type="button" class="btn btn-ghost" style="padding:8px 12px; font-size:0.82rem;" onclick="sendPlannedDayToGarmin(${idx})">⌚ Enviar a Garmin</button>
+        <button type="button" data-garmin-write-btn="true" class="btn btn-ghost" style="padding:8px 12px; font-size:0.82rem;${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendPlannedDayToGarmin(${idx})">⌚ Enviar a Garmin</button>
       </div>
     ` : ""}
   `;
@@ -2375,11 +2375,10 @@ function renderTrainingTab(plan) {
 
   const isReadonlyMode = Boolean(plan.garmin_readonly || window._garminReadonlyMode);
   window._garminReadonlyMode = isReadonlyMode;
+  syncGarminReadonlyButtons();
   const syncWeekBtn = document.getElementById("btn-sync-week-garmin");
   if (syncWeekBtn) {
-    syncWeekBtn.disabled = isReadonlyMode;
-    syncWeekBtn.title = isReadonlyMode ? "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1)" : "";
-    syncWeekBtn.style.opacity = isReadonlyMode ? "0.55" : "";
+    applyGarminReadonlyButtonState(syncWeekBtn, isReadonlyMode);
   }
 
   const authNotice = isReadonlyMode
@@ -2519,11 +2518,11 @@ function renderTrainingTab(plan) {
             ${isCancelled ? `
               <button type="button" class="btn btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="toggleCancelPlannedDay('${d.fecha}', false)">Reactivar</button>
             ` : isTodayActive ? `
-              <button type="button" class="stride-plan-btn-dark" onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
+              <button type="button" data-garmin-write-btn="true" class="stride-plan-btn-dark" ${isReadonlyMode ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos" style="opacity:0.55; cursor:not-allowed;"' : ''} onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
               <button type="button" class="stride-plan-btn-white" onclick="startPlannedWorkout(${idx})">▶ Iniciar</button>
             ` : `
               <button type="button" class="stride-plan-btn-chip" onclick="startPlannedWorkout(${idx})">Ver</button>
-              <button type="button" class="stride-plan-btn-chip" onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
+              <button type="button" data-garmin-write-btn="true" class="stride-plan-btn-chip" ${isReadonlyMode ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos" style="opacity:0.55; cursor:not-allowed;"' : ''} onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
               ${!d.completado ? `<button type="button" class="stride-plan-btn-chip is-danger" onclick="toggleCancelPlannedDay('${d.fecha}', true)">Cancelar</button>` : ""}
             `}
           </div>
@@ -2736,7 +2735,7 @@ function startPlannedWorkout(dayIdx) {
         <button type="button" class="btn btn-primary stride-btn-dark" style="width:100%; padding:13px;" onclick="startGuidedFromPlannedDay(${dayIdx})">
           Comenzar Entrenamiento Guiado
         </button>
-        <button type="button" class="btn btn-ghost" style="width:100%; border-radius:9999px;" onclick="sendPlannedDayToGarmin(${dayIdx})">
+        <button type="button" data-garmin-write-btn="true" class="btn btn-ghost" style="width:100%; border-radius:9999px;${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendPlannedDayToGarmin(${dayIdx})">
           ⌚ Enviar a Garmin Connect
         </button>
       ` : ""}
@@ -2762,6 +2761,11 @@ async function toggleCancelPlannedDay(fecha, cancel = true) {
 }
 
 async function syncWeeklyPlanToGarmin() {
+  if (isGarminReadonlyActive()) {
+    showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
+    syncGarminReadonlyButtons();
+    return;
+  }
   const btn = document.getElementById("btn-sync-week-garmin");
   if (btn) {
     btn.disabled = true;
@@ -2787,13 +2791,46 @@ async function syncWeeklyPlanToGarmin() {
     showSuccessBanner("❌ Error conectando con Garmin Connect.");
   } finally {
     if (btn) {
-      btn.disabled = false;
       btn.textContent = "📅 Enviar semana a Garmin";
+      applyGarminReadonlyButtonState(btn);
     }
   }
 }
 
+async function exportWorkoutFitFile(workout, filename = "aaronfit_sesion.fit", successMessage = "") {
+  const fitRes = await fetch("/api/garmin/export-fit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(workout)
+  });
+  if (!fitRes.ok) return false;
+  const blob = await fitRes.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  if (successMessage) showSuccessBanner(successMessage);
+  return true;
+}
+
+async function exportPlannedDayFit(dayIdx) {
+  if (!_latestWeeklyPlan || !_latestWeeklyPlan.dias || !_latestWeeklyPlan.dias[dayIdx]) return false;
+  const d = _latestWeeklyPlan.dias[dayIdx];
+  const workout = _buildWorkoutFromPlannedDay(d);
+  const filename = `aaronfit_${(d.tipo || "sesion").toLowerCase()}_${d.fecha || "hoy"}.fit`;
+  return exportWorkoutFitFile(workout, filename, `Archivo .FIT generado para "${d.titulo}".`);
+}
+
 async function sendPlannedDayToGarmin(dayIdx) {
+  if (isGarminReadonlyActive()) {
+    showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
+    syncGarminReadonlyButtons();
+    return;
+  }
   if (!_latestWeeklyPlan || !_latestWeeklyPlan.dias || !_latestWeeklyPlan.dias[dayIdx]) return;
   const d = _latestWeeklyPlan.dias[dayIdx];
   const workout = _buildWorkoutFromPlannedDay(d);
@@ -2806,29 +2843,23 @@ async function sendPlannedDayToGarmin(dayIdx) {
     });
     if (sendRes.ok) {
       const sendData = await sendRes.json();
+      if (sendData.status === "readonly_blocked") {
+        window._garminReadonlyMode = true;
+        syncGarminReadonlyButtons();
+        showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
+        return;
+      }
       if (sendData.status === "sent") {
         showSuccessBanner(`⌚ ${sendData.message || `Sesión "${d.titulo}" enviada a tu reloj Garmin.`}`);
         return;
       }
     }
-    // Fallback to native .FIT download if OAuth watch-push is not active yet
-    const fitRes = await fetch("/api/garmin/export-fit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(workout)
-    });
-    if (fitRes.ok) {
-      const blob = await fitRes.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `aaronfit_${(d.tipo || "sesion").toLowerCase()}_${d.fecha || "hoy"}.fit`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showSuccessBanner(`Archivo .FIT generado para "${d.titulo}". Activa tu login Garmin en Perfil para envío directo sin cables.`);
-    }
+    // Fallback to native .FIT download only when OAuth watch-push is not active (never in read-only mode)
+    await exportWorkoutFitFile(
+      workout,
+      `aaronfit_${(d.tipo || "sesion").toLowerCase()}_${d.fecha || "hoy"}.fit`,
+      `Archivo .FIT generado para "${d.titulo}". Activa tu login Garmin en Perfil para envío directo sin cables.`
+    );
   } catch (e) {
     showSuccessBanner("No se pudo exportar la sesión a Garmin.");
   }
@@ -3487,6 +3518,38 @@ function closeExerciseVideoModal() {
 // ============================================================
 // GARMIN CONNECT DIRECT SYNC UI
 // ============================================================
+function isGarminReadonlyActive() {
+  return Boolean(
+    window._garminReadonlyMode ||
+    (_latestWeeklyPlan && _latestWeeklyPlan.garmin_readonly)
+  );
+}
+
+function applyGarminReadonlyButtonState(btn, isReadonly = isGarminReadonlyActive()) {
+  if (!btn) return;
+  btn.disabled = Boolean(isReadonly);
+  btn.setAttribute("aria-disabled", isReadonly ? "true" : "false");
+  btn.title = isReadonly ? "Garmin está en modo solo lectura. No se pueden enviar entrenamientos" : "";
+  btn.style.opacity = isReadonly ? "0.55" : "";
+  btn.style.cursor = isReadonly ? "not-allowed" : "";
+}
+
+function syncGarminReadonlyButtons() {
+  const isReadonly = isGarminReadonlyActive();
+  const seen = new Set();
+  const targets = [
+    document.getElementById("btn-sync-week-garmin"),
+    document.getElementById("btn-send-garmin-fuerza"),
+    document.getElementById("btn-send-garmin-carrera"),
+    ...document.querySelectorAll('[data-garmin-write-btn="true"]'),
+  ];
+  for (const btn of targets) {
+    if (!btn || seen.has(btn)) continue;
+    seen.add(btn);
+    applyGarminReadonlyButtonState(btn, isReadonly);
+  }
+}
+
 async function checkGarminStatus() {
   try {
     const res = await fetch("/api/garmin/status");
@@ -3502,6 +3565,8 @@ async function checkGarminStatus() {
 function updateGarminUI(connected, profile, writeConnected = false, readonly = false) {
   state.garminConnected = !!connected;
   const isReadonly = Boolean(readonly || window._garminReadonlyMode);
+  window._garminReadonlyMode = isReadonly;
+  syncGarminReadonlyButtons();
   const dashDisBanner = document.getElementById("wellness-dash-disconnected-banner");
   if (dashDisBanner) {
     dashDisBanner.style.display = connected ? "none" : "flex";
@@ -3693,6 +3758,11 @@ async function syncGarminNow() {
 }
 
 async function sendWorkoutToGarminWatch() {
+  if (isGarminReadonlyActive()) {
+    showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
+    syncGarminReadonlyButtons();
+    return;
+  }
   if (!state.currentWorkout) return;
   showLoading(true, "Enviando entrenamiento a Garmin Connect...");
   try {
