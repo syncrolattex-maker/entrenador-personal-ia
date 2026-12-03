@@ -3476,14 +3476,14 @@ async def api_summit_analytics():
     start_84 = today - timedelta(days=83)
     start_warmup = (today - timedelta(days=180)).isoformat()
 
-    # Read precomputed daily_summaries + lightweight activities projection (zero polylines/streams)
-    summaries = database.get_daily_summaries(date_from=start_warmup, date_to=today.isoformat())
+    # Read precomputed daily_summaries (full history for consistent EWMA CTL) + lightweight 90d activities
+    summaries = database.get_daily_summaries()
     recent_acts = database.get_activities_for_analytics(days=90)
     if not recent_acts and garmin_client.is_garmin_connected():
         fresh = garmin_client.get_garmin_history(limit=30)
         if fresh:
             database.upsert_activities(fresh)
-            summaries = database.get_daily_summaries(date_from=start_warmup, date_to=today.isoformat())
+            summaries = database.get_daily_summaries()
             recent_acts = database.get_activities_for_analytics(days=90)
 
     daily_load: dict = {}
