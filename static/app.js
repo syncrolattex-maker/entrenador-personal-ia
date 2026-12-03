@@ -2380,14 +2380,24 @@ function renderTrainingTab(plan) {
 
   const totalActiveDays = plan.dias.filter(d => d.tipo !== "Descanso" && !d.cancelado).length;
   const doneDaysCount = plan.dias.filter(d => d.completado && d.tipo !== "Descanso").length;
+  const wp = plan.week_progress || {};
+  const gObj = plan.goals || {};
+  const runDoneKm = Number(wp.run_km || 0);
+  const runGoalKm = Number(gObj.goal_run_km || plan.objetivo_km_carrera || 20);
+  const bikeDoneKm = Number(wp.bike_km || 0);
+  const bikeGoalKm = Number(gObj.goal_bike_km || 35);
+  const totDoneKm = Math.round((runDoneKm + bikeDoneKm) * 10) / 10;
+  const totGoalKm = Math.max(1, Math.round((runGoalKm + bikeGoalKm) * 10) / 10);
+  const overallPct = plan.weekly_compliance ? Math.min(100, Math.max(0, Number(plan.weekly_compliance.overall_pct || 0))) : Math.min(100, Math.round((totDoneKm / totGoalKm) * 100));
   const weekHeroHtml = `
-    <div class="stride-plan-week-hero">
-      <span class="stride-week-badge">${plan.semana_num || "S"}</span>
-      <div class="stride-week-meta">
-        <span class="stride-week-title">${planLabels[planType] || "BASE / MANTENIMIENTO"} · Esta semana</span>
-        <span class="stride-week-sub">${plan.semana_inicio || ""} – ${plan.semana_fin || ""} · ${doneDaysCount} de ${totalActiveDays} sesiones completadas</span>
+    <div class="stride-plan-week-summary">
+      <div class="stride-plan-week-summary-head">
+        <span class="tabular-num"><strong>${totDoneKm.toFixed(1)}</strong> de ${totGoalKm.toFixed(1)} km</span>
+        <span class="tabular-num">${doneDaysCount} de ${totalActiveDays} sesiones · ${overallPct}%</span>
       </div>
-      ${plan.weekly_compliance ? `<span class="pill-tag" style="background:rgba(255,255,255,0.12); color:#FFFFFF; border:none;">${plan.weekly_compliance.overall_pct}%</span>` : ""}
+      <div class="stride-plan-seg-bar">
+        <div class="stride-plan-seg-fill" style="width:${overallPct}%;"></div>
+      </div>
     </div>`;
 
   calEl.innerHTML = authNotice + weekHeroHtml + plan.dias.map((d, idx) => {
@@ -2456,8 +2466,16 @@ function renderTrainingTab(plan) {
       statusBadgeHtml = `<span class="stitch-status-badge is-pending">Pendiente</span>`;
     }
 
+    const isTodayActive = !!(d.es_hoy && !isCancelled);
+    const todayWaveHtml = isTodayActive
+      ? `<svg class="stride-plan-today-wave" viewBox="0 0 300 28" preserveAspectRatio="none" aria-hidden="true">
+           <defs><linearGradient id="stridePlanWaveGrad" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#FFA463"/><stop offset="50%" stop-color="#EE5A2B"/><stop offset="100%" stop-color="#C93218"/></linearGradient></defs>
+           <path d="M0 24 L26 24 C34 24 38 8 46 8 L88 8 C96 8 100 22 108 22 L126 22 C134 22 138 6 146 6 L192 6 C200 6 204 22 212 22 L234 22 C242 22 246 10 254 10 L274 10 C282 10 286 24 294 24 L300 24" fill="none" stroke="url(#stridePlanWaveGrad)" stroke-width="2.2" stroke-linecap="round"/>
+         </svg>`
+      : "";
+
     return `
-      <div class="training-day-card ${stateCardCls} ${d.es_hoy && !isCancelled ? "is-today" : ""}">
+      <div class="training-day-card ${stateCardCls} ${isTodayActive ? "is-today" : ""}">
         <div class="stride-day-row-main">
           <div class="stride-day-datecol">
             <span class="stride-day-abbr">${dayAbbr}</span>
@@ -2469,32 +2487,45 @@ function renderTrainingTab(plan) {
           <div class="training-day-info" style="${!isRest && !isCancelled ? "cursor:pointer;" : ""}" ${!isRest && !isCancelled ? `onclick="startPlannedWorkout(${idx})"` : ""}>
             <div class="training-day-head">
               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <span class="training-day-title" style="font-weight:600; font-size:15px; color:var(--on-surface);">${d.titulo}</span>
-                ${d.es_hoy && !isCancelled ? `<span class="pill-tag orange">HOY</span>` : ""}
-                <span class="pill-tag ${badgeCls}">${d.tipo}</span>
+                <span class="training-day-title">${d.titulo}</span>
+                ${!isTodayActive ? `<span class="pill-tag ${badgeCls}">${d.tipo}</span>` : ""}
                 ${d.opcional ? `<span class="pill-tag">OPCIONAL</span>` : ""}
               </div>
-              ${statusBadgeHtml}
+              ${isTodayActive && distInfo !== "Descanso" ? `<span class="stride-plan-today-dist tabular-num">${distInfo}</span>` : statusBadgeHtml}
             </div>
-            <div class="body-xs" style="margin-top:2px; color:var(--text-secondary);">${d.detalle}</div>
+            <div class="stride-plan-day-sub">${d.detalle}</div>
+            ${todayWaveHtml}
             ${realChipHtml}
-            ${breakdownPreview && !isCancelled && !isNotDone ? `<div class="body-xs" style="margin-top:6px; padding:6px 10px; background:#F5F5F4; border-radius:10px; color:var(--text-primary); font-weight:500;">${breakdownPreview}</div>` : ""}
+            ${breakdownPreview && !isCancelled && !isNotDone && !isTodayActive ? `<div class="stride-plan-breakdown">${breakdownPreview}</div>` : ""}
           </div>
         </div>
         ${hasActions ? `
           <div class="training-day-actions">
             ${isCancelled ? `
               <button type="button" class="btn btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="toggleCancelPlannedDay('${d.fecha}', false)">Reactivar</button>
+            ` : isTodayActive ? `
+              <button type="button" class="stride-plan-btn-dark" onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
+              <button type="button" class="stride-plan-btn-white" onclick="startPlannedWorkout(${idx})">▶ Iniciar</button>
             ` : `
-              <button type="button" class="btn btn-primary" style="padding:7px 13px; font-size:0.8rem;" onclick="startPlannedWorkout(${idx})">Ver / Iniciar</button>
-              <button type="button" class="btn btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
-              ${!d.completado ? `<button type="button" class="btn btn-ghost" style="padding:7px 10px; font-size:0.78rem; color:#B91C1C;" onclick="toggleCancelPlannedDay('${d.fecha}', true)">Cancelar</button>` : ""}
+              <button type="button" class="stride-plan-btn-chip" onclick="startPlannedWorkout(${idx})">Ver</button>
+              <button type="button" class="stride-plan-btn-chip" onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
+              ${!d.completado ? `<button type="button" class="stride-plan-btn-chip is-danger" onclick="toggleCancelPlannedDay('${d.fecha}', true)">Cancelar</button>` : ""}
             `}
           </div>
         ` : ""}
       </div>
     `;
   }).join("");
+}
+
+function switchTrainingSubView(mode, btnEl) {
+  const tab = document.getElementById("tab-training");
+  if (!tab) return;
+  tab.dataset.planView = mode === "full" ? "full" : "week";
+  tab.querySelectorAll(".stride-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-plan-view") === tab.dataset.planView);
+  });
+  if (btnEl) btnEl.classList.add("active");
 }
 
 function selectTrainingPlanType(planType, btnEl) {
@@ -2870,6 +2901,12 @@ function switchTab(tabId, updateUrl = true) {
           }
         })
         .catch(e => console.error("Error fetching real history on tab switch:", e));
+    }
+  } else if (tabId === "tab-history") {
+    if (_feedActivitiesCache && _feedActivitiesCache.length > 0) {
+      renderHistoryTab(_feedActivitiesCache);
+    } else {
+      loadActivitiesFeed();
     }
   }
 }
@@ -4575,6 +4612,7 @@ async function loadActivitiesFeed(limit = _feedPageSize, offset = 0, append = fa
       listEl.dataset.feedLoaded = "1";
       listEl.innerHTML = listHtml;
     }
+    renderHistoryTab(acts);
 
     // Render interactive Leaflet Voyager maps for activities with GPS polylines
     _feedMapInstances.forEach(m => { try { m.remove(); } catch (e) {} });
@@ -4584,11 +4622,13 @@ async function loadActivitiesFeed(limit = _feedPageSize, offset = 0, append = fa
         if (Array.isArray(a.polyline) && a.polyline.length > 2) {
           const mapEl = document.getElementById(`feed-minimap-${idx}`);
           if (!mapEl) return;
+          const mapRect = mapEl.getBoundingClientRect();
+          if (mapRect.width === 0 || mapRect.height === 0) return;
           if (mapEl._leaflet_id) {
             mapEl._leaflet_id = null;
             mapEl.innerHTML = "";
           }
-          const m = L.map(mapEl, { zoomControl: false, attributionControl: false, dragging: false, scrollWheelZoom: false });
+          const m = L.map(mapEl, { zoomControl: false, attributionControl: false, dragging: false, scrollWheelZoom: false, zoomAnimation: false, fadeAnimation: false });
           renderStravaLeafletRoute(m, a.polyline);
           _feedMapInstances.push(m);
         }
@@ -4596,6 +4636,165 @@ async function loadActivitiesFeed(limit = _feedPageSize, offset = 0, append = fa
     }
   } catch (e) {
     console.warn("Activities feed load error:", e);
+  }
+}
+
+let _historySportFilter = "Todo";
+let _historyMonthCursor = new Date();
+_historyMonthCursor.setDate(1);
+
+function setHistorySportFilter(sport, btnEl) {
+  _historySportFilter = sport || "Todo";
+  document.querySelectorAll("#history-sport-filters .stride-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-sport") === _historySportFilter);
+  });
+  if (btnEl) btnEl.classList.add("active");
+  renderHistoryTab(_feedActivitiesCache || []);
+}
+
+function shiftHistoryMonth(delta) {
+  _historyMonthCursor = new Date(_historyMonthCursor.getFullYear(), _historyMonthCursor.getMonth() + delta, 1);
+  renderHistoryTab(_feedActivitiesCache || []);
+}
+
+function renderHistoryTab(actsList) {
+  const calCard = document.getElementById("history-calendar-card");
+  const feedWrap = document.getElementById("history-tab-feed-wrap");
+  const deltaEl = document.getElementById("history-month-delta");
+  if (!calCard && !feedWrap) return;
+
+  const allActs = Array.isArray(actsList) ? actsList : [];
+  const filtered = _historySportFilter === "Todo"
+    ? allActs
+    : allActs.filter((a) => a.sport_type === _historySportFilter);
+
+  const year = _historyMonthCursor.getFullYear();
+  const month = _historyMonthCursor.getMonth();
+  const monthNames = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+  const monthPrefix = `${year}-${String(month + 1).padStart(2, "0")}`;
+  const monthActs = filtered.filter((a) => String(a.start_date || "").startsWith(monthPrefix));
+  const monthKm = monthActs.reduce((s, a) => s + Number(a.distance_km || 0), 0);
+
+  const daysByDate = {};
+  monthActs.forEach((a) => {
+    const key = String(a.start_date || "").slice(0, 10);
+    if (!daysByDate[key]) daysByDate[key] = [];
+    daysByDate[key].push(a);
+  });
+
+  const plannedByDate = {};
+  if (_latestWeeklyPlan && Array.isArray(_latestWeeklyPlan.dias)) {
+    _latestWeeklyPlan.dias.forEach((d) => {
+      if (d.fecha && d.tipo !== "Descanso" && !d.completado && !d.cancelado) {
+        plannedByDate[String(d.fecha).slice(0, 10)] = d;
+      }
+    });
+  }
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const firstDow = (new Date(year, month, 1).getDay() + 6) % 7;
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const dayCells = [];
+  for (let i = 0; i < firstDow; i++) {
+    dayCells.push(`<div class="stride-hcal-cell is-empty"></div>`);
+  }
+  for (let day = 1; day <= daysInMonth; day++) {
+    const iso = `${monthPrefix}-${String(day).padStart(2, "0")}`;
+    const dayActs = daysByDate[iso] || [];
+    const isToday = iso === todayIso;
+    const isPlanned = !dayActs.length && !!plannedByDate[iso];
+    const cls = [
+      "stride-hcal-day",
+      dayActs.length > 0 ? "is-done" : "",
+      isToday ? "is-today" : "",
+      isPlanned ? "is-planned" : ""
+    ].filter(Boolean).join(" ");
+    const clickAttr = dayActs.length > 0 ? `onclick="openActivityDetail('${dayActs[0].external_id}')"` : "";
+    dayCells.push(`<button type="button" class="${cls}" ${clickAttr} ${dayActs.length === 0 ? "disabled" : ""} aria-label="${iso}">${day}</button>`);
+  }
+
+  if (calCard) {
+    calCard.innerHTML = `
+      <div class="stride-hcal-top">
+        <div>
+          <span class="stride-plan-kicker">${monthNames[month].toUpperCase()} ${year}</span>
+          <div class="stride-hcal-total">
+            <strong class="tabular-num">${monthKm.toFixed(1)}</strong>
+            <span>km · ${monthActs.length} sesiones</span>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="stride-hcal-nav-btn" onclick="shiftHistoryMonth(-1)" aria-label="Mes anterior">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button type="button" class="stride-hcal-nav-btn" onclick="shiftHistoryMonth(1)" aria-label="Mes siguiente">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="stride-hcal-weekdays">
+        <span>L</span><span>M</span><span>X</span><span>J</span><span>V</span><span>S</span><span>D</span>
+      </div>
+      <div class="stride-hcal-grid">${dayCells.join("")}</div>
+      <div class="stride-hcal-legend">
+        <span><i class="dot-done"></i> Realizado</span>
+        <span><i class="dot-today"></i> Hoy</span>
+        <span><i class="dot-planned"></i> Planificado</span>
+        <span class="legend-muted">Sin círculo = descanso</span>
+      </div>
+    `;
+  }
+
+  if (deltaEl) {
+    deltaEl.textContent = `${filtered.length} actividades`;
+  }
+
+  if (feedWrap) {
+    if (filtered.length === 0) {
+      feedWrap.innerHTML = `
+        <div style="text-align:center; padding:28px 18px;">
+          <p style="font-weight:600; font-size:15px; color:#111111; margin:0 0 4px;">Sin actividades para este filtro</p>
+          <p style="font-size:13px; color:#6B6B6B; margin:0 0 12px;">Sincroniza Garmin Connect o cambia el filtro de deporte.</p>
+          <button type="button" class="btn btn-primary" onclick="syncGarminNow()">Sincronizar Garmin</button>
+        </div>
+      `;
+      return;
+    }
+
+    const rowsHtml = filtered.map((a) => {
+      const isFuerza = a.sport_type === "Fuerza";
+      const isBici = a.sport_type === "Ciclismo";
+      const strokeCol = isFuerza ? "#111111" : isBici ? "#0066B3" : "#EE5A2B";
+      const paceOrSpeed = isBici && a.duration_min > 0
+        ? `${((a.distance_km || 0) / (a.duration_min / 60)).toFixed(1)} km/h`
+        : (a.avg_pace_str || `${Math.round(a.duration_min || 0)} min`);
+      const distNum = a.distance_km ? `${Number(a.distance_km).toFixed(1)}` : `${Math.round(a.duration_min || 0)}`;
+      const distUnit = a.distance_km ? "km" : "min";
+      const elevTxt = a.elevation_gain ? `+${Math.round(a.elevation_gain)} m` : "";
+      const meta = [a.start_date, a.sport_type, paceOrSpeed, elevTxt].filter(Boolean).join(" · ");
+      const miniThumb = isFuerza
+        ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6.5 6.5 11 11"/><path d="m21 21-1-1"/><path d="m3 3 1 1"/><path d="m18 22 4-4"/><path d="m2 6 4-4"/></svg>`
+        : `<svg width="48" height="48" viewBox="0 0 48 48" fill="none"><path d="M0 14H48M16 0V48M32 0V48M0 34H48" stroke="#E2E2DF" stroke-width="1"/><path d="M11 32 L17 16 L29 14 L37 24 L31 35 L18 35 Z" stroke="${strokeCol}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+
+      return `
+        <button type="button" class="stride-up-next-item stride-history-row" onclick="openActivityDetail('${a.external_id}')">
+          <div class="stride-mini-route">${miniThumb}</div>
+          <div style="flex:1; min-width:0;">
+            <div style="font-weight:600; font-size:15px; line-height:1.3; color:#111111; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${a.name}</div>
+            <div style="font-weight:400; font-size:13px; line-height:1.3; color:#6B6B6B; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${meta}</div>
+          </div>
+          <div class="stride-history-dist tabular-num">
+            <strong>${distNum}</strong><span>${distUnit}</span>
+          </div>
+        </button>
+      `;
+    }).join("");
+
+    const loadMoreHtml = _feedHasMore
+      ? `<div style="padding:12px 14px; border-top:1px solid #ECECEA;"><button type="button" class="btn btn-ghost" style="width:100%; border-radius:999px;" onclick="loadMoreActivities()">Cargar más actividades</button></div>`
+      : "";
+
+    feedWrap.innerHTML = rowsHtml + loadMoreHtml;
   }
 }
 
@@ -5633,7 +5832,7 @@ function renderActivityDeepAnalysis(analysis, chartSeries) {
           <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="6" fill="var(--accent-orange)">
             <title>Serie #${r.rep_num || (i + 1)}: ${r.pace_str || "—"}${r.avg_hr ? ` · ${r.avg_hr} ppm` : ""}${dropTxt ? ` · Rec 60s: ${dropTxt} ppm` : ""}</title>
           </rect>
-          <text x="${(bx + barW / 2).toFixed(1)}" y="${Math.max(12, by - 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-primary)">${(r.pace_str || "").replace(" /km", "")}</text>
+          <text x="${(bx + barW / 2).toFixed(1)}" y="${Math.max(12, by - 5).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="var(--text-primary)" style="paint-order:stroke; stroke:#FFFFFF; stroke-width:3px; stroke-linejoin:round;">${(r.pace_str || "").replace(" /km", "")}</text>
           <text x="${(bx + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)">#${r.rep_num || (i + 1)}${dropTxt ? ` (${dropTxt})` : ""}</text>
         `;
       }).join("");

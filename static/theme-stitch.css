@@ -2674,6 +2674,605 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
   font-weight: 600;
 }
 
+/* ==========================================================================
+   FASE FIGMA 2 (2A–2E) — COHERENCIA VISUAL STRIDE EN PLAN, HISTORIAL,
+   ANÁLISIS, DETALLE DE ACTIVIDAD Y PERFIL
+   (Sin alterar #tab-dashboard / Inicio ni lógica de gráficos/backend)
+   ========================================================================== */
+
+/* --- Shell móvil unificado para todas las pantallas principales --- */
+@media (max-width: 1023px) {
+  body:has(#tab-training.active) .app-topbar,
+  body:has(#tab-history.active) .app-topbar,
+  body:has(#tab-metrics.active) .app-topbar,
+  body:has(#tab-profile.active) .app-topbar {
+    display: none !important;
+  }
+
+  body:has(#tab-training.active) .app-container,
+  body:has(#tab-history.active) .app-container,
+  body:has(#tab-metrics.active) .app-container,
+  body:has(#tab-profile.active) .app-container {
+    padding: 0 !important;
+  }
+
+  #tab-training.active,
+  #tab-history.active,
+  #tab-metrics.active,
+  #tab-profile.active {
+    padding: 18px 20px calc(108px + env(safe-area-inset-bottom, 0px)) 20px;
+  }
+
+  #tab-training.active::after,
+  #tab-history.active::after,
+  #tab-metrics.active::after,
+  #tab-profile.active::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 112px;
+    background: linear-gradient(180deg, rgba(245, 245, 244, 0) 0%, #F5F5F4 62%);
+    pointer-events: none;
+    z-index: 900;
+  }
+}
+
+/* --- Controles compartidos Stride (Segmented pill + Kickers) --- */
+.stride-segmented-pill {
+  display: inline-flex;
+  align-items: center;
+  background: #F0F0EE;
+  border-radius: 999px;
+  padding: 4px;
+  gap: 2px;
+}
+
+.stride-seg-btn {
+  border: none;
+  background: transparent;
+  color: #6B6B6B;
+  font-family: var(--font-family);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 7px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.stride-seg-btn.active {
+  background: #FFFFFF;
+  color: #111111;
+  font-weight: 600;
+  box-shadow: 0px 1px 3px rgba(17, 17, 17, 0.08);
+}
+
+.stride-plan-kicker {
+  font-family: var(--font-family);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6B6B6B;
+}
+
+/* ==========================================================================
+   FASE 2A — PLAN (06 · Week View · 90:2 + 07 · Full Plan · 89:2)
+   ========================================================================== */
+#tab-training .stride-plan-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+#tab-training .stride-icon-circle-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid #E8E8E6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #111111;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+#tab-training .stride-plan-header {
+  margin-bottom: 14px;
+}
+
+#tab-training .stride-plan-title {
+  font-size: 26px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  color: #111111;
+  margin: 2px 0 4px;
+}
+
+#tab-training .glass-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+}
+
+#tab-training .stride-plan-actions-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#tab-training .stride-plan-week-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 8px;
+}
+
+#tab-training .stride-plan-week-summary-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  color: #6B6B6B;
+}
+
+#tab-training .stride-plan-week-summary-head strong {
+  color: #111111;
+  font-weight: 600;
+}
+
+#tab-training .stride-plan-seg-bar {
+  width: 100%;
+  height: 6px;
+  background: #F0F0EE;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+#tab-training .stride-plan-seg-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #111111 0%, #EE5A2B 100%);
+  border-radius: 4px;
+}
+
+/* Timeline vertical L–D */
+#tab-training .training-weekly-calendar {
+  gap: 10px;
+}
+
+#tab-training .training-day-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 20px;
+  padding: 12px 14px;
+  box-shadow: none;
+}
+
+#tab-training .training-day-card.is-today {
+  background:
+    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
+    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
+    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
+  border: none;
+  border-radius: 24px;
+  padding: 16px;
+  color: #FFFFFF;
+  box-shadow: 0px 16px 32px rgba(17, 17, 17, 0.16);
+}
+
+#tab-training .training-day-card.is-today .stride-day-abbr,
+#tab-training .training-day-card.is-today .stride-day-num-col,
+#tab-training .training-day-card.is-today .training-day-title {
+  color: #FFFFFF;
+}
+
+#tab-training .training-day-card.is-today .stride-plan-day-sub {
+  color: #A3A3A3;
+}
+
+#tab-training .training-day-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #111111;
+}
+
+#tab-training .stride-plan-day-sub {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: #6B6B6B;
+  margin-top: 2px;
+}
+
+#tab-training .stride-plan-today-dist {
+  font-size: 15px;
+  font-weight: 600;
+  color: #FFFFFF;
+  white-space: nowrap;
+}
+
+#tab-training .stride-plan-today-wave {
+  width: 100%;
+  height: 28px;
+  margin-top: 10px;
+  display: block;
+}
+
+#tab-training .stride-plan-breakdown {
+  margin-top: 6px;
+  padding: 6px 10px;
+  background: #F5F5F4;
+  border-radius: 10px;
+  font-size: 12px;
+  color: #333333;
+}
+
+#tab-training .training-day-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+#tab-training .stride-plan-btn-dark {
+  flex: 1;
+  min-width: 110px;
+  height: 40px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#tab-training .stride-plan-btn-white {
+  flex: 1;
+  min-width: 110px;
+  height: 40px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: none;
+  color: #111111;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#tab-training .stride-plan-btn-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #F5F5F4;
+  border: 1px solid #ECECEA;
+  color: #111111;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#tab-training .stride-plan-btn-chip.is-danger {
+  color: #BA1A1A;
+  background: #FEF2F2;
+  border-color: #FECACA;
+}
+
+#tab-training .stride-progress-hero {
+  background:
+    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
+    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
+    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
+  border-radius: 28px;
+}
+
+/* En móvil, el toggle Semana / Plan completo alterna bloques limpiamente */
+@media (max-width: 1023px) {
+  #tab-training[data-plan-view="full"] #training-calendar-card {
+    display: none;
+  }
+  #tab-training:not([data-plan-view="full"]) .training-top-grid {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   FASE 2B — HISTORIAL (16 · Run History · 100:2)
+   ========================================================================== */
+#tab-history .stride-history-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+#tab-history .stride-history-title {
+  font-size: 26px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  color: #111111;
+  margin: 2px 0 0;
+}
+
+#tab-history .stride-white-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+#tab-history .stride-history-cal-card {
+  padding: 18px;
+}
+
+#tab-history .stride-hcal-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+#tab-history .stride-hcal-total {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+#tab-history .stride-hcal-total strong {
+  font-size: 32px;
+  font-weight: 400;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  color: #111111;
+}
+
+#tab-history .stride-hcal-total span {
+  font-size: 13px;
+  color: #6B6B6B;
+}
+
+#tab-history .stride-hcal-nav-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid #E8E8E6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #111111;
+  cursor: pointer;
+}
+
+#tab-history .stride-hcal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: #9A9A9A;
+  margin-bottom: 8px;
+}
+
+#tab-history .stride-hcal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 6px 0;
+  justify-items: center;
+}
+
+#tab-history .stride-hcal-day {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  font-family: var(--font-family);
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #9A9A9A;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#tab-history .stride-hcal-day.is-done {
+  background: #111111;
+  color: #FFFFFF;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#tab-history .stride-hcal-day.is-today {
+  background: #EE5A2B;
+  color: #FFFFFF;
+  font-weight: 600;
+  box-shadow: 0 0 0 4px #FBE6DE;
+}
+
+#tab-history .stride-hcal-day.is-planned {
+  border: 1.5px dashed #C9C9C6;
+  color: #6B6B6B;
+}
+
+#tab-history .stride-hcal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #ECECEA;
+  font-size: 12px;
+  color: #6B6B6B;
+}
+
+#tab-history .stride-hcal-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#tab-history .stride-hcal-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+#tab-history .stride-hcal-legend .dot-done { background: #111111; }
+#tab-history .stride-hcal-legend .dot-today { background: #EE5A2B; }
+#tab-history .stride-hcal-legend .dot-planned { border: 1.5px dashed #9A9A9A; }
+#tab-history .stride-hcal-legend .legend-muted { margin-left: auto; color: #9A9A9A; font-size: 11px; }
+
+#tab-history .stride-history-dist {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  flex-shrink: 0;
+  color: #111111;
+}
+
+#tab-history .stride-history-dist strong {
+  font-size: 17px;
+  font-weight: 500;
+}
+
+#tab-history .stride-history-dist span {
+  font-size: 12px;
+  color: #6B6B6B;
+}
+
+/* ==========================================================================
+   FASE 2C — ANÁLISIS Y PROGRESO (15 · Progress · 119:2 + 05 · Readiness)
+   ========================================================================== */
+#tab-metrics .greeting-title {
+  font-size: 26px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  color: #111111;
+}
+
+#tab-metrics .stride-exp-dark-card {
+  background:
+    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
+    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
+    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
+  border-radius: 28px;
+  box-shadow: 0px 16px 32px rgba(17, 17, 17, 0.14);
+}
+
+#tab-metrics .glass-card,
+#tab-metrics .stride-exp-light-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+}
+
+#tab-metrics .stride-period-pills {
+  background: #F0F0EE;
+  padding: 4px;
+  border-radius: 999px;
+}
+
+#tab-metrics .stride-period-pill {
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #6B6B6B;
+}
+
+#tab-metrics .stride-period-pill.active {
+  background: #FFFFFF;
+  color: #111111;
+  font-weight: 600;
+  box-shadow: 0px 1px 3px rgba(17, 17, 17, 0.08);
+}
+
+/* ==========================================================================
+   FASE 2D — DETALLE DE ACTIVIDAD (12 · Run Summary · 118:2)
+   ========================================================================== */
+#activity-detail-modal {
+  background: #F5F5F4;
+}
+
+#activity-detail-modal .glass-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+}
+
+#activity-detail-modal .detail-close-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  border: 1px solid #E8E8E6;
+}
+
+#activity-detail-modal .rpe-btn {
+  border-radius: 999px;
+  border: 1px solid #ECECEA;
+  background: #FFFFFF;
+  color: #111111;
+  font-weight: 500;
+}
+
+#activity-detail-modal .rpe-btn.active {
+  background: #111111;
+  border-color: #111111;
+  color: #FFFFFF;
+}
+
+/* ==========================================================================
+   FASE 2E — PERFIL (17 · Profile · 127:2)
+   ========================================================================== */
+#tab-profile .glass-card {
+  background: #FFFFFF;
+  border: 1px solid #ECECEA;
+  border-radius: 24px;
+  box-shadow: none;
+}
+
+#tab-profile .avatar-img-circle {
+  width: 80px;
+  height: 80px;
+  background: #111111;
+  color: #FFFFFF;
+  box-shadow: 0 0 0 3px #F5F5F4, 0 0 0 5px #EE5A2B;
+}
+
+#tab-profile #profile-runner-stats-card.stride-exp-dark-card {
+  background:
+    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
+    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
+    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
+  border-radius: 28px;
+  box-shadow: 0px 16px 32px rgba(17, 17, 17, 0.14);
+}
+
+
 
 
 
