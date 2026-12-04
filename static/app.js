@@ -8539,6 +8539,17 @@ function renderAdaptiveCoachPanel() {
   const detectedChanges = Array.isArray(explainability.detected_changes) && explainability.detected_changes.length
     ? explainability.detected_changes
     : (prop && Array.isArray(prop.reasons) ? prop.reasons : []);
+  const coherence = (coachStatus.coherence && typeof coachStatus.coherence === "object")
+    ? coachStatus.coherence
+    : null;
+  const evol = (coherence && coherence.latest_vs_previous && typeof coherence.latest_vs_previous === "object")
+    ? coherence.latest_vs_previous
+    : null;
+  const evolText = evol
+    ? (evol.changed
+        ? `Cambio respecto al análisis anterior: ${_formatAdaptiveAction(evol.previous_action)} → ${_formatAdaptiveAction(evol.latest_action)}`
+        : `Estable respecto al análisis anterior (${_formatAdaptiveAction(evol.latest_action)})`)
+    : "";
 
   const blockA = `
     <div class="adaptive-subcard">
@@ -8551,6 +8562,7 @@ function renderAdaptiveCoachPanel() {
         <div class="coach-meta-cell"><span>Disponibilidad de datos</span>${_escHtml(dataQuality)}</div>
       </div>
       <div class="body-xs" style="color:rgba(255,255,255,0.72);">${_escHtml(effText)} · ${_escHtml(wellText)}</div>
+      ${evolText ? `<div class="body-xs" style="color:rgba(255,255,255,0.78); margin-top:4px;"><strong>Evolución:</strong> ${_escHtml(evolText)}</div>` : ""}
       ${detectedChanges.length ? `<div class="body-xs" style="color:rgba(255,255,255,0.85); margin-top:6px;"><strong>Cambios y motivo detectado:</strong> ${_escHtml(detectedChanges.join(" "))}</div>` : ""}
     </div>
   `;
@@ -8584,6 +8596,7 @@ function renderAdaptiveCoachPanel() {
         <div class="body-xs" style="color:#FFB088;">
           <strong>Regla activada:</strong> <code>${_escHtml(prop.triggered_rule_id || "—")}</code> · <strong>Confianza:</strong> ${_escHtml(prop.confidence_level || "—")}
         </div>
+        ${explainability.conflict_resolution ? `<div class="body-xs" style="color:rgba(255,255,255,0.78);"><strong>Jerarquía aplicada:</strong> ${_escHtml(explainability.conflict_resolution)}</div>` : ""}
         ${evs.length ? `<div class="body-xs" style="color:rgba(255,255,255,0.85);"><strong>Datos que justifican la decisión:</strong><ul class="stride-ai-list">${evs.map(e => `<li>${_escHtml(e)}</li>`).join("")}</ul></div>` : `<div class="body-xs" style="color:rgba(255,255,255,0.7);">Sin evidencias suficientes registradas.</div>`}
         ${lims.length ? `<div class="body-xs" style="color:#FDE68A;"><strong>Limitaciones de la evaluación:</strong><ul class="stride-ai-list">${lims.map(l => `<li>${_escHtml(l)}</li>`).join("")}</ul></div>` : ""}
       </div>

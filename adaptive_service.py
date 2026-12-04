@@ -719,6 +719,9 @@ def get_autonomous_coach_status(
     detected_changes: List[str] = []
     data_used: List[str] = []
     rules_involved: List[str] = []
+    discarded_rules: List[Dict[str, str]] = []
+    conflict_resolution: Optional[str] = None
+    sport_load_summary: Optional[Dict[str, Any]] = None
     confidence: Optional[str] = None
     decision_action: Optional[str] = None
     why_decision: Optional[str] = None
@@ -726,6 +729,11 @@ def get_autonomous_coach_status(
     if latest_prop:
         if latest_prop.get("triggered_rule_id"):
             rules_involved.append(str(latest_prop["triggered_rule_id"]))
+        dec_obj = latest_prop.get("decision") if isinstance(latest_prop.get("decision"), dict) else {}
+        if isinstance(dec_obj.get("discarded_rules"), list):
+            discarded_rules = list(dec_obj["discarded_rules"])
+        conflict_resolution = dec_obj.get("conflict_resolution")
+        sport_load_summary = dec_obj.get("sport_load_summary") if isinstance(dec_obj.get("sport_load_summary"), dict) else None
         confidence = latest_prop.get("confidence_level")
         decision_action = latest_prop.get("allowed_action")
         for r in (latest_prop.get("reasons") or []):
@@ -739,6 +747,8 @@ def get_autonomous_coach_status(
             why_decision = exp.get("decision_explanation") or exp.get("summary")
         elif detected_changes:
             why_decision = detected_changes[0]
+
+    coherence = evaluate_coach_coherence(athlete_id=aid, limit=12)
 
     return {
         "week_start": w_start,
@@ -757,10 +767,96 @@ def get_autonomous_coach_status(
             "data_used": data_used,
             "period_analyzed": f"Semana {w_start} + ventana móvil 6 semanas",
             "rules_involved": rules_involved,
+            "discarded_rules": discarded_rules,
+            "conflict_resolution": conflict_resolution,
+            "sport_load_summary": sport_load_summary,
             "decision": decision_action,
             "why": why_decision,
             "confidence": confidence,
         },
+        "coherence": coherence,
+    }
+
+
+def evaluate_coach_coherence(
+    athlete_id: str = "aaron",
+    *,
+    limit: int = 12,
+) -> Dict[str, Any]:
+    """
+    Pure read-only quality evaluator across recent Coach proposals (Phase 6.8).
+    Detects:
+    - Unjustified recommendation flips (e.g. increase <-> reduce without data change or rapid reversal)
+    - Repeated identical recommendations
+    - Excessive progression frequency
+    - Excessive deload frequency
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    rows = adaptive_history.list_adaptive_proposals(athlete_id=aid, limit=max(2, min(50, int(limit))))
+    alerts: List[Dict[str, str]] = []
+
+    if len(rows) >= 2:
+        seen_hashes: Dict[tuple, int] = {}
+        inc_count = 0
+        deload_count = 0
+        for r in rows:
+            act = str(r.get("allowed_action") or (r.get("decision") or {}).get("allowed_action") or "")
+            if act == "INCREASE_VOLUME_MODERATE":
+                inc_count += 1
+            elif act in ("REDUCE_VOLUME", "RECOMMEND_REST"):
+                deload_count += 1
+            sig = (str(r.get("triggered_rule_id") or ""), act, str(r.get("source_data_hash") or ""))
+            seen_hashes[sig] = seen_hashes.get(sig, 0) + 1
+
+        if any(c >= 2 for c in seen_hashes.values()):
+            alerts.append({
+                "code": "repeated_recommendation",
+                "message": "Se detectaron propuestas repetidas con idéntico hash de datos y regla.",
+            })
+        if inc_count >= 3:
+            alerts.append({
+                "code": "frequent_progressions",
+                "message": f"Alta frecuencia de progresiones ({inc_count} en las últimas {len(rows)} evaluaciones).",
+            })
+        if deload_count >= 3:
+            alerts.append({
+                "code": "frequent_deloads",
+                "message": f"Múltiples descargas recientes ({deload_count} en las últimas {len(rows)} evaluaciones).",
+            })
+
+        for i in range(len(rows) - 1):
+            curr = rows[i]
+            prev = rows[i + 1]
+            c_act = str(curr.get("allowed_action") or (curr.get("decision") or {}).get("allowed_action") or "")
+            p_act = str(prev.get("allowed_action") or (prev.get("decision") or {}).get("allowed_action") or "")
+            opposite = (
+                (c_act == "INCREASE_VOLUME_MODERATE" and p_act in ("REDUCE_VOLUME", "SWAP_HARD_TO_EASY", "RECOMMEND_REST"))
+                or (p_act == "INCREASE_VOLUME_MODERATE" and c_act in ("REDUCE_VOLUME", "SWAP_HARD_TO_EASY", "RECOMMEND_REST"))
+            )
+            if opposite and curr.get("source_data_hash") == prev.get("source_data_hash"):
+                alerts.append({
+                    "code": "unjustified_flip",
+                    "message": f"Cambio de dirección ({p_act} -> {c_act}) sin variación en source_data_hash.",
+                })
+                break
+
+    latest_vs_prev = None
+    if len(rows) >= 2:
+        l_act = str(rows[0].get("allowed_action") or (rows[0].get("decision") or {}).get("allowed_action") or "")
+        p_act = str(rows[1].get("allowed_action") or (rows[1].get("decision") or {}).get("allowed_action") or "")
+        latest_vs_prev = {
+            "latest_action": l_act,
+            "latest_rule": rows[0].get("triggered_rule_id"),
+            "previous_action": p_act,
+            "previous_rule": rows[1].get("triggered_rule_id"),
+            "changed": (l_act != p_act or rows[0].get("triggered_rule_id") != rows[1].get("triggered_rule_id")),
+        }
+
+    return {
+        "status": "warning" if alerts else "ok",
+        "proposals_analyzed": len(rows),
+        "alerts": alerts,
+        "latest_vs_previous": latest_vs_prev,
     }
 
 

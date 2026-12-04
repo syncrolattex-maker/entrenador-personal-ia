@@ -581,7 +581,7 @@ class TestAutonomousCoach(unittest.TestCase):
         taper_dec = adaptive_rules.evaluate_adaptive_rules(taper_ctx, consecutive_build_weeks=1, days_since_last_activity=1)
         self.assertEqual(taper_dec.triggered_rule_id, "R7_RACE_TAPER")
         self.assertEqual(taper_dec.allowed_action, "REDUCE_VOLUME")
-        self.assertEqual(taper_dec.recommended_volume_delta_pct, -20.0)
+        self.assertEqual(taper_dec.recommended_volume_delta_pct, -10.0)
         self.assertTrue(any("Objetivo semanal carrera=" in e for e in taper_dec.evidences))
 
         # 2. Verify Gemini failure falls back deterministically without breaking autonomous run

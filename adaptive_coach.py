@@ -138,6 +138,13 @@ def _interpret_evidences(
         parts.append("Las señales de carga y recuperación apuntan a fatiga acumulada o necesidad de reducir exigencia.")
     elif rule_id == "R0_DATA_GATE":
         parts.append("La calidad de carga o actividad registrada es insuficiente para concluir tendencias fiables.")
+    elif rule_id == "R7_RACE_TAPER":
+        parts.append("La proximidad de la competición objetivo activa una fase de afinamiento o recuperación post-prueba ajustada a distancia y balance TSB.")
+    elif rule_id == "R5_CONTROLLED_PROGRESSION":
+        parts.append("La decisión evalúa asimilación de carga, continuidad, bienestar y alineación con los objetivos semanales antes de autorizar cualquier incremento.")
+
+    if decision.get("conflict_resolution"):
+        parts.append(str(decision["conflict_resolution"]))
 
     if sq:
         unavailable = [k for k in ("sleep", "hrv", "wellness", "threshold_pace") if sq.get(k) == "unavailable"]
