@@ -4125,6 +4125,14 @@ def _trigger_autonomous_coach_safe(
         print(f"[AutonomousCoach] Error no bloqueante ({trigger_source}): {exc}")
 
 
+def _get_coach_eval_interval_hours() -> int:
+    try:
+        raw = os.getenv("AARONFIT_COACH_EVAL_INTERVAL_HOURS", "24").strip()
+        return max(1, min(168, int(raw or 24)))
+    except Exception:
+        return 24
+
+
 @app.get("/api/coach/adaptive/active")
 async def api_adaptive_active(
     week_start: Optional[str] = None,
@@ -4142,6 +4150,11 @@ async def api_adaptive_active(
         w_start = _validate_iso_date_str(week_start, "week_start")
 
     active = adaptive_service.get_active_recommendation(athlete_id=resolved_id, week_start=w_start)
+    coach_status = adaptive_service.get_autonomous_coach_status(
+        athlete_id=resolved_id,
+        week_start=w_start,
+        eval_interval_hours=_get_coach_eval_interval_hours(),
+    )
 
     history_items = []
     if include_history:
@@ -4153,8 +4166,36 @@ async def api_adaptive_active(
         "status": "ok",
         "week_start": w_start,
         "active_recommendation": _summarize_proposal_for_api(active) if active else None,
+        "coach_status": coach_status,
         "history": history_items,
     }
+
+
+@app.api_route("/api/coach/adaptive/autonomous/cron", methods=["GET", "POST"])
+async def api_adaptive_autonomous_cron(request: Request):
+    import hmac
+    cron_secret = os.getenv("CRON_SECRET", "").strip()
+    if not cron_secret:
+        raise HTTPException(status_code=503, detail="Cron autónomo no configurado.")
+
+    auth_header = (request.headers.get("authorization") or "").strip()
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if not token or not hmac.compare_digest(token, cron_secret):
+        raise HTTPException(status_code=401, detail="No autorizado para ejecutar el cron autónomo.")
+
+    cron_enabled = os.getenv("AARONFIT_COACH_CRON_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+    if not cron_enabled:
+        return {
+            "status": "disabled",
+            "reason": "AARONFIT_COACH_CRON_ENABLED!=1",
+            "eval_interval_hours": _get_coach_eval_interval_hours(),
+        }
+
+    return adaptive_service.run_scheduled_autonomous_check(
+        athlete_id="aaron",
+        eval_interval_hours=_get_coach_eval_interval_hours(),
+        use_gemini=True,
+    )
 
 
 _AUTONOMOUS_TRIGGER_RL_MEM: dict = {}

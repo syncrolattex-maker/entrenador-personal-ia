@@ -8522,18 +8522,36 @@ function renderAdaptiveCoachPanel() {
   const wellText = well
     ? `Sueño ${well.sleep_hours ?? "null"}h · RHR ${well.resting_hr ?? "null"} · HRV ${well.hrv_ms ?? "null"}`
     : "Sin datos de bienestar recientes";
-  const lastEvalText = prop ? (prop.updated_at || prop.created_at || "Reciente") : "Sin evaluación activa esta semana";
+  const coachStatus = (activeData && activeData.coach_status && typeof activeData.coach_status === "object")
+    ? activeData.coach_status
+    : {};
+  const lastAnalysis = (coachStatus.last_analysis && typeof coachStatus.last_analysis === "object")
+    ? coachStatus.last_analysis
+    : {};
+  const explainability = (coachStatus.explainability && typeof coachStatus.explainability === "object")
+    ? coachStatus.explainability
+    : {};
+  const lastEvalRaw = lastAnalysis.timestamp || (prop ? (prop.updated_at || prop.created_at) : null);
+  const lastEvalText = lastEvalRaw
+    ? `${lastEvalRaw}${lastAnalysis.trigger_source ? ` (${lastAnalysis.trigger_source})` : ""}`
+    : "Pendiente de análisis inicial";
+  const nextEvalText = coachStatus.next_evaluation_at || "Tras nueva sincronización o revisión diaria";
+  const detectedChanges = Array.isArray(explainability.detected_changes) && explainability.detected_changes.length
+    ? explainability.detected_changes
+    : (prop && Array.isArray(prop.reasons) ? prop.reasons : []);
 
   const blockA = `
     <div class="adaptive-subcard">
       <div class="stride-ai-section-title">A. Estado actual</div>
       <div class="coach-meta-grid tabular-num">
         <div class="coach-meta-cell"><span>Semana analizada</span>${_escHtml(activeData.week_start || "--")}</div>
-        <div class="coach-meta-cell"><span>Última evaluación</span>${_escHtml(lastEvalText)}</div>
-        <div class="coach-meta-cell"><span>Recomendación activa</span>${activeProp ? `Sí (${_escHtml(_formatAdaptiveStatus(activeProp.status))})` : (prop ? "No (abstención registrada)" : "No")}</div>
+        <div class="coach-meta-cell"><span>Último análisis</span>${_escHtml(lastEvalText)}</div>
+        <div class="coach-meta-cell"><span>Próxima evaluación</span>${_escHtml(nextEvalText)}</div>
+        <div class="coach-meta-cell"><span>Recomendación vigente</span>${activeProp ? `Sí (${_escHtml(_formatAdaptiveStatus(activeProp.status))})` : (prop ? "No (abstención registrada)" : "Sin cambios necesarios")}</div>
         <div class="coach-meta-cell"><span>Disponibilidad de datos</span>${_escHtml(dataQuality)}</div>
       </div>
       <div class="body-xs" style="color:rgba(255,255,255,0.72);">${_escHtml(effText)} · ${_escHtml(wellText)}</div>
+      ${detectedChanges.length ? `<div class="body-xs" style="color:rgba(255,255,255,0.85); margin-top:6px;"><strong>Cambios y motivo detectado:</strong> ${_escHtml(detectedChanges.join(" "))}</div>` : ""}
     </div>
   `;
 

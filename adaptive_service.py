@@ -673,3 +673,122 @@ def maybe_run_autonomous_coach(
             "trigger_source": source,
             "week_start": w_start,
         }
+
+
+def get_autonomous_coach_status(
+    athlete_id: str = "aaron",
+    week_start: Optional[str] = None,
+    *,
+    eval_interval_hours: int = 24,
+) -> Dict[str, Any]:
+    """
+    Pure read-only summary of the autonomous Coach state for explainability & UI:
+    - Last analysis run (`last_analysis`)
+    - Next scheduled evaluation (`next_evaluation_at`)
+    - Detected changes, data used, period analyzed, rules involved, confidence
+    Never executes evaluations, never mutates DB, and never calls Gemini or Garmin.
+    """
+    from datetime import timezone
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    today = date.today()
+    w_start = str(week_start or (today - timedelta(days=today.weekday())).isoformat())[:10]
+    interval_h = max(1, min(168, int(eval_interval_hours or 24)))
+
+    runs = adaptive_history.list_autonomous_runs(athlete_id=aid, limit=5)
+    last_run = runs[0] if runs else None
+
+    proposals = adaptive_history.list_adaptive_proposals(athlete_id=aid, week_start=w_start, limit=5)
+    latest_prop = proposals[0] if proposals else None
+
+    last_analysis_ts: Optional[str] = None
+    if last_run:
+        last_analysis_ts = str(last_run.get("updated_at") or last_run.get("created_at") or "") or None
+    elif latest_prop:
+        last_analysis_ts = str(latest_prop.get("updated_at") or latest_prop.get("created_at") or "") or None
+
+    next_eval_iso: Optional[str] = None
+    if last_analysis_ts:
+        try:
+            dt = datetime.fromisoformat(last_analysis_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            next_eval_iso = (dt + timedelta(hours=interval_h)).isoformat()
+        except Exception:
+            next_eval_iso = None
+
+    detected_changes: List[str] = []
+    data_used: List[str] = []
+    rules_involved: List[str] = []
+    confidence: Optional[str] = None
+    decision_action: Optional[str] = None
+    why_decision: Optional[str] = None
+
+    if latest_prop:
+        if latest_prop.get("triggered_rule_id"):
+            rules_involved.append(str(latest_prop["triggered_rule_id"]))
+        confidence = latest_prop.get("confidence_level")
+        decision_action = latest_prop.get("allowed_action")
+        for r in (latest_prop.get("reasons") or []):
+            if r and str(r) not in detected_changes:
+                detected_changes.append(str(r))
+        for ev in (latest_prop.get("evidences") or []):
+            if ev and str(ev) not in data_used:
+                data_used.append(str(ev))
+        exp = latest_prop.get("explanation") if isinstance(latest_prop.get("explanation"), dict) else None
+        if exp:
+            why_decision = exp.get("decision_explanation") or exp.get("summary")
+        elif detected_changes:
+            why_decision = detected_changes[0]
+
+    return {
+        "week_start": w_start,
+        "period_analyzed": f"Semana {w_start} + ventana móvil 6 semanas",
+        "eval_interval_hours": interval_h,
+        "last_analysis": {
+            "run_uuid": last_run.get("run_uuid") if last_run else None,
+            "status": last_run.get("status") if last_run else ("evaluated" if latest_prop else "never_evaluated"),
+            "trigger_source": last_run.get("trigger_source") if last_run else None,
+            "reason": last_run.get("reason") if last_run else None,
+            "timestamp": last_analysis_ts,
+        },
+        "next_evaluation_at": next_eval_iso,
+        "explainability": {
+            "detected_changes": detected_changes,
+            "data_used": data_used,
+            "period_analyzed": f"Semana {w_start} + ventana móvil 6 semanas",
+            "rules_involved": rules_involved,
+            "decision": decision_action,
+            "why": why_decision,
+            "confidence": confidence,
+        },
+    }
+
+
+def run_scheduled_autonomous_check(
+    athlete_id: str = "aaron",
+    *,
+    eval_interval_hours: int = 24,
+    stale_lock_seconds: int = 180,
+    use_gemini: bool = True,
+    ref_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Periodic evaluation entry point (designed for Vercel Cron / scheduled execution):
+    1. Recovers any stale 'running' locks older than `stale_lock_seconds`.
+    2. Executes `maybe_run_autonomous_coach("scheduled_cron", ...)` which is
+       hash-idempotent across instances and skips Gemini when nothing changed.
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    recovered = adaptive_history.recover_stale_autonomous_runs(stale_after_seconds=stale_lock_seconds)
+    run_res = maybe_run_autonomous_coach(
+        "scheduled_cron",
+        athlete_id=aid,
+        use_gemini=use_gemini,
+        ref_date=ref_date,
+    )
+    return {
+        "status": "ok",
+        "recovered_stale_locks": recovered,
+        "eval_interval_hours": max(1, min(168, int(eval_interval_hours or 24))),
+        "autonomous_run": run_res,
+    }

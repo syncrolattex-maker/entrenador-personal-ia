@@ -490,6 +490,158 @@ class TestAutonomousCoach(unittest.TestCase):
             p = adaptive_history.get_adaptive_proposal(r["proposal_uuid"], athlete_id="aaron")
             self.assertNotEqual(p["status"], "applied")
 
+    def test_cron_auth_disabled_enabled_and_scheduled_check(self):
+        orig_secret = os.environ.pop("CRON_SECRET", None)
+        orig_enabled = os.environ.pop("AARONFIT_COACH_CRON_ENABLED", None)
+        try:
+            # 1. Missing CRON_SECRET -> 503
+            r503 = self.client.get("/api/coach/adaptive/autonomous/cron")
+            self.assertEqual(r503.status_code, 503)
+
+            # 2. Invalid/missing Bearer token -> 401 and never leaks secret
+            os.environ["CRON_SECRET"] = "super-secret-cron-token-672"
+            r401_missing = self.client.get("/api/coach/adaptive/autonomous/cron")
+            self.assertEqual(r401_missing.status_code, 401)
+            r401_wrong = self.client.get(
+                "/api/coach/adaptive/autonomous/cron",
+                headers={"Authorization": "Bearer wrong-token"},
+            )
+            self.assertEqual(r401_wrong.status_code, 401)
+            self.assertNotIn("super-secret-cron-token-672", r401_wrong.text)
+
+            # 3. Valid Bearer token but AARONFIT_COACH_CRON_ENABLED!=1 -> disabled no-op
+            r_dis = self.client.get(
+                "/api/coach/adaptive/autonomous/cron",
+                headers={"Authorization": "Bearer super-secret-cron-token-672"},
+            )
+            self.assertEqual(r_dis.status_code, 200)
+            self.assertEqual(r_dis.json()["status"], "disabled")
+
+            # 4. Enabled -> runs scheduled check, recovers stale locks, idempotent on second call
+            os.environ["AARONFIT_COACH_CRON_ENABLED"] = "1"
+            gemini_calls = []
+            with patch.object(
+                adaptive_coach,
+                "explain_adaptive_proposal",
+                side_effect=lambda *a, **kw: (
+                    gemini_calls.append(kw.get("use_gemini")),
+                    {
+                        "summary": "Cron OK",
+                        "why_now": "Cron",
+                        "what_changes": "Cron",
+                        "what_stays_the_same": "Cron",
+                        "safety_note": "Cron",
+                        "source_mode": "gemini_test_mock" if kw.get("use_gemini") else "deterministic",
+                        "cache_hit": False,
+                    },
+                )[1],
+            ):
+                r_ok1 = self.client.get(
+                    "/api/coach/adaptive/autonomous/cron",
+                    headers={"Authorization": "Bearer super-secret-cron-token-672"},
+                )
+                self.assertEqual(r_ok1.status_code, 200)
+                body1 = r_ok1.json()
+                self.assertEqual(body1["status"], "ok")
+                self.assertEqual(body1["autonomous_run"]["status"], "executed")
+                self.assertEqual(len(gemini_calls), 1)
+
+                # Second cron run without data change -> skipped_no_change, 0 extra Gemini calls
+                r_ok2 = self.client.post(
+                    "/api/coach/adaptive/autonomous/cron",
+                    headers={"Authorization": "Bearer super-secret-cron-token-672"},
+                )
+                self.assertEqual(r_ok2.status_code, 200)
+                self.assertEqual(r_ok2.json()["autonomous_run"]["status"], "skipped_no_change")
+                self.assertEqual(len(gemini_calls), 1)
+        finally:
+            if orig_secret is None:
+                os.environ.pop("CRON_SECRET", None)
+            else:
+                os.environ["CRON_SECRET"] = orig_secret
+            if orig_enabled is None:
+                os.environ.pop("AARONFIT_COACH_CRON_ENABLED", None)
+            else:
+                os.environ["AARONFIT_COACH_CRON_ENABLED"] = orig_enabled
+
+    def test_race_taper_rule_goal_evidence_and_explainability_status(self):
+        # 1. Verify R7_RACE_TAPER + goal deviation evidence directly on balanced load
+        import adaptive_rules
+        from tests.test_adaptive_rules import _base_ctx
+        taper_ctx = _base_ctx()
+        taper_ctx["perfil_y_objetivos"] = {
+            "carrera_objetivo": {
+                "nombre": "10K Nocturno",
+                "fecha": (date.today() + timedelta(days=4)).isoformat(),
+                "distancia_km": 10.0,
+                "activo": True,
+            },
+            "objetivos_semanales": {"plan_type": "10k", "goal_run_km": 30.0},
+        }
+        taper_dec = adaptive_rules.evaluate_adaptive_rules(taper_ctx, consecutive_build_weeks=1, days_since_last_activity=1)
+        self.assertEqual(taper_dec.triggered_rule_id, "R7_RACE_TAPER")
+        self.assertEqual(taper_dec.allowed_action, "REDUCE_VOLUME")
+        self.assertEqual(taper_dec.recommended_volume_delta_pct, -20.0)
+        self.assertTrue(any("Objetivo semanal carrera=" in e for e in taper_dec.evidences))
+
+        # 2. Verify Gemini failure falls back deterministically without breaking autonomous run
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-test-key"}), \
+             patch.object(adaptive_coach.genai, "Client", side_effect=RuntimeError("gemini_quota_exceeded")):
+            res = adaptive_service.maybe_run_autonomous_coach("carrera_objetivo_updated", athlete_id="aaron", use_gemini=True)
+        self.assertEqual(res["status"], "executed")
+
+        # 3. GET /api/coach/adaptive/active exposes rich explainability & schedule without side effects
+        r_act = self.client.get("/api/coach/adaptive/active")
+        self.assertEqual(r_act.status_code, 200)
+        data = r_act.json()
+        cs = data.get("coach_status") or {}
+        self.assertEqual(cs["last_analysis"]["trigger_source"], "carrera_objetivo_updated")
+        self.assertIsNotNone(cs["next_evaluation_at"])
+        exp = cs.get("explainability") or {}
+        self.assertTrue(len(exp.get("rules_involved") or []) >= 1)
+        self.assertTrue(any("Objetivo semanal carrera=" in e for e in (exp.get("data_used") or [])))
+
+    def test_insufficient_data_abstains_without_gemini_and_rate_limit(self):
+        # Clear activities -> R0_DATA_GATE abstains with 0 Gemini calls
+        conn = database._get_conn()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+
+        gemini_calls = []
+        with patch.object(
+            adaptive_coach,
+            "explain_adaptive_proposal",
+            side_effect=lambda *a, **kw: (
+                gemini_calls.append(kw.get("use_gemini")),
+                {
+                    "summary": "Abstención",
+                    "why_now": "Sin datos",
+                    "what_changes": "Nada",
+                    "what_stays_the_same": "Todo",
+                    "safety_note": "Seguro",
+                    "source_mode": "deterministic",
+                    "cache_hit": False,
+                },
+            )[1],
+        ):
+            r = adaptive_service.maybe_run_autonomous_coach("scheduled_cron", athlete_id="aaron", use_gemini=True)
+            self.assertEqual(r["status"], "executed")
+            self.assertEqual(r["triggered_rule_id"], "R0_DATA_GATE")
+            self.assertEqual(gemini_calls, [False])
+
+        # Rate limit check on /api/coach/adaptive/autonomous/trigger (>15/min -> 429)
+        main._AUTONOMOUS_TRIGGER_RL_MEM.pop("aaron", None)
+        statuses = [
+            self.client.post(
+                "/api/coach/adaptive/autonomous/trigger",
+                headers={"X-CSRF-Token": self.csrf_token},
+            ).status_code
+            for _ in range(16)
+        ]
+        self.assertIn(429, statuses)
+
 
 if __name__ == "__main__":
     unittest.main()

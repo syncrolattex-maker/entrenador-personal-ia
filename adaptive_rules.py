@@ -30,6 +30,7 @@ RULE_PRIORITY = [
     "R2_ACUTE_OVERLOAD",
     "R3_FATIGUE_CAUTION",
     "R4_DELOAD_CYCLE",
+    "R7_RACE_TAPER",
     "R6_LOW_CONTINUITY",
     "R5_CONTROLLED_PROGRESSION",
 ]
@@ -291,6 +292,22 @@ def evaluate_adaptive_rules(
     ef_pct = eff.get("ef_change_pct") if sq.efficiency == "comparable" else None
     dist_pct_6w = deltas6.get("distance_pct") if comp6.get("sample_quality") == "reliable" else None
 
+    perfil = ctx.get("perfil_y_objetivos") or {}
+    race_goal = perfil.get("carrera_objetivo") if isinstance(perfil.get("carrera_objetivo"), dict) else None
+    obj_sem = perfil.get("objetivos_semanales") if isinstance(perfil.get("objetivos_semanales"), dict) else {}
+    goal_evidences: List[str] = []
+    try:
+        goal_run_km = float(obj_sem.get("goal_run_km") or 0.0)
+        dist_6w = w6.get("distance_km")
+        if goal_run_km > 0 and dist_6w is not None:
+            avg_weekly_km = round(float(dist_6w) / 6.0, 1)
+            diff_pct = round(((avg_weekly_km - goal_run_km) / goal_run_km) * 100.0, 1)
+            goal_evidences.append(
+                f"Objetivo semanal carrera={goal_run_km:.1f} km vs media 6s={avg_weekly_km:.1f} km ({diff_pct:+.1f}%)."
+            )
+    except Exception:
+        pass
+
     # Base confidence
     conf: ConfidenceLevel = "alta"
     if sq.load == "medium" or sq.wellness == "unavailable" or sq.hrv == "unavailable" or require_rpe_only:
@@ -369,7 +386,7 @@ def evaluate_adaptive_rules(
                 "Señales de fatiga acumulada o descenso de eficiencia respecto al volumen reciente.",
                 "Conviene reducir intensidad/volumen antes de acumular más carga.",
             ],
-            evidences=evs,
+            evidences=evs + goal_evidences,
             limitations=r3_lims,
             signal_quality=sq,
             recommended_volume_delta_pct=-15.0 if action == "REDUCE_VOLUME" else 0.0,
@@ -420,6 +437,47 @@ def evaluate_adaptive_rules(
             signal_quality=sq,
             recommended_volume_delta_pct=proposed_cut,
         )
+
+    # ------------------------------------------------------------------
+    # R7: RACE TAPER (Active target race within 0..10 days)
+    # ------------------------------------------------------------------
+    if race_goal and race_goal.get("activo") and race_goal.get("fecha"):
+        try:
+            race_dt = date.fromisoformat(str(race_goal["fecha"])[:10])
+            ref_dt = date.fromisoformat(ref_date)
+            days_to_race = (race_dt - ref_dt).days
+            if 0 <= days_to_race <= 10:
+                taper_cut = -20.0 if days_to_race <= 5 else -15.0
+                race_name = str(race_goal.get("nombre") or "Carrera objetivo").strip()
+                return AdaptiveDecision(
+                    rules_version=RULES_VERSION,
+                    reference_date=ref_date,
+                    triggered_rule_id="R7_RACE_TAPER",
+                    allowed_action="REDUCE_VOLUME",
+                    bounds=ActionBounds(
+                        max_volume_delta_pct=-10.0,
+                        min_volume_delta_pct=-30.0,
+                        allow_high_intensity=(days_to_race > 5 and not require_rpe_only),
+                        require_rpe_only=require_rpe_only,
+                        max_quality_sessions_per_week=0 if days_to_race <= 5 else 1,
+                    ),
+                    abstained=False,
+                    abstention_reason=None,
+                    confidence=conf,
+                    reasons=[
+                        f"Aproximación a carrera objetivo ({race_name} en {days_to_race} días): activar fase de descarga pre-competición (taper).",
+                        f"Se propone reducir volumen {abs(taper_cut):.0f}% para llegar fresco sin perder chispa.",
+                    ],
+                    evidences=[
+                        f"Carrera objetivo '{race_name}' programada en {days_to_race} días ({race_dt.isoformat()}).",
+                        f"CTL={ctl_f}, ATL={atl_f}, TSB={tsb_f}.",
+                    ] + goal_evidences,
+                    limitations=limitations,
+                    signal_quality=sq,
+                    recommended_volume_delta_pct=taper_cut,
+                )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # R6: LOW CONTINUITY
@@ -520,7 +578,7 @@ def evaluate_adaptive_rules(
             evidences=[
                 f"CTL={ctl_f}, ATL={atl_f}, TSB={tsb_f} (sample_quality={sq.load}).",
                 f"Eficiencia aeróbica 6s: +{ef_pct}%.",
-            ],
+            ] + goal_evidences,
             limitations=limitations,
             signal_quality=sq,
             recommended_volume_delta_pct=delta_pct,
@@ -546,7 +604,7 @@ def evaluate_adaptive_rules(
         ],
         evidences=[
             f"CTL={ctl_f}, ATL={atl_f}, TSB={tsb_f} (sample_quality={sq.load}).",
-        ],
+        ] + goal_evidences,
         limitations=limitations,
         signal_quality=sq,
         recommended_volume_delta_pct=0.0,
