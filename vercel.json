@@ -24,5 +24,11 @@
       "src": "/(.*)",
       "dest": "/api/index.py"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/coach/adaptive/autonomous/cron",
+      "schedule": "0 5 * * *"
+    }
   ]
 }
