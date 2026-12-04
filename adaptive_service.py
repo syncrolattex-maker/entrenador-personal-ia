@@ -10,7 +10,7 @@ Authority invariants:
 """
 import copy
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
@@ -98,6 +98,56 @@ def _compute_days_since_last_activity(activities: List[Dict[str, Any]], ref_day:
     return max(0, (ref_day - latest_dt).days)
 
 
+def _compute_consecutive_build_weeks(activities: List[Dict[str, Any]], ref_day: date) -> int:
+    """
+    Computes consecutive recent completed weeks (up to 8) of sustained/building training load
+    prior to the current week, without inventing missing data.
+    A week counts as a build week if it has >= 2 sessions (or >= 60 min total) and its
+    total duration did not drop below 80% of the immediately preceding week (deload).
+    """
+    from datetime import timedelta
+    cur_monday = ref_day - timedelta(days=ref_day.weekday())
+    weekly_dur: Dict[date, float] = {}
+    weekly_cnt: Dict[date, int] = {}
+    for act in activities or []:
+        raw_dt = str(act.get("start_date") or "")[:10]
+        if len(raw_dt) != 10:
+            continue
+        try:
+            d = date.fromisoformat(raw_dt)
+        except ValueError:
+            continue
+        if d >= cur_monday:
+            continue
+        mon = d - timedelta(days=d.weekday())
+        dur = float(act.get("duration_min") or 0.0)
+        weekly_dur[mon] = weekly_dur.get(mon, 0.0) + max(0.0, dur)
+        weekly_cnt[mon] = weekly_cnt.get(mon, 0) + 1
+
+    # Walk backwards up to 8 completed weeks starting from last week
+    weeks = [cur_monday - timedelta(days=7 * i) for i in range(1, 9)]
+    active_flags = [
+        (weekly_cnt.get(w, 0) >= 2 or weekly_dur.get(w, 0.0) >= 60.0)
+        for w in weeks
+    ]
+    if not active_flags or not active_flags[0]:
+        return 0
+
+    streak = 0
+    for idx in range(len(weeks)):
+        if not active_flags[idx]:
+            break
+        cur_d = weekly_dur.get(weeks[idx], 0.0)
+        # If there is an older active week before idx, ensure idx wasn't a sharp deload (<80% of prior)
+        if idx + 1 < len(weeks) and active_flags[idx + 1]:
+            prev_d = weekly_dur.get(weeks[idx + 1], 0.0)
+            if prev_d > 0 and cur_d < (0.80 * prev_d):
+                streak += 1
+                break
+        streak += 1
+    return streak
+
+
 def _load_context_v1_from_db(athlete_id: str, ref_day: date) -> Dict[str, Any]:
     """Constructs GeminiCoachContextV1 strictly from persisted analytics & wellness DB data."""
     database.init_db()
@@ -106,24 +156,40 @@ def _load_context_v1_from_db(athlete_id: str, ref_day: date) -> Dict[str, Any]:
     coach_memory = database.get_coach_memory(athlete_id=athlete_id)
     wellness_payload = _load_wellness_snapshot_readonly(ref_day)
 
-    raw_state = database.get_setting("app_state")
+    raw_state = database.get_setting("aaron_plan_state") or database.get_setting("app_state")
     race_goal = None
-    training_goals = None
+    training_goals: Dict[str, Any] = {}
     if raw_state:
         try:
             st = json.loads(raw_state)
             if isinstance(st, dict):
                 race_goal = st.get("carrera_objetivo")
-                training_goals = st.get("objetivos_semanales")
+                if isinstance(st.get("objetivos_semanales"), dict):
+                    training_goals.update(st["objetivos_semanales"])
         except Exception:
             pass
+
+    plan_type = database.get_setting("training_plan_type")
+    if plan_type:
+        training_goals["plan_type"] = str(plan_type).strip().lower()
+    for key, cast_fn in (
+        ("goal_run_km", float),
+        ("goal_bike_km", float),
+        ("goal_strength_sessions", int),
+    ):
+        raw_val = database.get_setting(key)
+        if raw_val not in (None, ""):
+            try:
+                training_goals[key] = cast_fn(float(raw_val)) if cast_fn is int else cast_fn(raw_val)
+            except Exception:
+                pass
 
     return analytics_engine.build_gemini_coach_context_v1(
         activities,
         daily_summaries,
         streams_rows=None,
         race_goal=race_goal,
-        training_goals=training_goals,
+        training_goals=training_goals or None,
         wellness_payload=wellness_payload,
         coach_memory=coach_memory,
         ref_date=ref_day,
@@ -181,11 +247,9 @@ def run_adaptive_coach_cycle(
 
     # Stage 3: Deterministic rules evaluation
     try:
-        build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
-        days_idle = days_since_last_activity
-        if days_idle is None and context_v1 is None:
-            acts = database.get_activities_for_analytics(days=60)
-            days_idle = _compute_days_since_last_activity(acts, ref_day)
+        build_weeks, days_idle = _resolve_rules_inputs(
+            context_v1, consecutive_build_weeks, days_since_last_activity, ref_day
+        )
         decision = adaptive_rules.evaluate_adaptive_rules(
             ctx,
             athlete_report=athlete_report,
@@ -366,12 +430,14 @@ def accept_proposal(
     ctx = copy.deepcopy(context_v1) if isinstance(context_v1, dict) else _load_context_v1_from_db(aid, ref_day)
     plan_snapshot = copy.deepcopy(weekly_plan) if isinstance(weekly_plan, dict) else _load_locked_weekly_plan_readonly()
 
-    build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
+    build_weeks, days_idle = _resolve_rules_inputs(
+        context_v1, consecutive_build_weeks, days_since_last_activity, ref_day
+    )
     decision = adaptive_rules.evaluate_adaptive_rules(
         ctx,
         athlete_report=athlete_report,
         consecutive_build_weeks=build_weeks,
-        days_since_last_activity=days_since_last_activity,
+        days_since_last_activity=days_idle,
     )
     current_plan_hash = adaptive_plan.compute_plan_hash(plan_snapshot)
     current_src_hash = adaptive_plan.compute_source_data_hash(ctx, decision)
@@ -423,12 +489,14 @@ def apply_proposal(
             ctx = _load_context_v1_from_db(aid, ref_day)
             if not isinstance(ctx, dict) or not ctx:
                 raise ValueError("No se pudo obtener el contexto deportivo actual desde la base de datos.")
-        build_weeks = int(consecutive_build_weeks) if consecutive_build_weeks is not None else 0
+        build_weeks, days_idle = _resolve_rules_inputs(
+            context_v1, consecutive_build_weeks, days_since_last_activity, ref_day
+        )
         decision = adaptive_rules.evaluate_adaptive_rules(
             ctx,
             athlete_report=athlete_report,
             consecutive_build_weeks=build_weeks,
-            days_since_last_activity=days_since_last_activity,
+            days_since_last_activity=days_idle,
         )
         current_src_hash = adaptive_plan.compute_source_data_hash(ctx, decision)
     except Exception as exc:
@@ -441,3 +509,167 @@ def apply_proposal(
         athlete_id=aid,
         current_source_data_hash=current_src_hash,
     )
+
+
+def _resolve_rules_inputs(
+    context_v1: Optional[Dict[str, Any]],
+    consecutive_build_weeks: Optional[int],
+    days_since_last_activity: Optional[int],
+    ref_day: date,
+) -> tuple[int, Optional[int]]:
+    """
+    Resuelve `consecutive_build_weeks` y `days_since_last_activity` de forma
+    determinista e idéntica entre evaluación, aceptación, aplicación y disparo autónomo.
+    """
+    build_weeks = consecutive_build_weeks
+    days_idle = days_since_last_activity
+    if (build_weeks is None or days_idle is None) and context_v1 is None:
+        acts = database.get_activities_for_analytics(days=60)
+        if build_weeks is None:
+            build_weeks = _compute_consecutive_build_weeks(acts, ref_day)
+        if days_idle is None:
+            days_idle = _compute_days_since_last_activity(acts, ref_day)
+    return (int(build_weeks) if build_weeks is not None else 0), days_idle
+
+
+def maybe_run_autonomous_coach(
+    trigger_source: str,
+    athlete_id: str = "aaron",
+    *,
+    force: bool = False,
+    use_gemini: bool = True,
+    ref_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Disparador autónomo e idempotente del Coach Adaptativo (Fase 6.7.1).
+    - Carga contexto real y plan bloqueado vigente (solo lectura).
+    - Calcula `source_data_hash` y `original_plan_hash`.
+    - Evita ejecuciones duplicadas o llamadas redundantes a Gemini si no hay cambios relevantes.
+    - Protege contra concurrencia mediante `adaptive_history.claim_autonomous_run()`.
+    - Nunca modifica `locked_weekly_plan` ni escribe en Garmin.
+    """
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    ref_day = ref_date or date.today()
+    w_start = (ref_day - timedelta(days=ref_day.weekday())).isoformat()
+    source = str(trigger_source or "unknown").strip()[:80] or "unknown"
+
+    try:
+        ctx = _load_context_v1_from_db(aid, ref_day)
+        plan_snapshot = _load_locked_weekly_plan_readonly()
+        if not isinstance(ctx, dict) or not ctx or not isinstance(plan_snapshot, dict) or not isinstance(plan_snapshot.get("dias"), list):
+            return {
+                "status": "skipped",
+                "reason": "context_or_plan_unavailable",
+                "trigger_source": source,
+                "week_start": w_start,
+            }
+
+        build_weeks, days_idle = _resolve_rules_inputs(None, None, None, ref_day)
+        decision = adaptive_rules.evaluate_adaptive_rules(
+            ctx,
+            consecutive_build_weeks=build_weeks,
+            days_since_last_activity=days_idle,
+        )
+        source_data_hash = adaptive_plan.compute_source_data_hash(ctx, decision)
+        original_plan_hash = adaptive_plan.compute_plan_hash(plan_snapshot)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "reason": f"precheck_failed: {exc}",
+            "trigger_source": source,
+            "week_start": w_start,
+        }
+
+    if not force:
+        try:
+            existing = adaptive_history.list_adaptive_proposals(
+                athlete_id=aid,
+                week_start=w_start,
+                limit=10,
+            )
+            for row in existing:
+                if (
+                    row.get("source_data_hash") == source_data_hash
+                    and row.get("original_plan_hash") == original_plan_hash
+                ):
+                    return {
+                        "status": "skipped_no_change",
+                        "reason": "existing_proposal_same_hashes",
+                        "proposal_uuid": row.get("proposal_uuid"),
+                        "source_data_hash": source_data_hash,
+                        "original_plan_hash": original_plan_hash,
+                        "trigger_source": source,
+                        "week_start": w_start,
+                    }
+        except Exception:
+            pass
+
+    claim = adaptive_history.claim_autonomous_run(
+        athlete_id=aid,
+        trigger_source=source,
+        week_start=w_start,
+        source_data_hash=source_data_hash,
+        original_plan_hash=original_plan_hash,
+    )
+    if not claim.get("claimed") and not force:
+        return {
+            "status": "skipped_duplicate_run",
+            "reason": "concurrent_or_recent_identical_run",
+            "run_uuid": claim.get("run_uuid"),
+            "existing_status": claim.get("existing_status"),
+            "source_data_hash": source_data_hash,
+            "original_plan_hash": original_plan_hash,
+            "trigger_source": source,
+            "week_start": w_start,
+        }
+
+    run_uuid = claim.get("run_uuid")
+    should_call_gemini = bool(use_gemini and not decision.abstained)
+    try:
+        result = run_adaptive_coach_cycle(
+            athlete_id=aid,
+            context_v1=ctx,
+            weekly_plan=plan_snapshot,
+            consecutive_build_weeks=build_weeks,
+            days_since_last_activity=days_idle,
+            use_gemini=should_call_gemini,
+            use_cache=True,
+            ref_date=ref_day,
+        )
+        if run_uuid:
+            adaptive_history.finalize_autonomous_run(
+                run_uuid,
+                status="completed",
+                proposal_uuid=result["proposal_uuid"],
+                reason=f"rule={result['triggered_rule_id']},status={result['status']}",
+            )
+        return {
+            "status": "executed",
+            "run_uuid": run_uuid,
+            "proposal_uuid": result["proposal_uuid"],
+            "proposal_status": result["status"],
+            "applicable": result["applicable"],
+            "triggered_rule_id": result["triggered_rule_id"],
+            "source_data_hash": source_data_hash,
+            "original_plan_hash": original_plan_hash,
+            "trigger_source": source,
+            "week_start": w_start,
+            "gemini_called": bool(should_call_gemini and not (result.get("explanation") or {}).get("cache_hit")),
+        }
+    except Exception as exc:
+        if run_uuid:
+            adaptive_history.finalize_autonomous_run(
+                run_uuid,
+                status="failed",
+                reason=str(exc)[:240],
+                release_dedup_on_failure=True,
+            )
+        return {
+            "status": "error",
+            "error": str(exc),
+            "run_uuid": run_uuid,
+            "source_data_hash": source_data_hash,
+            "original_plan_hash": original_plan_hash,
+            "trigger_source": source,
+            "week_start": w_start,
+        }

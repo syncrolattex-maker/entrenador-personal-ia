@@ -308,6 +308,23 @@ def _ensure_adaptive_tables(cur, id_col: str) -> None:
             created_at TEXT NOT NULL
         )
     """)
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS adaptive_coach_runs (
+            id {id_col},
+            run_uuid TEXT NOT NULL UNIQUE,
+            dedup_key TEXT NOT NULL UNIQUE,
+            athlete_id TEXT NOT NULL DEFAULT 'aaron',
+            trigger_source TEXT NOT NULL,
+            week_start TEXT NOT NULL,
+            source_data_hash TEXT NOT NULL,
+            original_plan_hash TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running',
+            proposal_uuid TEXT,
+            reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_adaptive_proposals_athlete_week "
         "ON adaptive_proposals(athlete_id, week_start, status)"
@@ -315,6 +332,10 @@ def _ensure_adaptive_tables(cur, id_col: str) -> None:
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_adaptive_events_proposal "
         "ON adaptive_proposal_events(proposal_uuid, created_at)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_adaptive_runs_athlete_week "
+        "ON adaptive_coach_runs(athlete_id, week_start, created_at)"
     )
 
 
@@ -333,27 +354,34 @@ def init_db() -> None:
     garmin_v3_ok = False
     coach_v1_ok = False
     adaptive_v1_ok = False
+    autonomous_v1_ok = False
     try:
         cur.execute(
-            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph})",
-            ("schema_version_garmin_sync_v3", "schema_version_coach_v1", "schema_version_adaptive_v1"),
+            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph}, {ph})",
+            (
+                "schema_version_garmin_sync_v3",
+                "schema_version_coach_v1",
+                "schema_version_adaptive_v1",
+                "schema_version_autonomous_coach_v1",
+            ),
         )
         ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
         garmin_v3_ok = ver_map.get("schema_version_garmin_sync_v3") == "1"
         coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
         adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
+        autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
 
-    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok:
+    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok and autonomous_v1_ok:
         conn.close()
         _DB_INITIALIZED = True
         return
 
-    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok):
+    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok or not autonomous_v1_ok):
         try:
             if not coach_v1_ok:
                 _ensure_coach_tables(cur, id_col)
@@ -362,12 +390,17 @@ def init_db() -> None:
                     f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                     ("schema_version_coach_v1", "1"),
                 )
-            if not adaptive_v1_ok:
+            if not adaptive_v1_ok or not autonomous_v1_ok:
                 _ensure_adaptive_tables(cur, id_col)
                 cur.execute(
                     f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
                     f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                     ("schema_version_adaptive_v1", "2"),
+                )
+                cur.execute(
+                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    ("schema_version_autonomous_coach_v1", "1"),
                 )
             conn.commit()
             _DB_INITIALIZED = True
@@ -733,7 +766,12 @@ def init_db() -> None:
         )
 
     ph = "%s" if is_pg else "?"
-    for ver_key in ("schema_version_garmin_sync_v3", "schema_version_coach_v1", "schema_version_adaptive_v1"):
+    for ver_key in (
+        "schema_version_garmin_sync_v3",
+        "schema_version_coach_v1",
+        "schema_version_adaptive_v1",
+        "schema_version_autonomous_coach_v1",
+    ):
         ver_val = "2" if ver_key == "schema_version_adaptive_v1" else "1"
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "

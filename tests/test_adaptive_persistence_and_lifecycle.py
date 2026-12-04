@@ -319,7 +319,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf-8");
+const src = fs.readFileSync(process.argv[1], "utf-8").replace(/\r\n/g, "\n");
 const escStart = src.indexOf("function _escHtml(");
 const escEnd = src.indexOf("\nfunction ", escStart + 10);
 const fmtStart = src.indexOf("function _formatCoachSourceMeta(");

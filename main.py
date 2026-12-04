@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -2102,7 +2102,7 @@ async def garmin_mfa(payload: GarminMfaPayload):
     return res
 
 @app.get("/api/garmin/sync", dependencies=[Depends(require_owner_session)])
-async def garmin_sync(backfill: bool = False, max_batches: int = 4):
+async def garmin_sync(background_tasks: BackgroundTasks, backfill: bool = False, max_batches: int = 4):
     from concurrent.futures import ThreadPoolExecutor
 
     if not garmin_client.is_garmin_connected():
@@ -2166,6 +2166,10 @@ async def garmin_sync(backfill: bool = False, max_batches: int = 4):
 
     invalidate_dashboard_cache()
     ai_coach.invalidate_ai_cache()
+
+    has_new_wellness = bool(isinstance(wellness_sync, dict) and (wellness_sync.get("days_synced") or 0) > 0)
+    if (inserted_garmin or 0) > 0 or (inserted_strava or 0) > 0 or has_new_wellness:
+        background_tasks.add_task(_trigger_autonomous_coach_safe, "garmin_sync", "aaron", use_gemini=True)
 
     already_existing_garmin = max(0, len(activities) - inserted_garmin)
 
@@ -3009,7 +3013,7 @@ async def get_carrera_objetivo():
 
 
 @app.post("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
-async def post_carrera_objetivo(payload: CarreraObjetivoPayload):
+async def post_carrera_objetivo(payload: CarreraObjetivoPayload, background_tasks: BackgroundTasks):
     state_data = _load_plan_state()
     if not payload.activo or not payload.nombre.strip() or not payload.fecha.strip():
         state_data["carrera_objetivo"] = None
@@ -3025,6 +3029,7 @@ async def post_carrera_objetivo(payload: CarreraObjetivoPayload):
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
     state_data["plan_semanal"] = plan
     _save_plan_state(state_data)
+    background_tasks.add_task(_trigger_autonomous_coach_safe, "carrera_objetivo_updated", "aaron", use_gemini=True)
     return {"status": "ok", "carrera_objetivo": state_data["carrera_objetivo"], "plan": plan}
 
 
@@ -3153,7 +3158,7 @@ class TrainingGoalsPayload(BaseModel):
 
 
 @app.post("/api/training/goals", dependencies=[Depends(require_owner_session)])
-async def post_training_goals(payload: TrainingGoalsPayload):
+async def post_training_goals(payload: TrainingGoalsPayload, background_tasks: BackgroundTasks):
     pt = payload.plan_type.strip().lower()
     if pt not in ("mantenimiento", "10k", "21k", "ciclismo"):
         pt = "mantenimiento"
@@ -3165,6 +3170,7 @@ async def post_training_goals(payload: TrainingGoalsPayload):
     state_data = _load_plan_state()
     history = await get_intervals_history()
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
+    background_tasks.add_task(_trigger_autonomous_coach_safe, "training_goals_updated", "aaron", use_gemini=True)
     return {"status": "ok", "plan": plan}
 
 
@@ -4099,6 +4105,26 @@ async def api_adaptive_evaluate(
     }
 
 
+def _trigger_autonomous_coach_safe(
+    trigger_source: str,
+    athlete_id: str = "aaron",
+    *,
+    use_gemini: bool = True,
+) -> None:
+    try:
+        res = adaptive_service.maybe_run_autonomous_coach(
+            trigger_source,
+            athlete_id=athlete_id,
+            use_gemini=use_gemini,
+        )
+        print(
+            f"[AutonomousCoach] source={trigger_source} status={res.get('status')} "
+            f"rule={res.get('triggered_rule_id')} reason={res.get('reason', '')}"
+        )
+    except Exception as exc:
+        print(f"[AutonomousCoach] Error no bloqueante ({trigger_source}): {exc}")
+
+
 @app.get("/api/coach/adaptive/active")
 async def api_adaptive_active(
     week_start: Optional[str] = None,
@@ -4116,6 +4142,7 @@ async def api_adaptive_active(
         w_start = _validate_iso_date_str(week_start, "week_start")
 
     active = adaptive_service.get_active_recommendation(athlete_id=resolved_id, week_start=w_start)
+
     history_items = []
     if include_history:
         lim = max(1, min(25, int(history_limit or 10)))
@@ -4127,6 +4154,35 @@ async def api_adaptive_active(
         "week_start": w_start,
         "active_recommendation": _summarize_proposal_for_api(active) if active else None,
         "history": history_items,
+    }
+
+
+_AUTONOMOUS_TRIGGER_RL_MEM: dict = {}
+
+
+@app.post("/api/coach/adaptive/autonomous/trigger")
+async def api_adaptive_autonomous_trigger(
+    request: Request,
+    trigger_source: str = "explicit_system_trigger",
+    use_gemini: bool = False,
+    athlete_id: Optional[str] = None,
+    auth_athlete: str = Depends(auth.require_authenticated_athlete),
+):
+    resolved_id = _resolve_coach_athlete_id(athlete_id, authenticated_athlete_id=auth_athlete)
+    now_ts = time.time()
+    recent = [t for t in _AUTONOMOUS_TRIGGER_RL_MEM.get(resolved_id, []) if (now_ts - t) < 60.0]
+    if len(recent) >= 15:
+        raise HTTPException(status_code=429, detail="Demasiadas solicitudes de disparo autónomo.")
+    recent.append(now_ts)
+    _AUTONOMOUS_TRIGGER_RL_MEM[resolved_id] = recent
+    res = adaptive_service.maybe_run_autonomous_coach(
+        trigger_source,
+        athlete_id=resolved_id,
+        use_gemini=bool(use_gemini),
+    )
+    return {
+        "status": "ok",
+        "autonomous_run": res,
     }
 
 
@@ -4480,7 +4536,7 @@ def api_get_wellness_readiness(
 
 
 @app.post("/api/wellness/sync", dependencies=[Depends(require_owner_session)])
-def api_sync_wellness(payload: Optional[WellnessSyncPayload] = None):
+def api_sync_wellness(background_tasks: BackgroundTasks, payload: Optional[WellnessSyncPayload] = None):
     req = payload or WellnessSyncPayload()
     bounded_days = max(1, min(int(req.days or 14), 90))
     ref_dt = (
@@ -4495,6 +4551,8 @@ def api_sync_wellness(payload: Optional[WellnessSyncPayload] = None):
     )
     invalidate_dashboard_cache()
     ai_coach.invalidate_ai_cache()
+    if (isinstance(summary, dict) and (summary.get("days_synced") or 0) > 0) or req.force:
+        background_tasks.add_task(_trigger_autonomous_coach_safe, "wellness_sync", "aaron", use_gemini=True)
     return {
         "status": "ok",
         "sync": summary,

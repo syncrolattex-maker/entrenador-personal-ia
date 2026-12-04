@@ -881,3 +881,268 @@ def apply_adaptive_proposal(
         "updated_plan": updated_plan,
         "changes_applied": len(diffs),
     }
+
+
+def _is_run_stale(row: Dict[str, Any], now_dt: datetime, stale_after_seconds: int) -> bool:
+    if str(row.get("status") or "") != "running":
+        return False
+    raw_ts = row.get("updated_at") or row.get("created_at")
+    if not raw_ts:
+        return True
+    try:
+        ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return (now_dt - ts).total_seconds() >= max(1, int(stale_after_seconds))
+    except Exception:
+        return True
+
+
+def claim_autonomous_run(
+    *,
+    athlete_id: str = "aaron",
+    trigger_source: str,
+    week_start: str,
+    source_data_hash: str,
+    original_plan_hash: str,
+    stale_after_seconds: int = 180,
+) -> Dict[str, Any]:
+    """
+    Atomically claims an execution slot for (athlete_id, week_start, source_data_hash, original_plan_hash).
+    - Recovers stale 'running' locks older than `stale_after_seconds` so crashed invocations never
+      block future evaluations permanently.
+    - Returns {"claimed": True, "run_uuid": ...} for the winning concurrent caller,
+      or {"claimed": False, "existing_run": ..., "existing_status": ...} when active or completed.
+    """
+    import uuid as _uuid_mod
+    database.init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    w_start = str(week_start)[:10]
+    s_hash = str(source_data_hash or "").strip()
+    p_hash = str(original_plan_hash or "").strip()
+    dedup_key = f"{aid}:{w_start}:{s_hash}:{p_hash}"
+    run_uuid = str(_uuid_mod.uuid4())
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+
+    conn = database._get_conn()
+    cur = conn.cursor()
+    p = database._ph(conn)
+    is_pg = (p == "%s")
+    try:
+        if not is_pg:
+            cur.execute("BEGIN IMMEDIATE")
+
+        for_update = " FOR UPDATE" if is_pg else ""
+        cur.execute(
+            f"SELECT * FROM adaptive_coach_runs WHERE dedup_key = {p}{for_update}",
+            (dedup_key,),
+        )
+        existing = database._rows_to_dicts(cur, cur.fetchall())
+        if existing:
+            row = existing[0]
+            row_status = str(row.get("status") or "")
+            if row_status in ("failed", "expired") or _is_run_stale(row, now_dt, stale_after_seconds):
+                new_status = "expired" if row_status == "running" else row_status
+                stale_reason = "stale_lock_recovered" if row_status == "running" else (row.get("reason") or "retry_reclaimed")
+                cur.execute(
+                    f"""
+                    UPDATE adaptive_coach_runs
+                    SET status = {p}, dedup_key = {p}, reason = {p}, updated_at = {p}
+                    WHERE run_uuid = {p} AND dedup_key = {p}
+                    """,
+                    (new_status, f"{new_status}:{row['run_uuid']}", _sanitize_reason(stale_reason)[:300], now_iso, row["run_uuid"], dedup_key),
+                )
+            else:
+                conn.commit()
+                return {
+                    "claimed": False,
+                    "dedup_key": dedup_key,
+                    "run_uuid": row.get("run_uuid"),
+                    "existing_status": row_status,
+                    "existing_run": row,
+                }
+
+        on_conflict = " ON CONFLICT (dedup_key) DO NOTHING" if is_pg else ""
+        cur.execute(
+            f"""
+            INSERT INTO adaptive_coach_runs (
+                run_uuid, dedup_key, athlete_id, trigger_source, week_start,
+                source_data_hash, original_plan_hash, status, proposal_uuid, reason,
+                created_at, updated_at
+            )
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}){on_conflict}
+            """,
+            (
+                run_uuid,
+                dedup_key,
+                aid,
+                str(trigger_source or "unknown")[:64],
+                w_start,
+                s_hash,
+                p_hash,
+                "running",
+                None,
+                None,
+                now_iso,
+                now_iso,
+            ),
+        )
+        if is_pg and getattr(cur, "rowcount", 1) == 0:
+            cur.execute(
+                f"SELECT * FROM adaptive_coach_runs WHERE dedup_key = {p}",
+                (dedup_key,),
+            )
+            race_rows = database._rows_to_dicts(cur, cur.fetchall())
+            if not race_rows:
+                raw_c, raw_sqlite, rel_cb = database._acquire_raw_conn()
+                try:
+                    r_cur = raw_c.cursor()
+                    r_ph = "?" if raw_sqlite else "%s"
+                    r_cur.execute(
+                        f"SELECT * FROM adaptive_coach_runs WHERE dedup_key = {r_ph}",
+                        (dedup_key,),
+                    )
+                    race_rows = database._rows_to_dicts(r_cur, r_cur.fetchall())
+                finally:
+                    try:
+                        rel_cb(raw_c)
+                    except Exception:
+                        pass
+            conn.commit()
+            return {"claimed": False, "dedup_key": dedup_key, "existing_run": race_rows[0] if race_rows else None}
+
+        conn.commit()
+        return {"claimed": True, "run_uuid": run_uuid, "dedup_key": dedup_key}
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        if "unique" in str(exc).lower() or "integrity" in str(exc).lower():
+            return {"claimed": False, "dedup_key": dedup_key, "existing_run": None}
+        raise
+    finally:
+        conn.close()
+
+
+def finalize_autonomous_run(
+    run_uuid: str,
+    *,
+    status: str,
+    proposal_uuid: Optional[str] = None,
+    reason: Optional[str] = None,
+    release_dedup_on_failure: bool = False,
+) -> None:
+    database.init_db()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = database._get_conn()
+    cur = conn.cursor()
+    p = database._ph(conn)
+    try:
+        if release_dedup_on_failure:
+            cur.execute(
+                f"""
+                UPDATE adaptive_coach_runs
+                SET status = {p}, dedup_key = {p}, proposal_uuid = {p}, reason = {p}, updated_at = {p}
+                WHERE run_uuid = {p}
+                """,
+                (status, f"failed:{run_uuid}", proposal_uuid, _sanitize_reason(reason or "")[:300], now_iso, run_uuid),
+            )
+        else:
+            cur.execute(
+                f"""
+                UPDATE adaptive_coach_runs
+                SET status = {p}, proposal_uuid = {p}, reason = {p}, updated_at = {p}
+                WHERE run_uuid = {p}
+                """,
+                (status, proposal_uuid, _sanitize_reason(reason or "")[:300] if reason else None, now_iso, run_uuid),
+            )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def recover_stale_autonomous_runs(stale_after_seconds: int = 180) -> int:
+    """
+    Marks any stuck 'running' rows older than `stale_after_seconds` as 'expired'
+    and releases their dedup_key so future evaluations are never blocked.
+    """
+    database.init_db()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    conn = database._get_conn()
+    cur = conn.cursor()
+    p = database._ph(conn)
+    recovered = 0
+    try:
+        cur.execute(
+            f"SELECT run_uuid, status, created_at, updated_at FROM adaptive_coach_runs WHERE status = {p}",
+            ("running",),
+        )
+        rows = database._rows_to_dicts(cur, cur.fetchall())
+        for row in rows:
+            if _is_run_stale(row, now_dt, stale_after_seconds):
+                ruid = str(row["run_uuid"])
+                cur.execute(
+                    f"""
+                    UPDATE adaptive_coach_runs
+                    SET status = {p}, dedup_key = {p}, reason = {p}, updated_at = {p}
+                    WHERE run_uuid = {p} AND status = {p}
+                    """,
+                    ("expired", f"expired:{ruid}", "stale_lock_recovered", now_iso, ruid, "running"),
+                )
+                recovered += max(0, getattr(cur, "rowcount", 1) or 0)
+        conn.commit()
+        return recovered
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def list_autonomous_runs(
+    athlete_id: str = "aaron",
+    week_start: Optional[str] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    database.init_db()
+    aid = str(athlete_id or "aaron").strip() or "aaron"
+    lim = max(1, min(100, int(limit)))
+    conn = database._get_conn()
+    cur = conn.cursor()
+    p = database._ph(conn)
+    try:
+        if week_start:
+            cur.execute(
+                f"""
+                SELECT * FROM adaptive_coach_runs
+                WHERE athlete_id = {p} AND week_start = {p}
+                ORDER BY created_at DESC, id DESC
+                LIMIT {p}
+                """,
+                (aid, str(week_start)[:10], lim),
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT * FROM adaptive_coach_runs
+                WHERE athlete_id = {p}
+                ORDER BY created_at DESC, id DESC
+                LIMIT {p}
+                """,
+                (aid, lim),
+            )
+        return database._rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()

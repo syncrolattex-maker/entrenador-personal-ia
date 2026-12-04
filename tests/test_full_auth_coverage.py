@@ -215,7 +215,7 @@ const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
-const src = fs.readFileSync(process.argv[1], "utf-8");
+const src = fs.readFileSync(process.argv[1], "utf-8").replace(/\r\n/g, "\n");
 const startIdx = src.indexOf("var _aaronfitAuthState = {");
 const endIdx = src.indexOf("// ============================================================\n// INIT", startIdx);
 assert(startIdx !== -1 && endIdx !== -1, "Could not slice auth block");
