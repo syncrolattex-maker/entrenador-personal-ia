@@ -2111,12 +2111,13 @@ async def garmin_sync(background_tasks: BackgroundTasks, backfill: bool = False,
     existing_rows = database.get_activities_paginated(limit=200, offset=0, include_polyline=False)["activities"]
     known_ids = {str(r.get("external_id") or "") for r in existing_rows}
 
-    activities = garmin_client.sync_garmin_incremental(
+    sync_diag = garmin_client.sync_garmin_incremental_with_diagnostics(
         known_ids=known_ids,
         batch_size=30,
         max_batches=max(1, min(10, max_batches)),
         backfill=backfill,
     )
+    activities = sync_diag.get("activities") or []
     inserted_garmin = 0
     if activities:
         inserted_garmin = database.upsert_activities(activities)
@@ -2173,8 +2174,32 @@ async def garmin_sync(background_tasks: BackgroundTasks, backfill: bool = False,
 
     already_existing_garmin = max(0, len(activities) - inserted_garmin)
 
+    diag_status = str(sync_diag.get("sync_status") or "ok")
+    if diag_status in ("auth_error", "network_error", "parse_error"):
+        final_status = diag_status
+    elif diag_status == "partial":
+        final_status = "partial"
+    elif diag_status == "empty_from_garmin" and inserted_strava == 0:
+        final_status = "empty_from_garmin"
+    elif inserted_garmin == 0 and inserted_strava == 0 and already_existing_garmin > 0:
+        final_status = "no_new_activities"
+    else:
+        final_status = "ok"
+
+    msg_map = {
+        "auth_error": sync_diag.get("error_detail") or "Error de autenticación con Garmin Connect. Revisa o vuelve a vincular tu sesión.",
+        "network_error": sync_diag.get("error_detail") or "Error de conexión o timeout al consultar Garmin Connect.",
+        "parse_error": sync_diag.get("error_detail") or "Respuesta inválida al leer actividades de Garmin Connect.",
+        "partial": sync_diag.get("error_detail") or "Sincronización Garmin parcial: algunas actividades no pudieron recuperarse.",
+        "empty_from_garmin": "Garmin Connect devolvió 0 actividades en la consulta.",
+        "no_new_activities": f"Sin actividades nuevas ({already_existing_garmin} ya existentes).",
+        "ok": f"Sincronización completada ({inserted_garmin} nuevas, {already_existing_garmin} ya existentes).",
+    }
+
     return {
-        "status": "ok",
+        "status": final_status,
+        "sync_status": final_status,
+        "message": msg_map.get(final_status, ""),
         "activities_count": len(activities),
         "inserted_garmin": inserted_garmin,
         "already_existing_garmin": already_existing_garmin,
@@ -2183,6 +2208,15 @@ async def garmin_sync(background_tasks: BackgroundTasks, backfill: bool = False,
         "wellness": wellness,
         "wellness_sync": wellness_sync,
         "profile": profile,
+        "diagnostics": {
+            "channel": sync_diag.get("channel"),
+            "http_status": sync_diag.get("http_status"),
+            "attempts": sync_diag.get("attempts"),
+            "token_refreshed": sync_diag.get("token_refreshed"),
+            "activities_fetched": len(activities),
+            "inserted_garmin": inserted_garmin,
+            "error_detail": sync_diag.get("error_detail"),
+        },
     }
 
 

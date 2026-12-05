@@ -465,40 +465,11 @@ def is_garmin_connected() -> bool:
     return bool(get_saved_personal_key()) or has_garmin_write_session()
 
 
-def get_garmin_history(limit: int = 30, start: int = 0) -> List[dict]:
-    """Fetches and normalizes activities from Garmin Connect (Personal API or garminconnect) with pagination support."""
-    raw_activities = []
-
-    # 1. Try Official Garmin Personal API (GCDC_ key)
-    bearer = _get_personal_api_token()
-    if bearer:
-        try:
-            r = requests.get(
-                f"{PERSONAL_API_BASE}/activitylist-service/activities/search/activities",
-                params={"limit": limit, "start": start},
-                headers={"Authorization": f"Bearer {bearer}"},
-                timeout=12,
-            )
-            if r.status_code == 200:
-                raw_activities = r.json()
-            else:
-                print(f"[Garmin Personal API] Activities fetch returned {r.status_code}")
-        except Exception as e:
-            print(f"[Garmin Personal API] Error fetching activities: {e}")
-
-    # 2. Fallback to garminconnect OAuth session if needed
-    if not raw_activities:
-        client = get_garmin_client()
-        if not client:
-            return []
-        try:
-            raw_activities = client.get_activities(start, limit)
-        except Exception as e:
-            print(f"[Garmin] Error fetching activities: {e}")
-            return []
-
-    normalized = []
+def _normalize_garmin_activities(raw_activities: List[dict]) -> List[dict]:
+    normalized: List[dict] = []
     for act in raw_activities:
+        if not isinstance(act, dict):
+            continue
         act_type_info = act.get("activityType", {}) or {}
         type_key = act_type_info.get("typeKey", "")
         mapped_type = _map_garmin_type(type_key)
@@ -561,8 +532,213 @@ def get_garmin_history(limit: int = 30, start: int = 0) -> List[dict]:
             "raw_payload": act,
             "fuente": "Garmin Connect",
         })
-
     return normalized
+
+
+def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict[str, Any]:
+    """
+    Fetches and normalizes activities from Garmin Connect with explicit diagnostics.
+    - Uses `_personal_api_get`-style 401 refresh + single retry (never loops).
+    - Never silently converts auth/network/parse errors into a clean empty sync.
+    - Never exposes tokens, cookies, or credentials in diagnostics.
+    """
+    diag: Dict[str, Any] = {
+        "activities": [],
+        "sync_status": "auth_error",
+        "channel": "none",
+        "http_status": None,
+        "attempts": 0,
+        "token_refreshed": None,
+        "error_detail": None,
+    }
+
+    has_personal_key = bool(get_saved_personal_key())
+    if has_personal_key:
+        diag["channel"] = "personal_api"
+        diag["attempts"] = 1
+        token = _get_personal_api_token(force_refresh=False)
+        if not token:
+            diag["sync_status"] = "auth_error"
+            diag["token_refreshed"] = False
+            diag["error_detail"] = "No se pudo obtener token JWT de Garmin Personal API."
+        else:
+            url = f"{PERSONAL_API_BASE}/activitylist-service/activities/search/activities"
+            params = {"limit": limit, "start": start}
+            try:
+                r = requests.get(
+                    url,
+                    params=params,
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=12,
+                )
+                if r.status_code == 401:
+                    diag["attempts"] = 2
+                    fresh = _get_personal_api_token(force_refresh=True)
+                    if fresh:
+                        diag["token_refreshed"] = True
+                        r = requests.get(
+                            url,
+                            params=params,
+                            headers={"Authorization": f"Bearer {fresh}"},
+                            timeout=12,
+                        )
+                    else:
+                        diag["token_refreshed"] = False
+
+                diag["http_status"] = int(r.status_code)
+                if r.status_code == 200:
+                    try:
+                        raw_activities = r.json()
+                    except Exception as parse_err:
+                        diag["sync_status"] = "parse_error"
+                        diag["error_detail"] = f"Respuesta JSON inválida de Garmin Personal API ({type(parse_err).__name__})."
+                        return diag
+
+                    if not isinstance(raw_activities, list):
+                        diag["sync_status"] = "parse_error"
+                        diag["error_detail"] = "Formato inesperado en respuesta de Garmin Personal API (se esperaba lista)."
+                        return diag
+
+                    if len(raw_activities) == 0:
+                        diag["sync_status"] = "empty_from_garmin"
+                        diag["activities"] = []
+                        return diag
+
+                    diag["sync_status"] = "ok"
+                    diag["activities"] = _normalize_garmin_activities(raw_activities)
+                    return diag
+
+                if r.status_code in (401, 403):
+                    diag["sync_status"] = "auth_error"
+                    diag["error_detail"] = f"Garmin Personal API rechazó la sesión (HTTP {r.status_code})."
+                    print(f"[Garmin Personal API] Activities fetch returned {r.status_code}")
+                else:
+                    diag["sync_status"] = "network_error"
+                    diag["error_detail"] = f"Garmin Personal API respondió HTTP {r.status_code}."
+                    print(f"[Garmin Personal API] Activities fetch returned {r.status_code}")
+            except requests.Timeout:
+                diag["sync_status"] = "network_error"
+                diag["error_detail"] = "Timeout al consultar Garmin Personal API."
+                print("[Garmin Personal API] Activities fetch timeout")
+            except requests.RequestException as net_err:
+                diag["sync_status"] = "network_error"
+                diag["error_detail"] = f"Error de conexión con Garmin Personal API ({type(net_err).__name__})."
+                print(f"[Garmin Personal API] Error fetching activities: {type(net_err).__name__}")
+            except Exception as err:
+                diag["sync_status"] = "network_error"
+                diag["error_detail"] = f"Error inesperado al consultar Garmin Personal API ({type(err).__name__})."
+                print(f"[Garmin Personal API] Error fetching activities: {type(err).__name__}")
+
+    # 2. Fallback to garminconnect OAuth session only if safe/configured
+    client = get_garmin_client()
+    if not client:
+        if not has_personal_key:
+            diag["sync_status"] = "auth_error"
+            diag["error_detail"] = "No hay sesión ni clave Personal API de Garmin configurada."
+        return diag
+
+    diag["channel"] = "garminconnect"
+    diag["attempts"] = diag["attempts"] + 1
+    try:
+        raw_activities = client.get_activities(start, limit)
+        if not isinstance(raw_activities, list):
+            diag["sync_status"] = "parse_error"
+            diag["error_detail"] = "Respuesta inválida de garminconnect (se esperaba lista)."
+            return diag
+        if len(raw_activities) == 0:
+            diag["sync_status"] = "empty_from_garmin"
+            diag["activities"] = []
+            return diag
+        diag["sync_status"] = "ok"
+        diag["http_status"] = 200
+        diag["error_detail"] = None
+        diag["activities"] = _normalize_garmin_activities(raw_activities)
+        return diag
+    except Exception as e:
+        err_str = str(e).lower()
+        if "401" in err_str or "403" in err_str or "auth" in err_str or "unauthorized" in err_str:
+            diag["sync_status"] = "auth_error"
+        elif "json" in err_str or "decode" in err_str:
+            diag["sync_status"] = "parse_error"
+        else:
+            diag["sync_status"] = "network_error"
+        diag["error_detail"] = f"Error en fallback garminconnect ({type(e).__name__})."
+        print(f"[Garmin] Error fetching activities: {type(e).__name__}")
+        return diag
+
+
+def get_garmin_history(limit: int = 30, start: int = 0) -> List[dict]:
+    """Fetches and normalizes activities from Garmin Connect (Personal API or garminconnect) with pagination support."""
+    return get_garmin_history_with_diagnostics(limit=limit, start=start)["activities"]
+
+
+def sync_garmin_incremental_with_diagnostics(
+    known_ids: set,
+    batch_size: int = 30,
+    max_batches: int = 4,
+    backfill: bool = False,
+) -> Dict[str, Any]:
+    """
+    Incremental batched sync from Garmin Connect with explicit diagnostics.
+    Stops early once a batch contains only known activities (unless backfill=True).
+    """
+    collected: List[dict] = []
+    last_diag: Dict[str, Any] = {
+        "channel": "none",
+        "http_status": None,
+        "attempts": 0,
+        "token_refreshed": None,
+        "error_detail": None,
+    }
+    total_attempts = 0
+    saw_new = False
+
+    for b in range(max_batches):
+        res = get_garmin_history_with_diagnostics(limit=batch_size, start=b * batch_size)
+        total_attempts += int(res.get("attempts") or 0)
+        last_diag = {
+            "channel": res.get("channel") or "none",
+            "http_status": res.get("http_status"),
+            "attempts": total_attempts,
+            "token_refreshed": res.get("token_refreshed"),
+            "error_detail": res.get("error_detail"),
+        }
+        status = res.get("sync_status")
+        if status in ("auth_error", "network_error", "parse_error"):
+            return {
+                "activities": collected,
+                "sync_status": "partial" if b > 0 and collected else status,
+                **last_diag,
+            }
+
+        batch = res.get("activities") or []
+        if not batch:
+            if b == 0:
+                return {
+                    "activities": [],
+                    "sync_status": "empty_from_garmin",
+                    **last_diag,
+                }
+            break
+
+        collected.extend(batch)
+        new_in_batch = [a for a in batch if str(a.get("id") or "") not in known_ids]
+        if len(new_in_batch) > 0:
+            saw_new = True
+        if not backfill and len(new_in_batch) == 0:
+            break
+        if len(batch) < batch_size:
+            break
+
+    final_status = "ok" if (saw_new or backfill or not collected) else "no_new_activities"
+    if not collected and final_status == "ok":
+        final_status = "empty_from_garmin"
+
+    return {
+        "activities": collected,
+        "sync_status": final_status,
+        **last_diag,
+    }
 
 
 def sync_garmin_incremental(known_ids: set, batch_size: int = 30, max_batches: int = 4, backfill: bool = False) -> List[dict]:
@@ -570,18 +746,12 @@ def sync_garmin_incremental(known_ids: set, batch_size: int = 30, max_batches: i
     Incremental batched sync from Garmin Connect.
     Stops early once a batch contains only known activities (unless backfill=True).
     """
-    collected: List[dict] = []
-    for b in range(max_batches):
-        batch = get_garmin_history(limit=batch_size, start=b * batch_size)
-        if not batch:
-            break
-        collected.extend(batch)
-        new_in_batch = [a for a in batch if str(a.get("id") or "") not in known_ids]
-        if not backfill and len(new_in_batch) == 0:
-            break
-        if len(batch) < batch_size:
-            break
-    return collected
+    return sync_garmin_incremental_with_diagnostics(
+        known_ids=known_ids,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        backfill=backfill,
+    )["activities"]
 
 
 def get_garmin_wellness(target_date: Optional[str] = None) -> Dict[str, Any]:

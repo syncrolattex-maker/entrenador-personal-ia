@@ -305,7 +305,10 @@ class TestAutonomousCoach(unittest.TestCase):
 
         with patch.object(main, "_trigger_autonomous_coach_safe", side_effect=_fake_trigger), \
              patch.object(garmin_client, "is_garmin_connected", return_value=True), \
-             patch.object(garmin_client, "sync_garmin_incremental", return_value=[]), \
+             patch.object(garmin_client, "sync_garmin_incremental_with_diagnostics", return_value={
+                 "activities": [], "sync_status": "empty_from_garmin", "channel": "personal_api",
+                 "http_status": 200, "attempts": 1, "token_refreshed": None, "error_detail": None,
+             }), \
              patch.object(garmin_client, "get_garmin_wellness", return_value={}), \
              patch.object(garmin_client, "get_garmin_athlete_profile", return_value={}), \
              patch.object(wellness_engine, "sync_wellness_range", return_value={"days_synced": 0}):

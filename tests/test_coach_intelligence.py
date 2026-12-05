@@ -135,10 +135,11 @@ class TestCoachSportsIntelligence68(unittest.TestCase):
 
         # Post-race 2 days after race -> -25% recovery
         ctx_post = _base_ctx()
+        ref_post = date.fromisoformat(ctx_post["reference_date"])
         ctx_post["perfil_y_objetivos"] = {
             "carrera_objetivo": {
                 "nombre": "10K",
-                "fecha": (date.today() - timedelta(days=2)).isoformat(),
+                "fecha": (ref_post - timedelta(days=2)).isoformat(),
                 "distancia_km": 10.0,
                 "activo": True,
             }
@@ -269,9 +270,10 @@ class TestCoachCoherenceHistory68(unittest.TestCase):
 
         # 4. Post-race recovery + positive EF progression -> R7 post-race wins over R5
         ctx_pr = _base_ctx()
+        ref_pr = date.fromisoformat(ctx_pr["reference_date"])
         ctx_pr["eficiencia_aerobica"] = {"status": "ok", "comparable": True, "ef_change_pct": 4.5}
         ctx_pr["perfil_y_objetivos"] = {
-            "carrera_objetivo": {"nombre": "21K", "fecha": (date.today() - timedelta(days=2)).isoformat(), "distancia_km": 21.1, "activo": True}
+            "carrera_objetivo": {"nombre": "21K", "fecha": (ref_pr - timedelta(days=2)).isoformat(), "distancia_km": 21.1, "activo": True}
         }
         dec_pr = adaptive_rules.evaluate_adaptive_rules(ctx_pr, consecutive_build_weeks=1, days_since_last_activity=2)
         self.assertEqual(dec_pr.triggered_rule_id, "R7_RACE_TAPER")

@@ -4052,9 +4052,20 @@ async function syncGarminNow() {
       return;
     }
     const data = await res.json();
+    const syncStatus = String(data.sync_status || data.status || "ok");
     const newActs = Number(data.inserted_garmin || 0);
     const existingActs = Number(data.already_existing_garmin || 0);
-    showSuccessBanner(`✅ Garmin: ${newActs} actividades nuevas · ${existingActs} ya existentes (telemetría actualizada).`);
+    if (["auth_error", "network_error", "parse_error"].includes(syncStatus)) {
+      showSuccessBanner(`⚠️ ${data.message || "Error al sincronizar con Garmin Connect (" + syncStatus + ")."}`);
+      return;
+    }
+    if (syncStatus === "partial") {
+      showSuccessBanner(`⚠️ ${data.message || "Sincronización Garmin parcial: revisa el historial."}`);
+    } else if (syncStatus === "empty_from_garmin") {
+      showSuccessBanner(`ℹ️ ${data.message || "Garmin Connect devolvió 0 actividades en la consulta."}`);
+    } else {
+      showSuccessBanner(`✅ Garmin: ${newActs} actividades nuevas · ${existingActs} ya existentes (telemetría actualizada).`);
+    }
     _summitLoadedOnce = false;
     await Promise.all([
       loadDashboardSummary(true),
