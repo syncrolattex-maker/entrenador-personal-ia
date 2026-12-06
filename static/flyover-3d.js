@@ -582,7 +582,8 @@
       bounds: _track.bounds,
       fitBoundsOptions: { padding: 60, pitch: _reducedMotion ? 15 : 38, maxZoom: 15.5 },
       maxPitch: 68,
-      antialias: true
+      antialias: true,
+      attributionControl: false
     });
 
     _map.on("load", () => {

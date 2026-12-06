@@ -2503,29 +2503,50 @@ def get_garmin_activity_laps(activity_id: str) -> List[Dict[str, Any]]:
 def get_garmin_activity_details(activity_id: str, max_chart_size: int = 1500) -> Dict[str, Any]:
     """
     Fetches GPS polyline, time-series metrics (testing maxChartSize=1500 with fallback to 180),
-    and laps from Garmin API. Includes directPower, speed_mps, cadence, and downsamples if >2000 pts.
+    and laps from Garmin API. Prioritizes Personal API and falls back to read-only Garth OAuth.
+    Includes directPower, speed_mps, cadence, and downsamples if >2000 pts.
     """
-    bearer = _get_personal_api_token()
-    if not bearer:
-        return {"polyline": [], "splits": [], "hr_zones": [], "chart_series": {}, "laps": []}
-
     data = None
-    for chart_sz in (max_chart_size, 180) if max_chart_size != 180 else (180,):
-        try:
-            r = requests.get(
-                f"{PERSONAL_API_BASE}/activity-service/activity/{activity_id}/details",
-                params={"maxChartSize": chart_sz, "maxPolylineSize": 400},
-                headers={"Authorization": f"Bearer {bearer}"},
-                timeout=14,
-            )
-            if r.status_code == 200:
-                candidate = r.json()
-                if candidate and (candidate.get("activityDetailMetrics") or candidate.get("geoPolylineDTO")):
-                    data = candidate
-                    print(f"[Garmin Details] Loaded details for {activity_id} with maxChartSize={chart_sz}")
-                    break
-        except Exception as e:
-            print(f"[Garmin Details] Error fetching {activity_id} (maxChartSize={chart_sz}): {e}")
+    chart_sizes = (max_chart_size, 180) if max_chart_size != 180 else (180,)
+
+    bearer = _get_personal_api_token()
+    if bearer:
+        for chart_sz in chart_sizes:
+            try:
+                r = requests.get(
+                    f"{PERSONAL_API_BASE}/activity-service/activity/{activity_id}/details",
+                    params={"maxChartSize": chart_sz, "maxPolylineSize": 400},
+                    headers={"Authorization": f"Bearer {bearer}"},
+                    timeout=14,
+                )
+                if r.status_code == 200:
+                    candidate = r.json()
+                    if isinstance(candidate, dict) and (candidate.get("activityDetailMetrics") or candidate.get("geoPolylineDTO")):
+                        data = candidate
+                        print(f"[Garmin Details] Loaded details for {activity_id} with maxChartSize={chart_sz}")
+                        break
+            except Exception as e:
+                print(f"[Garmin Details] Error fetching {activity_id} (maxChartSize={chart_sz}): {e}")
+
+    if not data:
+        garth_client = _get_garth_client(allow_login=False)
+        if garth_client is not None:
+            for chart_sz in chart_sizes:
+                try:
+                    candidate = garth_client.connectapi(
+                        f"/activity-service/activity/{activity_id}/details",
+                        params={"maxChartSize": chart_sz, "maxPolylineSize": 400},
+                    )
+                    if isinstance(candidate, dict) and (candidate.get("activityDetailMetrics") or candidate.get("geoPolylineDTO")):
+                        data = candidate
+                        print(f"[Garmin Details] Loaded details via Garth OAuth for {activity_id} (maxChartSize={chart_sz})")
+                        break
+                except Exception as g_err:
+                    g_http = _extract_garth_http_info(g_err)
+                    print(
+                        f"[Garmin Details] Garth OAuth error for {activity_id} "
+                        f"(maxChartSize={chart_sz}): type={g_http['exception_type']} status={g_http['status_code']}"
+                    )
 
     if not data:
         return {"polyline": [], "splits": [], "hr_zones": [], "chart_series": {}, "laps": []}
