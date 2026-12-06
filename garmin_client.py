@@ -584,6 +584,47 @@ def _normalize_garmin_activities(raw_activities: List[dict]) -> List[dict]:
     return normalized
 
 
+def _extract_garth_http_info(g_err: Exception) -> Dict[str, Any]:
+    """Safely extracts HTTP status, sanitized reason, URL (scheme/host/path only), and exception type."""
+    from urllib.parse import urlsplit
+
+    resp = getattr(getattr(g_err, "error", None), "response", None) or getattr(g_err, "response", None)
+    raw_status = getattr(resp, "status_code", None)
+    try:
+        status_code = int(raw_status) if raw_status is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+
+    raw_reason = str(getattr(resp, "reason", "") or "").replace("\n", " ").replace("\r", " ").strip()
+    if raw_reason and any(
+        tok in raw_reason.lower()
+        for tok in ("bearer ", "apikey ", "oauth_", "cookie", "set-cookie", "jwt", "gcdc_", "authorization")
+    ):
+        reason = None
+    else:
+        reason = raw_reason[:80] if raw_reason else None
+
+    safe_url = None
+    raw_url = str(getattr(resp, "url", "") or "").strip()
+    if raw_url:
+        try:
+            parts = urlsplit(raw_url)
+            if parts.scheme and parts.hostname:
+                host = f"{parts.hostname}:{parts.port}" if parts.port else parts.hostname
+                safe_url = f"{parts.scheme}://{host}{parts.path}"
+            elif parts.path:
+                safe_url = parts.path
+        except Exception:
+            safe_url = None
+
+    return {
+        "status_code": status_code,
+        "reason": reason,
+        "url": safe_url,
+        "exception_type": type(g_err).__name__,
+    }
+
+
 def _classify_garth_read_error(g_err: Exception) -> str:
     """Classifies a Garth OAuth read error into auth_error, parse_error, or network_error."""
     resp = getattr(getattr(g_err, "error", None), "response", None) or getattr(g_err, "response", None)
@@ -640,6 +681,10 @@ def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict
         "sync_status": "auth_error",
         "channel": "none",
         "http_status": None,
+        "garth_http_status": None,
+        "garth_error_type": None,
+        "garth_error_reason": None,
+        "garth_error_url": None,
         "attempts": 0,
         "token_refreshed": None,
         "error_detail": None,
@@ -768,14 +813,35 @@ def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict
             diag["activities"] = _normalize_garmin_activities(raw_activities)
             return diag
         except Exception as g_err:
+            g_http = _extract_garth_http_info(g_err)
             g_status = _classify_garth_read_error(g_err)
+            diag["garth_http_status"] = g_http["status_code"]
+            diag["garth_error_type"] = g_status
+            diag["garth_error_reason"] = g_http["reason"]
+            diag["garth_error_url"] = g_http["url"]
+            garth_tag = (
+                f"HTTP {g_http['status_code']}"
+                if g_http["status_code"] is not None
+                else g_http["exception_type"]
+            )
             if not has_personal_key:
                 diag["channel"] = "garth_oauth"
                 diag["sync_status"] = g_status
-                diag["error_detail"] = f"Error en lectura Garth OAuth ({type(g_err).__name__})."
+                if g_http["status_code"] is not None:
+                    diag["http_status"] = g_http["status_code"]
+                diag["error_detail"] = f"Error en lectura Garth OAuth ({g_http['exception_type']}: {garth_tag})."
             else:
-                diag["error_detail"] = f"{diag['error_detail']} | Fallback Garth OAuth también falló ({type(g_err).__name__})."
-            print(f"[Garmin Garth OAuth] Read fallback error: {type(g_err).__name__}")
+                diag["error_detail"] = (
+                    f"{diag['error_detail']} | Fallback Garth OAuth también falló "
+                    f"({g_http['exception_type']}: {garth_tag})."
+                )
+            print(
+                f"[Garmin Garth OAuth] Read fallback error: "
+                f"type={g_http['exception_type']} "
+                f"status={g_http['status_code']} "
+                f"reason={g_http['reason']} "
+                f"url={g_http['url']}"
+            )
             return diag
 
     # 3. Fallback to garminconnect OAuth session only if safe/configured
@@ -835,6 +901,10 @@ def sync_garmin_incremental_with_diagnostics(
     last_diag: Dict[str, Any] = {
         "channel": "none",
         "http_status": None,
+        "garth_http_status": None,
+        "garth_error_type": None,
+        "garth_error_reason": None,
+        "garth_error_url": None,
         "attempts": 0,
         "token_refreshed": None,
         "error_detail": None,
@@ -848,6 +918,10 @@ def sync_garmin_incremental_with_diagnostics(
         last_diag = {
             "channel": res.get("channel") or "none",
             "http_status": res.get("http_status"),
+            "garth_http_status": res.get("garth_http_status"),
+            "garth_error_type": res.get("garth_error_type"),
+            "garth_error_reason": res.get("garth_error_reason"),
+            "garth_error_url": res.get("garth_error_url"),
             "attempts": total_attempts,
             "token_refreshed": res.get("token_refreshed"),
             "error_detail": res.get("error_detail"),
