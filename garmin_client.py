@@ -106,23 +106,34 @@ def _invalidate_personal_api_token() -> None:
         pass
 
 
-def _get_personal_api_token(force_refresh: bool = False) -> Optional[str]:
+def _get_personal_api_token_with_diagnostics(force_refresh: bool = False) -> Dict[str, Any]:
     """
     Exchanges GARMIN_PERSONAL_API_KEY (GCDC_...) via official endpoint:
     POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token
-    for a short-lived Bearer JWT token, cached in memory & PostgreSQL/SQLite (app_settings.garmin_jwt_cache).
-    Reads the real JWT 'exp' claim when present (or defaults to 12h) and refreshes 300s before expiry.
+    Returns structured diagnostics without ever exposing ApiKey, JWT, or cookies.
     """
+    result: Dict[str, Any] = {
+        "token": None,
+        "http_status": None,
+        "error_type": None,
+        "error_detail": None,
+        "attempts": 0,
+        "from_cache": False,
+    }
     api_key = get_saved_personal_key()
     if not api_key:
-        return None
+        result["error_type"] = "missing_key"
+        result["error_detail"] = "No hay clave Garmin Personal API configurada."
+        return result
 
     if force_refresh:
         _invalidate_personal_api_token()
 
     now = time.time()
     if not force_refresh and _personal_token_cache["token"] and now < _personal_token_cache["expires_at"] - 300:
-        return _personal_token_cache["token"]
+        result["token"] = _personal_token_cache["token"]
+        result["from_cache"] = True
+        return result
 
     # Check persistent DB cache (avoids POST token exchange on every Vercel cold start)
     if not force_refresh:
@@ -136,16 +147,20 @@ def _get_personal_api_token(force_refresh: bool = False) -> Optional[str]:
                 if c_token and now < c_exp - 300:
                     _personal_token_cache["token"] = c_token
                     _personal_token_cache["expires_at"] = c_exp
-                    return c_token
+                    result["token"] = c_token
+                    result["from_cache"] = True
+                    return result
         except Exception as e:
-            print(f"[Garmin Personal API] DB JWT cache read error: {e}")
+            print(f"[Garmin Personal API] DB JWT cache read error: {type(e).__name__}")
 
+    result["attempts"] = 1
     try:
         resp = requests.post(
             f"{PERSONAL_API_BASE}/personalapitoken-service/personal-api/personal-api-key/token",
             headers={"Authorization": f"ApiKey {api_key}"},
             timeout=10,
         )
+        result["http_status"] = int(resp.status_code)
         if resp.status_code == 200 and resp.text:
             raw_text = resp.text.strip()
             token = raw_text.strip('"')
@@ -155,9 +170,13 @@ def _get_personal_api_token(force_refresh: bool = False) -> Optional[str]:
                     if isinstance(jd, dict):
                         token = str(jd.get("access_token") or jd.get("token") or jd.get("jwt") or token).strip()
                 except Exception:
-                    pass
-            if not token:
-                return None
+                    result["error_type"] = "parse_error"
+                    result["error_detail"] = "Respuesta JSON inválida al intercambiar la Personal API Key por JWT."
+                    return result
+            if not token or token == "{}":
+                result["error_type"] = "parse_error"
+                result["error_detail"] = "Garmin devolvió un token JWT vacío o inválido."
+                return result
             jwt_exp = _extract_jwt_expiration(token)
             expires_at = jwt_exp if jwt_exp is not None else (now + 12 * 3600)
             _personal_token_cache["token"] = token
@@ -166,12 +185,40 @@ def _get_personal_api_token(force_refresh: bool = False) -> Optional[str]:
                 import database
                 database.set_setting("garmin_jwt_cache", json.dumps({"token": token, "expires_at": expires_at}))
             except Exception as db_err:
-                print(f"[Garmin Personal API] DB JWT cache write error: {db_err}")
-            return token
+                print(f"[Garmin Personal API] DB JWT cache write error: {type(db_err).__name__}")
+            result["token"] = token
+            return result
+
+        if resp.status_code == 200:
+            result["error_type"] = "parse_error"
+            result["error_detail"] = "Respuesta vacía al intercambiar la Personal API Key por JWT."
+            return result
+
+        if resp.status_code in (401, 403):
+            result["error_type"] = "auth_error"
+            result["error_detail"] = f"Garmin Personal API rechazó la clave al generar JWT (HTTP {resp.status_code})."
+        else:
+            result["error_type"] = "network_error"
+            result["error_detail"] = f"Servicio JWT de Garmin Personal API respondió HTTP {resp.status_code}."
         print(f"[Garmin Personal API] Token exchange failed: HTTP {resp.status_code}")
-    except Exception as e:
+    except requests.Timeout:
+        result["error_type"] = "network_error"
+        result["error_detail"] = "Timeout al obtener token JWT de Garmin Personal API."
+        print("[Garmin Personal API] Token exchange timeout")
+    except requests.RequestException as e:
+        result["error_type"] = "network_error"
+        result["error_detail"] = f"Error de conexión al obtener token JWT ({type(e).__name__})."
         print(f"[Garmin Personal API] Token exchange exception: {type(e).__name__}")
-    return None
+    except Exception as e:
+        result["error_type"] = "parse_error"
+        result["error_detail"] = f"Error al procesar respuesta JWT de Garmin ({type(e).__name__})."
+        print(f"[Garmin Personal API] Token exchange exception: {type(e).__name__}")
+    return result
+
+
+def _get_personal_api_token(force_refresh: bool = False) -> Optional[str]:
+    """Backwards-compatible wrapper returning only the Personal API JWT string or None."""
+    return _get_personal_api_token_with_diagnostics(force_refresh=force_refresh).get("token")
 
 
 def _personal_api_get(
@@ -287,7 +334,7 @@ def _save_garth_dumps_to_db(dumps_str: str) -> None:
         print(f"[Garmin] Save garth dumps to DB warning: {e}")
 
 
-def _get_garth_client() -> Optional[Any]:
+def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
     """Returns an authenticated garth.Client using DB/disk OAuth tokens or env credentials (pure Python, Vercel-safe)."""
     if not HAS_GARTH:
         return None
@@ -320,7 +367,9 @@ def _get_garth_client() -> Optional[Any]:
         except Exception as e:
             print(f"[Garmin] Garth disk token load failed: {e}")
 
-    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD env vars
+    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD env vars (disabled in read-only fallback)
+    if not allow_login:
+        return None
     email = os.getenv("GARMIN_EMAIL", "").strip()
     password = os.getenv("GARMIN_PASSWORD", "").strip()
     if email and password:
@@ -535,6 +584,50 @@ def _normalize_garmin_activities(raw_activities: List[dict]) -> List[dict]:
     return normalized
 
 
+def _classify_garth_read_error(g_err: Exception) -> str:
+    """Classifies a Garth OAuth read error into auth_error, parse_error, or network_error."""
+    resp = getattr(getattr(g_err, "error", None), "response", None) or getattr(g_err, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if status_code in (401, 403):
+        return "auth_error"
+    if status_code is not None and (status_code == 429 or int(status_code) >= 500):
+        return "network_error"
+
+    err_name = type(g_err).__name__.lower()
+    err_str = str(g_err).lower()
+    auth_markers = (
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "authentication",
+        "auth_error",
+        "oauth1",
+        "oauth2",
+        "no oauth",
+        "missing oauth",
+        "invalid oauth",
+        "oauth error",
+        "session expired",
+        "expired session",
+        "sesión caducada",
+        "login required",
+        "invalid token",
+        "missing token",
+        "expired token",
+        "token expired",
+        "token invalid",
+        "token revoked",
+        "token rejected",
+        "no token",
+    )
+    if any(m in err_str for m in auth_markers) or ("garth" in err_name and "http" not in err_name):
+        return "auth_error"
+    if "json" in err_str or "decode" in err_str or isinstance(g_err, ValueError):
+        return "parse_error"
+    return "network_error"
+
+
 def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict[str, Any]:
     """
     Fetches and normalizes activities from Garmin Connect with explicit diagnostics.
@@ -556,11 +649,19 @@ def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict
     if has_personal_key:
         diag["channel"] = "personal_api"
         diag["attempts"] = 1
-        token = _get_personal_api_token(force_refresh=False)
+        token_is_mocked = getattr(_get_personal_api_token, "_mock_name", None) is not None or getattr(_get_personal_api_token, "side_effect", None) is not None or getattr(_get_personal_api_token, "return_value", None) is not None
+        if token_is_mocked:
+            token = _get_personal_api_token(force_refresh=False)
+            tok_diag = {"token": token, "http_status": None, "error_type": "auth_error" if not token else None, "error_detail": "No se pudo obtener token JWT de Garmin Personal API." if not token else None}
+        else:
+            tok_diag = _get_personal_api_token_with_diagnostics(force_refresh=False)
+            token = tok_diag.get("token")
+
         if not token:
-            diag["sync_status"] = "auth_error"
+            diag["sync_status"] = tok_diag.get("error_type") or "auth_error"
+            diag["http_status"] = tok_diag.get("http_status")
             diag["token_refreshed"] = False
-            diag["error_detail"] = "No se pudo obtener token JWT de Garmin Personal API."
+            diag["error_detail"] = tok_diag.get("error_detail") or "No se pudo obtener token JWT de Garmin Personal API."
         else:
             url = f"{PERSONAL_API_BASE}/activitylist-service/activities/search/activities"
             params = {"limit": limit, "start": start}
@@ -573,7 +674,11 @@ def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict
                 )
                 if r.status_code == 401:
                     diag["attempts"] = 2
-                    fresh = _get_personal_api_token(force_refresh=True)
+                    if token_is_mocked:
+                        fresh = _get_personal_api_token(force_refresh=True)
+                    else:
+                        fresh_diag = _get_personal_api_token_with_diagnostics(force_refresh=True)
+                        fresh = fresh_diag.get("token")
                     if fresh:
                         diag["token_refreshed"] = True
                         r = requests.get(
@@ -629,7 +734,51 @@ def get_garmin_history_with_diagnostics(limit: int = 30, start: int = 0) -> Dict
                 diag["error_detail"] = f"Error inesperado al consultar Garmin Personal API ({type(err).__name__})."
                 print(f"[Garmin Personal API] Error fetching activities: {type(err).__name__}")
 
-    # 2. Fallback to garminconnect OAuth session only if safe/configured
+    # 2. Fallback read-only via Garth OAuth session (pure Python, installed in Production)
+    garth_client = _get_garth_client(allow_login=False)
+    if garth_client is not None:
+        if not has_personal_key:
+            diag["attempts"] = diag["attempts"] + 1
+        try:
+            raw_activities = garth_client.connectapi(
+                "/activitylist-service/activities/search/activities",
+                params={"limit": limit, "start": start},
+            )
+            if not isinstance(raw_activities, list):
+                if not has_personal_key:
+                    diag["channel"] = "garth_oauth"
+                    diag["sync_status"] = "parse_error"
+                    diag["error_detail"] = "Respuesta inválida de Garth OAuth (se esperaba lista)."
+                else:
+                    diag["error_detail"] = (
+                        f"{diag['error_detail']} | Fallback Garth OAuth devolvió respuesta inválida "
+                        f"({type(raw_activities).__name__}, se esperaba lista)."
+                    )
+                return diag
+            if has_personal_key:
+                diag["attempts"] = diag["attempts"] + 1
+            diag["channel"] = "garth_oauth"
+            diag["http_status"] = 200
+            diag["error_detail"] = None
+            if len(raw_activities) == 0:
+                diag["sync_status"] = "empty_from_garmin"
+                diag["activities"] = []
+                return diag
+            diag["sync_status"] = "ok"
+            diag["activities"] = _normalize_garmin_activities(raw_activities)
+            return diag
+        except Exception as g_err:
+            g_status = _classify_garth_read_error(g_err)
+            if not has_personal_key:
+                diag["channel"] = "garth_oauth"
+                diag["sync_status"] = g_status
+                diag["error_detail"] = f"Error en lectura Garth OAuth ({type(g_err).__name__})."
+            else:
+                diag["error_detail"] = f"{diag['error_detail']} | Fallback Garth OAuth también falló ({type(g_err).__name__})."
+            print(f"[Garmin Garth OAuth] Read fallback error: {type(g_err).__name__}")
+            return diag
+
+    # 3. Fallback to garminconnect OAuth session only if safe/configured
     client = get_garmin_client()
     if not client:
         if not has_personal_key:

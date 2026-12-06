@@ -116,6 +116,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
     def test_02_persistent_401_reports_auth_error_without_looping(self):
         with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", side_effect=["expired_jwt", "still_bad_jwt"]), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", side_effect=[_mock_resp(401), _mock_resp(401)]) as mock_get:
             res = garmin_client.get_garmin_history_with_diagnostics(limit=30, start=0)
@@ -130,6 +131,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
     def test_03_http_403_reports_auth_error(self):
         with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", return_value="jwt_ok"), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", return_value=_mock_resp(403)):
             res = garmin_client.get_garmin_history_with_diagnostics()
@@ -141,6 +143,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
         for exc in (requests.Timeout("timed out"), requests.ConnectionError("conn reset")):
             with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
                  patch.object(garmin_client, "_get_personal_api_token", return_value="jwt_ok"), \
+                 patch.object(garmin_client, "_get_garth_client", return_value=None), \
                  patch.object(garmin_client, "get_garmin_client", return_value=None), \
                  patch.object(garmin_client.requests, "get", side_effect=exc):
                 res = garmin_client.get_garmin_history_with_diagnostics()
@@ -150,6 +153,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
     def test_06_malformed_json_reports_parse_error(self):
         with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", return_value="jwt_ok"), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", return_value=_mock_resp(200, json_exc=ValueError("bad json"))):
             res = garmin_client.get_garmin_history_with_diagnostics()
@@ -159,6 +163,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
     def test_07_legitimate_200_empty_list_reports_empty_from_garmin(self):
         with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", return_value="jwt_ok"), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", return_value=_mock_resp(200, [])):
             res = garmin_client.get_garmin_history_with_diagnostics()
@@ -188,6 +193,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
         batch0 = [_fake_garmin_raw_act(str(1000 + i)) for i in range(30)]
         with patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", return_value="jwt_ok"), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", side_effect=[
                  _mock_resp(200, batch0),
@@ -201,6 +207,7 @@ class TestGarminSyncDiagnostics692(unittest.TestCase):
         with patch.object(garmin_client, "is_garmin_connected", return_value=True), \
              patch.object(garmin_client, "get_saved_personal_key", return_value="GCDC_TEST_KEY"), \
              patch.object(garmin_client, "_get_personal_api_token", side_effect=["expired", "expired2"]), \
+             patch.object(garmin_client, "_get_garth_client", return_value=None), \
              patch.object(garmin_client, "get_garmin_client", return_value=None), \
              patch.object(garmin_client.requests, "get", side_effect=[_mock_resp(401), _mock_resp(401)]), \
              patch.object(garmin_client, "send_workout_to_garmin_watch", side_effect=AssertionError("No Garmin write!")), \
