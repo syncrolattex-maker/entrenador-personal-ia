@@ -1,4 +1,4 @@
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -4760,6 +4760,109 @@ async def api_get_personal_heatmap(
         ref_date=ref_date,
     )
     return {"status": "ok", "heatmap": data}
+
+
+class RouteFromActivityPayload(BaseModel):
+    name: str
+    activity_id: str
+    apply_privacy: bool = True
+
+
+class PrivacyZonePayload(BaseModel):
+    label: str = "Casa"
+    lat: float
+    lon: float
+    radius_m: float = 250.0
+
+
+class TrainingGoalPayload(BaseModel):
+    period: str = "weekly"
+    sport_type: str = "all"
+    target_km: float = 0.0
+    target_sessions: int = 0
+    label: str = ""
+
+
+@app.get("/api/routes", dependencies=[Depends(require_owner_session)])
+async def api_get_routes():
+    return {"status": "ok", "routes": database.get_routes()}
+
+
+@app.post("/api/routes/from-activity", dependencies=[Depends(require_owner_session)])
+async def api_create_route_from_activity(payload: RouteFromActivityPayload):
+    if not payload.name or not payload.name.strip():
+        raise HTTPException(status_code=400, detail="Nombre de ruta requerido")
+    try:
+        res = database.create_route_from_activity(
+            name=payload.name.strip(),
+            activity_id=payload.activity_id,
+            apply_privacy=payload.apply_privacy,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return res
+
+
+@app.get("/api/routes/{route_id}/gpx", dependencies=[Depends(require_owner_session)])
+async def api_export_route_gpx(route_id: int, apply_privacy: bool = True):
+    res = database.get_route_gpx(route_id, apply_privacy=apply_privacy)
+    if not res:
+        raise HTTPException(status_code=404, detail="Ruta no encontrada")
+    gpx_xml, filename = res
+    return Response(
+        content=gpx_xml,
+        media_type="application/gpx+xml",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/privacy-zones", dependencies=[Depends(require_owner_session)])
+async def api_get_privacy_zones():
+    return {"status": "ok", "privacy_zones": database.get_privacy_zones()}
+
+
+@app.post("/api/privacy-zones", dependencies=[Depends(require_owner_session)])
+async def api_save_privacy_zone(payload: PrivacyZonePayload):
+    return database.save_privacy_zone(
+        label=payload.label,
+        lat=payload.lat,
+        lon=payload.lon,
+        radius_m=payload.radius_m,
+    )
+
+
+@app.delete("/api/privacy-zones/{zone_id}", dependencies=[Depends(require_owner_session)])
+async def api_delete_privacy_zone(zone_id: int):
+    return database.delete_privacy_zone(zone_id)
+
+
+@app.get("/api/goals", dependencies=[Depends(require_owner_session)])
+async def api_get_goals():
+    return {"status": "ok", "goals": database.get_training_goals()}
+
+
+@app.post("/api/goals", dependencies=[Depends(require_owner_session)])
+async def api_save_goal(payload: TrainingGoalPayload):
+    if payload.target_km <= 0 and payload.target_sessions <= 0:
+        raise HTTPException(status_code=400, detail="Define un objetivo de km o sesiones mayor que 0")
+    return database.save_training_goal(
+        period=payload.period,
+        sport_type=payload.sport_type,
+        target_km=payload.target_km,
+        target_sessions=payload.target_sessions,
+        label=payload.label,
+    )
+
+
+@app.get("/api/analytics/upward-trend", dependencies=[Depends(require_owner_session)])
+async def api_get_upward_trend(ref_date: Optional[str] = None):
+    report = database.get_upward_trend_report(ref_date=ref_date)
+    return {"status": "ok", "trend": report}
+
+
+@app.get("/api/gear/alerts", dependencies=[Depends(require_owner_session)])
+async def api_get_gear_alerts():
+    return {"status": "ok", "alerts": database.get_gear_wear_alerts()}
 
 
 # ==========================================

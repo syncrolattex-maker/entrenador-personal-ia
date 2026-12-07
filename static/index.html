@@ -853,6 +853,48 @@
             <div id="personal-heatmap-map" style="width:100%; height:360px; border-radius:18px; overflow:hidden; background:#151415; border:1px solid var(--stitch-border, #ECECEA);"></div>
             <p id="personal-heatmap-empty" class="body-sm-muted" style="display:none; margin-top:10px;">Sin trazas GPS almacenadas para este filtro todavía.</p>
           </div>
+
+          <!-- Tendencia Ascendente, Objetivos y Alertas de Material (Punto 6B) -->
+          <div class="glass-card summit-fitness-full" id="upward-trend-card">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+              <div>
+                <span class="label-caps" style="color:var(--accent-orange);">PROGRESIÓN SOSTENIBLE (+5% A +10%)</span>
+                <h2 class="headline-sm" style="margin:2px 0 0 0;">Tendencia Ascendente, Objetivos y Material</h2>
+              </div>
+              <span id="upward-trend-badge" class="pill-tag tabular-num">Calculando...</span>
+            </div>
+            <p id="upward-trend-reco" class="body-sm-muted" style="margin:0 0 12px 0;"></p>
+            <div id="upward-trend-weeks" style="display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:8px; margin-bottom:14px;"></div>
+
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:14px;">
+              <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                  <strong style="font-size:0.88rem;">Objetivos activos</strong>
+                  <button type="button" class="strava-chip-btn" onclick="promptNewTrainingGoal()" style="font-size:0.74rem; padding:4px 9px;">+ Objetivo</button>
+                </div>
+                <div id="training-goals-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+              <div>
+                <strong style="font-size:0.88rem; display:block; margin-bottom:8px;">Desgaste de Material</strong>
+                <div id="gear-wear-alerts-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Rutas Personales, Privacidad GPS y Exportación GPX (Punto 6A) -->
+          <div class="glass-card summit-fitness-full" id="personal-routes-card">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+              <div>
+                <span class="label-caps" style="color:var(--accent-orange);">RUTAS & EXPORTACIÓN GARMIN GPX</span>
+                <h2 class="headline-sm" style="margin:2px 0 0 0;">Rutas Guardadas y Privacidad GPS</h2>
+              </div>
+              <button type="button" class="strava-chip-btn" onclick="promptNewPrivacyZone()" style="font-size:0.74rem; padding:5px 10px;">+ Zona de privacidad</button>
+            </div>
+            <div id="privacy-zones-list" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;"></div>
+            <div id="personal-routes-list" style="display:flex; flex-direction:column; gap:8px;">
+              <p class="body-sm-muted">Aún no has guardado rutas personales. Crea una desde cualquier actividad con GPS.</p>
+            </div>
+          </div>
         </div>
 
         <!-- ===================== ANÁLISIS DE BIENESTAR Y RECUPERACIÓN (SUMMIT) ===================== -->

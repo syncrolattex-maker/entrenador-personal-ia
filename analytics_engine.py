@@ -1003,6 +1003,296 @@ def build_personal_heatmap(
     }
 
 
+def trim_polyline_privacy(
+    polyline: List[List[float]],
+    elevations: Optional[List[Optional[float]]] = None,
+    privacy_zones: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[List[float]], Optional[List[Optional[float]]]]:
+    """Masks/strips points falling inside enabled privacy zones while preserving valid route geometry."""
+    if not polyline or not privacy_zones:
+        return polyline, elevations
+
+    active_zones = [
+        z for z in privacy_zones
+        if int(z.get("enabled", 1) or 0) == 1 and float(z.get("radius_m") or 0) > 0
+    ]
+    if not active_zones:
+        return polyline, elevations
+
+    kept_poly: List[List[float]] = []
+    kept_elev: Optional[List[Optional[float]]] = [] if elevations and len(elevations) == len(polyline) else None
+
+    for idx, pt in enumerate(polyline):
+        if len(pt) < 2:
+            continue
+        lat, lon = float(pt[0]), float(pt[1])
+        inside = any(
+            _haversine_m_ae(lat, lon, float(z["lat"]), float(z["lon"])) <= float(z["radius_m"])
+            for z in active_zones
+        )
+        if not inside:
+            kept_poly.append([lat, lon])
+            if kept_elev is not None:
+                kept_elev.append(elevations[idx])
+
+    if len(kept_poly) < 2:
+        return polyline, elevations
+    return kept_poly, kept_elev
+
+
+def compute_route_profile(
+    polyline: List[List[float]],
+    elevations: Optional[List[Optional[float]]] = None,
+) -> Dict[str, Any]:
+    """Computes total distance, elevation gain/loss, min/max elevation, and sampled profile."""
+    if not polyline or len(polyline) < 2:
+        return {
+            "distance_m": 0.0,
+            "elevation_gain": 0.0,
+            "elevation_loss": 0.0,
+            "min_ele": None,
+            "max_ele": None,
+            "profile_points": [],
+        }
+
+    has_ele = bool(elevations and len(elevations) == len(polyline))
+    total_m = 0.0
+    gain = 0.0
+    loss = 0.0
+    valid_eles: List[float] = []
+    raw_profile: List[Dict[str, Any]] = []
+
+    prev_ele: Optional[float] = None
+    for i, pt in enumerate(polyline):
+        if i > 0:
+            total_m += _haversine_m_ae(
+                float(polyline[i - 1][0]),
+                float(polyline[i - 1][1]),
+                float(pt[0]),
+                float(pt[1]),
+            )
+        ele_val: Optional[float] = None
+        if has_ele and elevations[i] is not None:
+            ele_val = round(float(elevations[i]), 1)
+            valid_eles.append(ele_val)
+            if prev_ele is not None:
+                delta = ele_val - prev_ele
+                if delta > 0.3:
+                    gain += delta
+                elif delta < -0.3:
+                    loss += abs(delta)
+            prev_ele = ele_val
+        raw_profile.append({
+            "dist_km": round(total_m / 1000.0, 3),
+            "ele_m": ele_val,
+        })
+
+    if len(raw_profile) > 100:
+        step = (len(raw_profile) - 1) / 99.0
+        sampled_profile = [raw_profile[int(round(i * step))] for i in range(100)]
+    else:
+        sampled_profile = raw_profile
+
+    return {
+        "distance_m": round(total_m, 1),
+        "elevation_gain": round(gain, 1),
+        "elevation_loss": round(loss, 1),
+        "min_ele": round(min(valid_eles), 1) if valid_eles else None,
+        "max_ele": round(max(valid_eles), 1) if valid_eles else None,
+        "profile_points": sampled_profile,
+    }
+
+
+def build_gpx_xml(
+    name: str,
+    sport_type: str,
+    polyline: List[List[float]],
+    elevations: Optional[List[Optional[float]]] = None,
+) -> str:
+    """Builds a valid GPX 1.1 XML string for Garmin / GPS devices."""
+    from xml.sax.saxutils import escape
+
+    safe_name = escape((name or "AaronFit Route").strip())
+    safe_sport = escape((sport_type or "running").strip())
+    has_ele = bool(elevations and len(elevations) == len(polyline))
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<gpx version="1.1" creator="AaronFit" xmlns="http://www.topografix.com/GPX/1/1">',
+        "  <metadata>",
+        f"    <name>{safe_name}</name>",
+        "  </metadata>",
+        "  <trk>",
+        f"    <name>{safe_name}</name>",
+        f"    <type>{safe_sport}</type>",
+        "    <trkseg>",
+    ]
+    for i, pt in enumerate(polyline):
+        if len(pt) < 2:
+            continue
+        lat = round(float(pt[0]), 6)
+        lon = round(float(pt[1]), 6)
+        if has_ele and elevations[i] is not None:
+            ele = round(float(elevations[i]), 1)
+            lines.append(f'      <trkpt lat="{lat}" lon="{lon}"><ele>{ele}</ele></trkpt>')
+        else:
+            lines.append(f'      <trkpt lat="{lat}" lon="{lon}" />')
+    lines.extend([
+        "    </trkseg>",
+        "  </trk>",
+        "</gpx>",
+    ])
+    return "\n".join(lines)
+
+
+def evaluate_upward_trend_and_goals(
+    activities: List[Dict[str, Any]],
+    goals: Optional[List[Dict[str, Any]]] = None,
+    ref_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluates 4-week sustainable upward progression (+5% to +10% rule) and goal completion."""
+    ref_day = date.fromisoformat(ref_date[:10]) if ref_date else date.today()
+    # Align weeks ending on ref_day (4 rolling 7-day blocks: W-3, W-2, W-1, W0)
+    weeks: List[Dict[str, Any]] = []
+    for idx in range(3, -1, -1):
+        w_end = ref_day - timedelta(days=idx * 7)
+        w_start = w_end - timedelta(days=6)
+        s_iso, e_iso = w_start.isoformat(), w_end.isoformat()
+        w_acts = [
+            a for a in (activities or [])
+            if s_iso <= str(a.get("start_date") or "")[:10] <= e_iso
+        ]
+        km = round(sum(float(a.get("distance_km") or 0.0) for a in w_acts), 2)
+        dur_min = round(sum(float(a.get("duration_min") or 0.0) for a in w_acts), 1)
+        weeks.append({
+            "label": f"W-{idx}" if idx > 0 else "W0",
+            "start_date": s_iso,
+            "end_date": e_iso,
+            "sessions": len(w_acts),
+            "distance_km": km,
+            "duration_min": dur_min,
+        })
+
+    prev_km = weeks[2]["distance_km"]
+    curr_km = weeks[3]["distance_km"]
+    baseline_avg_km = round(sum(w["distance_km"] for w in weeks[:3]) / 3.0, 2)
+
+    wow_delta_pct: Optional[float] = None
+    if prev_km > 0:
+        wow_delta_pct = round(((curr_km - prev_km) / prev_km) * 100.0, 1)
+
+    vs_base_pct: Optional[float] = None
+    if baseline_avg_km > 0:
+        vs_base_pct = round(((curr_km - baseline_avg_km) / baseline_avg_km) * 100.0, 1)
+
+    if curr_km == 0 and prev_km == 0:
+        trend_status = "no_data"
+        recommendation = "Registra o sincroniza sesiones en Garmin para calcular tu tendencia."
+    elif wow_delta_pct is not None and 5.0 <= wow_delta_pct <= 10.0:
+        trend_status = "sweet_spot"
+        recommendation = "Progresión óptima (+5% a +10%): mantén el estímulo sostenible."
+    elif wow_delta_pct is not None and wow_delta_pct > 12.0:
+        trend_status = "overload_risk"
+        recommendation = "Subida rápida (>+12%): modera intensidad o planifica descarga ligera."
+    elif wow_delta_pct is not None and 0.0 <= wow_delta_pct < 5.0:
+        trend_status = "building"
+        recommendation = "Carga estable/ligera al alza: puedes sumar +5% la próxima semana si hay buena HRV."
+    else:
+        trend_status = "deload_or_drop"
+        recommendation = "Volumen por debajo de la semana previa: útil si estás descargando; retoma progresión gradual."
+
+    # Evaluate active goals
+    month_start = ref_day.replace(day=1).isoformat()
+    ref_iso = ref_day.isoformat()
+    w0_start = weeks[3]["start_date"]
+
+    goal_progress: List[Dict[str, Any]] = []
+    for g in (goals or []):
+        if int(g.get("active", 1) or 0) != 1:
+            continue
+        period = str(g.get("period") or "weekly").lower()
+        sport_f = str(g.get("sport_type") or "all").lower()
+        p_start = w0_start if period == "weekly" else month_start
+
+        matching = [
+            a for a in (activities or [])
+            if p_start <= str(a.get("start_date") or "")[:10] <= ref_iso
+            and (sport_f in ("", "all", "todos", "todo") or str(a.get("sport_type") or "").lower() == sport_f)
+        ]
+        done_km = round(sum(float(a.get("distance_km") or 0.0) for a in matching), 2)
+        done_sessions = len(matching)
+        target_km = float(g.get("target_km") or 0.0)
+        target_sessions = int(g.get("target_sessions") or 0)
+
+        pct_km = round(min(100.0, (done_km / target_km) * 100.0), 1) if target_km > 0 else None
+        pct_sess = round(min(100.0, (done_sessions / target_sessions) * 100.0), 1) if target_sessions > 0 else None
+
+        goal_progress.append({
+            "id": g.get("id"),
+            "label": g.get("label") or f"Objetivo {period}",
+            "period": period,
+            "sport_type": sport_f,
+            "target_km": target_km,
+            "done_km": done_km,
+            "pct_km": pct_km,
+            "target_sessions": target_sessions,
+            "done_sessions": done_sessions,
+            "pct_sessions": pct_sess,
+            "completed": bool(
+                (target_km <= 0 or done_km >= target_km)
+                and (target_sessions <= 0 or done_sessions >= target_sessions)
+                and (target_km > 0 or target_sessions > 0)
+            ),
+        })
+
+    return {
+        "ref_date": ref_iso,
+        "weeks": weeks,
+        "current_week_km": curr_km,
+        "previous_week_km": prev_km,
+        "baseline_3w_avg_km": baseline_avg_km,
+        "wow_delta_pct": wow_delta_pct,
+        "vs_baseline_pct": vs_base_pct,
+        "trend_status": trend_status,
+        "recommendation": recommendation,
+        "goals": goal_progress,
+    }
+
+
+def evaluate_gear_wear_alerts(gear_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Evaluates wear percentage and replacement alerts for shoes and cycling gear."""
+    alerts: List[Dict[str, Any]] = []
+    for g in (gear_list or []):
+        if int(g.get("active", 1) or 0) != 1:
+            continue
+        g_type = str(g.get("gear_type") or "shoes").lower()
+        default_limit = 4000.0 if g_type in ("bike", "cycling", "bici") else 650.0
+        limit_km = float(g.get("alert_km") or 0.0) or default_limit
+        total_km = float(g.get("total_km") if g.get("total_km") is not None else (float(g.get("initial_km") or 0.0) + float(g.get("logged_km") or 0.0)))
+        wear_pct = round((total_km / limit_km) * 100.0, 1) if limit_km > 0 else 0.0
+        remaining_km = round(max(0.0, limit_km - total_km), 1)
+
+        if wear_pct >= 100.0:
+            status = "replace"
+        elif wear_pct >= 80.0:
+            status = "warning"
+        else:
+            status = "ok"
+
+        alerts.append({
+            "id": g.get("id"),
+            "name": g.get("name"),
+            "gear_type": g_type,
+            "brand": g.get("brand") or "",
+            "total_km": round(total_km, 1),
+            "alert_km": round(limit_km, 1),
+            "remaining_km": remaining_km,
+            "wear_pct": wear_pct,
+            "status": status,
+        })
+    return alerts
+
+
 def summarize_activities_period(
     activities: List[Dict[str, Any]],
     start_date: str,

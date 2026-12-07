@@ -441,7 +441,7 @@ def init_db() -> None:
         coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
         adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
         autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
-        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "2"
+        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "3"
     except Exception:
         try:
             conn.rollback()
@@ -479,7 +479,7 @@ def init_db() -> None:
                 cur.execute(
                     f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
                     f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_multidevice_v1", "2"),
+                    ("schema_version_multidevice_v1", "3"),
                 )
             conn.commit()
             _DB_INITIALIZED = True
@@ -724,6 +724,46 @@ def init_db() -> None:
     except Exception as e:
         print(f"[DB] Gear migration note: {e}")
 
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS routes (
+            id {id_col},
+            name TEXT NOT NULL,
+            sport_type TEXT NOT NULL,
+            distance_m REAL DEFAULT 0,
+            elevation_gain REAL DEFAULT 0,
+            elevation_loss REAL DEFAULT 0,
+            polyline_json TEXT NOT NULL,
+            elevations_json TEXT,
+            source_activity_id TEXT,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS privacy_zones (
+            id {id_col},
+            label TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL,
+            radius_m REAL DEFAULT 250,
+            enabled INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS training_goals (
+            id {id_col},
+            period TEXT NOT NULL,
+            sport_type TEXT DEFAULT 'all',
+            target_km REAL DEFAULT 0,
+            target_sessions INTEGER DEFAULT 0,
+            label TEXT DEFAULT '',
+            active INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
@@ -909,7 +949,7 @@ def init_db() -> None:
         "schema_version_autonomous_coach_v1",
         "schema_version_multidevice_v1",
     ):
-        ver_val = "2" if ver_key in ("schema_version_adaptive_v1", "schema_version_multidevice_v1") else "1"
+        ver_val = "3" if ver_key == "schema_version_multidevice_v1" else ("2" if ver_key == "schema_version_adaptive_v1" else "1")
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -2717,6 +2757,216 @@ def get_personal_heatmap_data(
         days=days,
         ref_date=ref_date,
     )
+
+
+def save_privacy_zone(label: str, lat: float, lon: float, radius_m: float = 250.0) -> Dict[str, Any]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    now_str = datetime.now().isoformat()
+    cur.execute(
+        f"INSERT INTO privacy_zones (label, lat, lon, radius_m, enabled, created_at) VALUES ({','.join([p]*6)})",
+        ((label or "Casa").strip(), float(lat), float(lon), max(50.0, float(radius_m or 250.0)), 1, now_str),
+    )
+    cur.execute("SELECT MAX(id) FROM privacy_zones")
+    row = cur.fetchone()
+    zone_id = int(row[0]) if row and row[0] is not None else None
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "id": zone_id, "label": (label or "Casa").strip()}
+
+
+def get_privacy_zones() -> List[Dict[str, Any]]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM privacy_zones ORDER BY id DESC")
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows
+
+
+def delete_privacy_zone(zone_id: int) -> Dict[str, Any]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(f"DELETE FROM privacy_zones WHERE id = {p}", (int(zone_id),))
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "deleted_id": int(zone_id)}
+
+
+def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool = True) -> Dict[str, Any]:
+    import analytics_engine
+
+    act = get_activity_detail(str(activity_id))
+    if not act:
+        raise ValueError("Actividad no encontrada")
+    poly = act.get("polyline") or []
+    if len(poly) < 2:
+        raise ValueError("La actividad no tiene polilínea GPS")
+
+    elevs = (act.get("chart_series") or {}).get("elevation")
+    if elevs and len(elevs) != len(poly):
+        elevs = None
+
+    if apply_privacy:
+        zones = get_privacy_zones()
+        poly, elevs = analytics_engine.trim_polyline_privacy(poly, elevs, zones)
+
+    profile = analytics_engine.compute_route_profile(poly, elevs)
+    sport = act.get("sport_type") or "running"
+    now_str = datetime.now().isoformat()
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(
+        f"""INSERT INTO routes
+            (name, sport_type, distance_m, elevation_gain, elevation_loss, polyline_json, elevations_json, source_activity_id, created_at)
+            VALUES ({','.join([p]*9)})""",
+        (
+            name.strip(),
+            sport,
+            profile["distance_m"],
+            profile["elevation_gain"],
+            profile["elevation_loss"],
+            json.dumps(poly),
+            json.dumps(elevs) if elevs else None,
+            str(activity_id),
+            now_str,
+        ),
+    )
+    cur.execute("SELECT MAX(id) FROM routes")
+    row = cur.fetchone()
+    route_id = int(row[0]) if row and row[0] is not None else None
+    conn.commit()
+    conn.close()
+
+    return {
+        "status": "ok",
+        "route_id": route_id,
+        "name": name.strip(),
+        "sport_type": sport,
+        "profile": profile,
+    }
+
+
+def get_routes() -> List[Dict[str, Any]]:
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM routes ORDER BY id DESC")
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+
+    for r in rows:
+        try:
+            poly = json.loads(r.get("polyline_json") or "[]")
+        except Exception:
+            poly = []
+        try:
+            elevs = json.loads(r["elevations_json"]) if r.get("elevations_json") else None
+        except Exception:
+            elevs = None
+        r["polyline"] = poly
+        r["profile"] = analytics_engine.compute_route_profile(poly, elevs)
+    return rows
+
+
+def get_route_gpx(route_id: int, apply_privacy: bool = True) -> Optional[Tuple[str, str]]:
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(f"SELECT * FROM routes WHERE id = {p}", (int(route_id),))
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    if not rows:
+        return None
+    r = rows[0]
+    try:
+        poly = json.loads(r.get("polyline_json") or "[]")
+    except Exception:
+        poly = []
+    try:
+        elevs = json.loads(r["elevations_json"]) if r.get("elevations_json") else None
+    except Exception:
+        elevs = None
+
+    if apply_privacy:
+        zones = get_privacy_zones()
+        poly, elevs = analytics_engine.trim_polyline_privacy(poly, elevs, zones)
+
+    gpx_xml = analytics_engine.build_gpx_xml(r.get("name") or "Ruta", r.get("sport_type") or "running", poly, elevs)
+    safe_filename = re.sub(r"[^a-zA-Z0-9_-]+", "_", (r.get("name") or f"route_{route_id}").strip()).strip("_") or f"route_{route_id}"
+    return gpx_xml, f"{safe_filename}.gpx"
+
+
+def save_training_goal(
+    period: str,
+    sport_type: str = "all",
+    target_km: float = 0.0,
+    target_sessions: int = 0,
+    label: str = "",
+) -> Dict[str, Any]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    now_str = datetime.now().isoformat()
+    clean_period = "monthly" if str(period or "").lower() == "monthly" else "weekly"
+    clean_sport = (sport_type or "all").strip().lower()
+    clean_label = (label or f"Objetivo {clean_period} ({clean_sport})").strip()
+    cur.execute(
+        f"""INSERT INTO training_goals (period, sport_type, target_km, target_sessions, label, active, created_at)
+            VALUES ({','.join([p]*7)})""",
+        (clean_period, clean_sport, float(target_km or 0.0), int(target_sessions or 0), clean_label, 1, now_str),
+    )
+    cur.execute("SELECT MAX(id) FROM training_goals")
+    row = cur.fetchone()
+    goal_id = int(row[0]) if row and row[0] is not None else None
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "id": goal_id, "label": clean_label}
+
+
+def get_training_goals() -> List[Dict[str, Any]]:
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM training_goals WHERE active = 1 ORDER BY id DESC")
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows
+
+
+def get_upward_trend_report(ref_date: Optional[str] = None) -> Dict[str, Any]:
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT external_id, sport_type, distance_km, duration_min, start_date FROM activities ORDER BY start_date DESC LIMIT 400")
+    acts = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+
+    goals = get_training_goals()
+    return analytics_engine.evaluate_upward_trend_and_goals(acts, goals=goals, ref_date=ref_date)
+
+
+def get_gear_wear_alerts() -> List[Dict[str, Any]]:
+    import analytics_engine
+
+    gear = get_gear_list()
+    return analytics_engine.evaluate_gear_wear_alerts(gear)
 
 
 def get_personal_records() -> List[Dict[str, Any]]:

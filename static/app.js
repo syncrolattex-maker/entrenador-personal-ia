@@ -4553,6 +4553,12 @@ async function loadSegmentsList() {
   if (typeof loadPersonalHeatmap === "function") {
     loadPersonalHeatmap();
   }
+  if (typeof loadUpwardTrendAndGear === "function") {
+    loadUpwardTrendAndGear();
+  }
+  if (typeof loadRoutesAndPrivacy === "function") {
+    loadRoutesAndPrivacy();
+  }
 }
 
 let _heatmapMap = null;
@@ -4695,6 +4701,150 @@ async function openSegmentProgression(segmentId) {
   } catch (e) {
     panel.innerHTML = `<span class="body-sm-muted">Error al cargar la progresión.</span>`;
   }
+}
+
+async function loadUpwardTrendAndGear() {
+  const weeksEl = document.getElementById("upward-trend-weeks");
+  const badgeEl = document.getElementById("upward-trend-badge");
+  const recoEl = document.getElementById("upward-trend-reco");
+  const goalsEl = document.getElementById("training-goals-list");
+  const alertsEl = document.getElementById("gear-wear-alerts-list");
+  if (!weeksEl) return;
+
+  try {
+    const [tRes, gRes] = await Promise.all([
+      aaronfitAuthFetch("/api/analytics/upward-trend"),
+      aaronfitAuthFetch("/api/gear/alerts"),
+    ]);
+    if (tRes.ok) {
+      const tData = (await tRes.json()).trend || {};
+      const statusLabels = {
+        sweet_spot: { text: "Zona Óptima (+5–10%)", color: "#15803D" },
+        building: { text: "Construcción", color: "#0066B3" },
+        overload_risk: { text: "Riesgo sobrecarga", color: "#BA1A1A" },
+        deload_or_drop: { text: "Descarga / Bajada", color: "#B45309" },
+        no_data: { text: "Sin datos", color: "#6B7280" },
+      };
+      const st = statusLabels[tData.trend_status] || statusLabels.no_data;
+      if (badgeEl) {
+        const wow = tData.wow_delta_pct != null ? ` (${tData.wow_delta_pct > 0 ? "+" : ""}${tData.wow_delta_pct}%)` : "";
+        badgeEl.textContent = `${st.text}${wow}`;
+        badgeEl.style.color = st.color;
+      }
+      if (recoEl) recoEl.textContent = tData.recommendation || "";
+      weeksEl.innerHTML = (tData.weeks || []).map(w => `
+        <div style="padding:10px; border-radius:14px; background:var(--stitch-bg, #F5F5F4); border:1px solid var(--stitch-border, #ECECEA);">
+          <div class="body-xs" style="font-weight:700;">${w.label}</div>
+          <div class="tabular-num" style="font-size:1.02rem; font-weight:800; margin:2px 0;">${w.distance_km} km</div>
+          <div class="body-xs tabular-num">${w.sessions} ses. · ${Math.round(w.duration_min)}m</div>
+        </div>
+      `).join("");
+
+      if (goalsEl) {
+        const goals = tData.goals || [];
+        goalsEl.innerHTML = goals.length
+          ? goals.map(g => `
+              <div style="padding:9px 11px; border-radius:14px; background:var(--stitch-bg, #F5F5F4); font-size:0.84rem;">
+                <div style="display:flex; justify-content:space-between; gap:6px;">
+                  <strong>${g.label}</strong>
+                  <span class="tabular-num" style="color:${g.completed ? '#15803D' : 'var(--accent-orange)'};">${g.done_km}/${g.target_km} km</span>
+                </div>
+              </div>
+            `).join("")
+          : `<span class="body-xs">Sin objetivos activos. Pulsa «+ Objetivo» para fijar una meta semanal o mensual.</span>`;
+      }
+    }
+
+    if (gRes.ok && alertsEl) {
+      const alerts = (await gRes.json()).alerts || [];
+      const colorMap = { replace: "#BA1A1A", warning: "#B45309", ok: "#15803D" };
+      alertsEl.innerHTML = alerts.length
+        ? alerts.map(a => `
+            <div style="padding:9px 11px; border-radius:14px; background:var(--stitch-bg, #F5F5F4); display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:0.84rem;">
+              <div>
+                <strong>${a.name}</strong>
+                <div class="body-xs tabular-num">${a.total_km} / ${a.alert_km} km</div>
+              </div>
+              <span class="pill-tag tabular-num" style="color:${colorMap[a.status] || '#6B7280'};">${a.wear_pct}%</span>
+            </div>
+          `).join("")
+        : `<span class="body-xs">Sin material registrado.</span>`;
+    }
+  } catch (e) {}
+}
+
+async function promptNewTrainingGoal() {
+  const label = window.prompt("Nombre del objetivo (ej. Base semanal 30 km):", "Base semanal 30 km");
+  if (!label || !label.trim()) return;
+  const kmRaw = window.prompt("Kilómetros objetivo:", "30");
+  const targetKm = Number(kmRaw) || 0;
+  if (targetKm <= 0) return;
+  try {
+    const res = await aaronfitAuthFetch("/api/goals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ period: "weekly", sport_type: "all", target_km: targetKm, label: label.trim() }),
+    });
+    if (res.ok) await loadUpwardTrendAndGear();
+  } catch (e) {}
+}
+
+async function loadRoutesAndPrivacy() {
+  const routesEl = document.getElementById("personal-routes-list");
+  const pzEl = document.getElementById("privacy-zones-list");
+  if (!routesEl) return;
+  try {
+    const [rRes, pRes] = await Promise.all([
+      aaronfitAuthFetch("/api/routes"),
+      aaronfitAuthFetch("/api/privacy-zones"),
+    ]);
+    if (pRes.ok && pzEl) {
+      const zones = (await pRes.json()).privacy_zones || [];
+      pzEl.innerHTML = zones.map(z => `
+        <span class="pill-tag tabular-num">${z.label} (${Math.round(z.radius_m)} m)
+          <button type="button" onclick="deletePrivacyZoneItem(${z.id})" style="background:none; border:none; margin-left:4px; cursor:pointer; color:inherit;">×</button>
+        </span>
+      `).join("");
+    }
+    if (rRes.ok) {
+      const routes = (await rRes.json()).routes || [];
+      routesEl.innerHTML = routes.length
+        ? routes.map(r => `
+            <div class="segment-card-row" style="flex-direction:row; justify-content:space-between; align-items:center;">
+              <div>
+                <strong style="font-size:0.9rem;">${r.name}</strong>
+                <div class="body-xs tabular-num">${((r.distance_m || 0) / 1000).toFixed(2)} km · +${Math.round(r.elevation_gain || 0)} m · ${r.sport_type}</div>
+              </div>
+              <a class="strava-chip-btn" href="/api/routes/${r.id}/gpx" download style="text-decoration:none; font-size:0.75rem; padding:5px 10px;">Descargar GPX</a>
+            </div>
+          `).join("")
+        : `<p class="body-sm-muted">Aún no has guardado rutas personales. Crea una desde cualquier actividad con GPS.</p>`;
+    }
+  } catch (e) {}
+}
+
+async function promptNewPrivacyZone() {
+  const label = window.prompt("Nombre de la zona privada (ej. Casa):", "Casa");
+  if (!label || !label.trim()) return;
+  const lat = Number(window.prompt("Latitud:", "40.4168"));
+  const lon = Number(window.prompt("Longitud:", "-3.7038"));
+  const radius = Number(window.prompt("Radio en metros:", "250")) || 250;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  try {
+    const res = await aaronfitAuthFetch("/api/privacy-zones", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: label.trim(), lat, lon, radius_m: radius }),
+    });
+    if (res.ok) await loadRoutesAndPrivacy();
+  } catch (e) {}
+}
+
+async function deletePrivacyZoneItem(zoneId) {
+  try {
+    const res = await aaronfitAuthFetch(`/api/privacy-zones/${zoneId}`, { method: "DELETE" });
+    if (res.ok) await loadRoutesAndPrivacy();
+  } catch (e) {}
 }
 
 async function createSegmentFromActivity(externalId, defaultName) {
