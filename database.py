@@ -339,8 +339,52 @@ def _ensure_adaptive_tables(cur, id_col: str) -> None:
     )
 
 
+def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
+    """Idempotent migration for Phase 2.1/2.3/3.3 multi-device, elevation_source, and athlete_profiles."""
+    cols = [("user_id", "TEXT DEFAULT 'aaron'"), ("elevation_source", "TEXT DEFAULT 'device'")]
+    if is_pg:
+        for col_name, col_type in cols:
+            cur.execute(f"ALTER TABLE activities ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        cur.execute("PRAGMA table_info(activities)")
+        existing_cols = [r[1] for r in cur.fetchall()]
+        for col_name, col_type in cols:
+            if col_name not in existing_cols:
+                cur.execute(f"ALTER TABLE activities ADD COLUMN {col_name} {col_type}")
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS device_connections (
+            id {id_col},
+            user_id TEXT NOT NULL DEFAULT 'aaron',
+            provider TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'connected',
+            account_label TEXT,
+            metadata_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(user_id, provider)
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS athlete_profiles (
+            user_id TEXT PRIMARY KEY,
+            age INTEGER,
+            weight_kg REAL,
+            height_cm REAL,
+            max_hr INTEGER,
+            resting_hr INTEGER,
+            threshold_pace_sec_km REAL,
+            ftp_w REAL,
+            weekly_days_target INTEGER DEFAULT 4,
+            equipment_json TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
+
 def init_db() -> None:
-    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive)."""
+    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive + Multidevice)."""
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
@@ -350,19 +394,21 @@ def init_db() -> None:
     id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
     ph = "%s" if is_pg else "?"
 
-    # Fast-path on Vercel cold starts: check independent Garmin, Coach, and Adaptive schema versions
+    # Fast-path on Vercel cold starts: check independent Garmin, Coach, Adaptive, and Multidevice schema versions
     garmin_v3_ok = False
     coach_v1_ok = False
     adaptive_v1_ok = False
     autonomous_v1_ok = False
+    multidevice_v1_ok = False
     try:
         cur.execute(
-            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph}, {ph})",
+            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph}, {ph}, {ph})",
             (
                 "schema_version_garmin_sync_v3",
                 "schema_version_coach_v1",
                 "schema_version_adaptive_v1",
                 "schema_version_autonomous_coach_v1",
+                "schema_version_multidevice_v1",
             ),
         )
         ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
@@ -370,18 +416,19 @@ def init_db() -> None:
         coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
         adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
         autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
+        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "1"
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
 
-    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok and autonomous_v1_ok:
+    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok and autonomous_v1_ok and multidevice_v1_ok:
         conn.close()
         _DB_INITIALIZED = True
         return
 
-    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok or not autonomous_v1_ok):
+    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok or not autonomous_v1_ok or not multidevice_v1_ok):
         try:
             if not coach_v1_ok:
                 _ensure_coach_tables(cur, id_col)
@@ -401,6 +448,13 @@ def init_db() -> None:
                     f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
                     f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                     ("schema_version_autonomous_coach_v1", "1"),
+                )
+            if not multidevice_v1_ok:
+                _ensure_multidevice_tables(cur, is_pg, id_col)
+                cur.execute(
+                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    ("schema_version_multidevice_v1", "1"),
                 )
             conn.commit()
             _DB_INITIALIZED = True
@@ -803,6 +857,7 @@ def init_db() -> None:
         "schema_version_coach_v1",
         "schema_version_adaptive_v1",
         "schema_version_autonomous_coach_v1",
+        "schema_version_multidevice_v1",
     ):
         ver_val = "2" if ver_key == "schema_version_adaptive_v1" else "1"
         cur.execute(
