@@ -265,6 +265,7 @@ async def get_intervals_history() -> List[dict]:
             try:
                 database.upsert_activities(garmin_acts)
             except Exception as e:
+                database.rollback_session_if_in_error()
                 print(f"[DB] Upsert fallback error: {e}")
             return [
                 {
@@ -2287,6 +2288,7 @@ def _load_plan_state() -> dict:
         if raw:
             return json.loads(raw)
     except Exception as e:
+        database.rollback_session_if_in_error()
         print(f"[PlanState] DB read error: {e}")
     try:
         if os.path.exists(PLAN_STATE_FILE):
@@ -2630,6 +2632,7 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
         cancelled_raw = database.get_setting("cancelled_plan_dates")
         cancelled_dates = set(json.loads(cancelled_raw)) if cancelled_raw else set()
     except Exception:
+        database.rollback_session_if_in_error()
         cancelled_dates = set()
 
     dias = []
@@ -2724,6 +2727,7 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         raw_cancelled = database.get_setting("cancelled_plan_dates")
         cancelled_dates = set(json.loads(raw_cancelled)) if raw_cancelled else set()
     except Exception:
+        database.rollback_session_if_in_error()
         cancelled_dates = set()
 
     completed_by_date: dict = {}

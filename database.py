@@ -23,9 +23,46 @@ LOCAL_DB_PATH = (
 
 _PG_POOL = None
 _PG_POOL_LOCK = threading.Lock()
+_INIT_DB_LOCK = threading.Lock()
+_PG_INIT_ADVISORY_LOCK_SQL = "SELECT pg_advisory_lock(hashtext('aaronfit_init_db_v1'))"
+_PG_INIT_ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtext('aaronfit_init_db_v1'))"
 _SESSION_CONN_VAR: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
     "aaronfit_db_session_conn", default=None
 )
+
+
+def _is_pg_conn_in_error(raw_conn) -> bool:
+    """Returns True when a PostgreSQL connection is in an aborted transaction (INERROR)."""
+    if raw_conn is None:
+        return False
+    try:
+        status_fn = getattr(raw_conn, "get_transaction_status", None)
+        if callable(status_fn):
+            # psycopg2.extensions.TRANSACTION_STATUS_INERROR == 3
+            return status_fn() == 3
+        info = getattr(raw_conn, "info", None)
+        if info is not None:
+            tx_status = getattr(info, "transaction_status", None)
+            if tx_status is not None:
+                return getattr(tx_status, "value", tx_status) == 3 or str(tx_status).endswith("INERROR")
+    except Exception:
+        pass
+    return False
+
+
+def rollback_session_if_in_error() -> bool:
+    """Rolls back the active db_session connection ONLY if it is in PostgreSQL INERROR state."""
+    slot = _SESSION_CONN_VAR.get()
+    if isinstance(slot, dict):
+        proxy = slot.get("proxy")
+        if proxy is not None and not getattr(proxy, "_is_sqlite", False):
+            if _is_pg_conn_in_error(getattr(proxy, "_raw", None)):
+                try:
+                    proxy.rollback()
+                except Exception:
+                    pass
+                return True
+    return False
 
 
 class _TimedCursor:
@@ -123,10 +160,16 @@ def _acquire_raw_conn() -> Tuple[Any, bool, Any]:
         if pg_pool is not None:
             try:
                 raw = pg_pool.getconn()
-                # Verify connection is alive
+                # Verify connection is alive and not in aborted state
                 if getattr(raw, "closed", 0):
                     pg_pool.putconn(raw, close=True)
                     raw = pg_pool.getconn()
+                elif _is_pg_conn_in_error(raw):
+                    try:
+                        raw.rollback()
+                    except Exception:
+                        pg_pool.putconn(raw, close=True)
+                        raw = pg_pool.getconn()
                 perf_monitor.add_metric("db_connect_ms", (time.perf_counter() - t0) * 1000.0, count_key="db_connect_count")
 
                 def _release_pg(c):
@@ -205,6 +248,11 @@ def _get_conn():
         if existing_proxy is not None:
             # Reuse if Postgres or same thread for SQLite
             if not existing_proxy._is_sqlite or session_slot.get("thread_id") == cur_tid:
+                if not existing_proxy._is_sqlite and _is_pg_conn_in_error(existing_proxy._raw):
+                    try:
+                        existing_proxy.rollback()
+                    except Exception:
+                        pass
                 perf_monitor.inc_counter("db_reused_count", 1)
                 return existing_proxy
         else:
@@ -339,18 +387,87 @@ def _ensure_adaptive_tables(cur, id_col: str) -> None:
     )
 
 
-def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
-    """Idempotent migration for Phase 2.1/2.3/3.3 multi-device, elevation_source, and athlete_profiles."""
-    cols = [("user_id", "TEXT DEFAULT 'aaron'"), ("elevation_source", "TEXT DEFAULT 'device'")]
+def _table_exists(cur, is_pg: bool, table_name: str) -> bool:
+    """Checks whether a table exists in PostgreSQL or SQLite without aborting the transaction."""
     if is_pg:
-        for col_name, col_type in cols:
-            cur.execute(f"ALTER TABLE activities ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{table_name}",))
     else:
-        cur.execute("PRAGMA table_info(activities)")
-        existing_cols = [r[1] for r in cur.fetchall()]
-        for col_name, col_type in cols:
-            if col_name not in existing_cols:
-                cur.execute(f"ALTER TABLE activities ADD COLUMN {col_name} {col_type}")
+        cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def _exec_ddl_savepoint(cur, is_pg: bool, sp_name: str, fn, label: str = "DDL") -> None:
+    """Executes optional DDL inside a SAVEPOINT so a non-fatal failure never aborts the outer transaction."""
+    try:
+        cur.execute(f"SAVEPOINT {sp_name}")
+        fn()
+        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+    except Exception as e:
+        print(f"[DB] {label} note: {e}")
+        try:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+            cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except Exception:
+            pass
+
+
+def _ensure_phase6_tables(cur, id_col: str) -> None:
+    """Idempotently creates Phase 6 tables (routes, privacy_zones, training_goals) in both full and incremental paths."""
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS routes (
+            id {id_col},
+            name TEXT NOT NULL,
+            sport_type TEXT NOT NULL,
+            distance_m REAL DEFAULT 0,
+            elevation_gain REAL DEFAULT 0,
+            elevation_loss REAL DEFAULT 0,
+            polyline_json TEXT NOT NULL,
+            elevations_json TEXT,
+            source_activity_id TEXT,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS privacy_zones (
+            id {id_col},
+            label TEXT NOT NULL,
+            lat REAL NOT NULL,
+            lon REAL NOT NULL,
+            radius_m REAL DEFAULT 250,
+            enabled INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS training_goals (
+            id {id_col},
+            period TEXT NOT NULL,
+            sport_type TEXT DEFAULT 'all',
+            target_km REAL DEFAULT 0,
+            target_sessions INTEGER DEFAULT 0,
+            label TEXT DEFAULT '',
+            active INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT ''
+        )
+    """)
+
+
+def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
+    """Idempotent migration for Phase 2.1/2.3/3.3/4.1/6 tables and columns."""
+    cols = [("user_id", "TEXT DEFAULT 'aaron'"), ("elevation_source", "TEXT DEFAULT 'device'")]
+    if _table_exists(cur, is_pg, "activities"):
+        if is_pg:
+            for col_name, col_type in cols:
+                cur.execute(f"ALTER TABLE activities ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+        else:
+            cur.execute("PRAGMA table_info(activities)")
+            existing_cols = [r[1] for r in cur.fetchall()]
+            for col_name, col_type in cols:
+                if col_name not in existing_cols:
+                    cur.execute(f"ALTER TABLE activities ADD COLUMN {col_name} {col_type}")
 
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS device_connections (
@@ -407,91 +524,131 @@ def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
             if col_name not in existing_seg_cols:
                 cur.execute(f"ALTER TABLE segments ADD COLUMN {col_name} {col_type}")
 
+    _ensure_phase6_tables(cur, id_col)
+
 
 def init_db() -> None:
-    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive + Multidevice)."""
+    """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive + Multidevice + Phase 6)."""
     global _DB_INITIALIZED
     if _DB_INITIALIZED:
         return
-    conn = _get_conn()
-    cur = conn.cursor()
-    is_pg = _use_postgres() and not getattr(conn, "_is_sqlite", isinstance(conn, sqlite3.Connection))
-    id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    ph = "%s" if is_pg else "?"
-
-    # Fast-path on Vercel cold starts: check independent Garmin, Coach, Adaptive, and Multidevice schema versions
-    garmin_v3_ok = False
-    coach_v1_ok = False
-    adaptive_v1_ok = False
-    autonomous_v1_ok = False
-    multidevice_v1_ok = False
-    try:
-        cur.execute(
-            f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph}, {ph}, {ph})",
-            (
-                "schema_version_garmin_sync_v3",
-                "schema_version_coach_v1",
-                "schema_version_adaptive_v1",
-                "schema_version_autonomous_coach_v1",
-                "schema_version_multidevice_v1",
-            ),
-        )
-        ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
-        garmin_v3_ok = ver_map.get("schema_version_garmin_sync_v3") == "1"
-        coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
-        adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
-        autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
-        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "3"
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-
-    if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok and autonomous_v1_ok and multidevice_v1_ok:
-        conn.close()
-        _DB_INITIALIZED = True
-        return
-
-    if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok or not autonomous_v1_ok or not multidevice_v1_ok):
-        try:
-            if not coach_v1_ok:
-                _ensure_coach_tables(cur, id_col)
-                cur.execute(
-                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
-                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_coach_v1", "1"),
-                )
-            if not adaptive_v1_ok or not autonomous_v1_ok:
-                _ensure_adaptive_tables(cur, id_col)
-                cur.execute(
-                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
-                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_adaptive_v1", "2"),
-                )
-                cur.execute(
-                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
-                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_autonomous_coach_v1", "1"),
-                )
-            if not multidevice_v1_ok:
-                _ensure_multidevice_tables(cur, is_pg, id_col)
-                cur.execute(
-                    f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
-                    f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_multidevice_v1", "3"),
-                )
-            conn.commit()
-            _DB_INITIALIZED = True
+    with _INIT_DB_LOCK:
+        if _DB_INITIALIZED:
             return
-        except Exception:
+        conn = _get_conn()
+        cur = conn.cursor()
+        is_pg = _use_postgres() and not getattr(conn, "_is_sqlite", isinstance(conn, sqlite3.Connection))
+        id_col = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        ph = "%s" if is_pg else "?"
+        pg_lock_acquired = False
+
+        try:
+            if is_pg:
+                if _is_pg_conn_in_error(getattr(conn, "_raw", conn)):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                cur.execute(_PG_INIT_ADVISORY_LOCK_SQL)
+                pg_lock_acquired = True
+
+            # Fast-path on Vercel cold starts: check independent Garmin, Coach, Adaptive, and Multidevice schema versions
+            garmin_v3_ok = False
+            coach_v1_ok = False
+            adaptive_v1_ok = False
+            autonomous_v1_ok = False
+            multidevice_v1_ok = False
             try:
-                conn.rollback()
+                cur.execute(
+                    f"SELECT key, value FROM app_settings WHERE key IN ({ph}, {ph}, {ph}, {ph}, {ph})",
+                    (
+                        "schema_version_garmin_sync_v3",
+                        "schema_version_coach_v1",
+                        "schema_version_adaptive_v1",
+                        "schema_version_autonomous_coach_v1",
+                        "schema_version_multidevice_v1",
+                    ),
+                )
+                ver_map = {str(r[0]): str(r[1]) for r in cur.fetchall()}
+                garmin_v3_ok = ver_map.get("schema_version_garmin_sync_v3") == "1"
+                coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
+                adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
+                autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
+                multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "4"
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+            if garmin_v3_ok and coach_v1_ok and adaptive_v1_ok and autonomous_v1_ok and multidevice_v1_ok:
+                _DB_INITIALIZED = True
+                return
+
+            if garmin_v3_ok and (not coach_v1_ok or not adaptive_v1_ok or not autonomous_v1_ok or not multidevice_v1_ok):
+                try:
+                    versions_to_record: List[Tuple[str, str]] = []
+                    if not coach_v1_ok:
+                        _ensure_coach_tables(cur, id_col)
+                        versions_to_record.append(("schema_version_coach_v1", "1"))
+                    if not adaptive_v1_ok or not autonomous_v1_ok:
+                        _ensure_adaptive_tables(cur, id_col)
+                        versions_to_record.append(("schema_version_adaptive_v1", "2"))
+                        versions_to_record.append(("schema_version_autonomous_coach_v1", "1"))
+                    if not multidevice_v1_ok:
+                        _ensure_multidevice_tables(cur, is_pg, id_col)
+                        versions_to_record.append(("schema_version_multidevice_v1", "4"))
+
+                    for v_key, v_val in versions_to_record:
+                        cur.execute(
+                            f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
+                            f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                            (v_key, v_val),
+                        )
+                    conn.commit()
+                    _DB_INITIALIZED = True
+                    return
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+
+            # Full-init path
+            try:
+                _init_db_full_schema(cur, conn, is_pg, id_col, ph)
+                conn.commit()
+                _DB_INITIALIZED = True
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+        finally:
+            if is_pg and pg_lock_acquired:
+                try:
+                    if _is_pg_conn_in_error(getattr(conn, "_raw", conn)):
+                        conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    cur.execute(_PG_INIT_ADVISORY_UNLOCK_SQL)
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            try:
+                conn.close()
             except Exception:
                 pass
-            raise
-        finally:
-            conn.close()
+
+
+def _init_db_full_schema(cur, conn, is_pg: bool, id_col: str, ph: str) -> None:
+    """Executes the full idempotent schema creation inside init_db()."""
 
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS activities (
@@ -552,7 +709,7 @@ def init_db() -> None:
         ("user_id", "TEXT DEFAULT 'aaron'"),
         ("elevation_source", "TEXT DEFAULT 'device'"),
     ]
-    try:
+    def _migrate_activities_cols():
         if is_pg:
             for col_name, col_type in act_new_cols:
                 cur.execute(f"ALTER TABLE activities ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
@@ -562,8 +719,8 @@ def init_db() -> None:
             for col_name, col_type in act_new_cols:
                 if col_name not in existing_act_cols:
                     cur.execute(f"ALTER TABLE activities ADD COLUMN {col_name} {col_type}")
-    except Exception as e:
-        print(f"[DB] Activities migration note: {e}")
+
+    _exec_ddl_savepoint(cur, is_pg, "sp_activities_mig", _migrate_activities_cols, "Activities migration")
 
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS device_connections (
@@ -635,7 +792,7 @@ def init_db() -> None:
         ("laps_json", "TEXT"),
         ("analysis_json", "TEXT"),
     ]
-    try:
+    def _migrate_streams_cols():
         if is_pg:
             for col_name, col_type in stream_new_cols:
                 cur.execute(f"ALTER TABLE activity_streams ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
@@ -645,8 +802,8 @@ def init_db() -> None:
             for col_name, col_type in stream_new_cols:
                 if col_name not in existing_st_cols:
                     cur.execute(f"ALTER TABLE activity_streams ADD COLUMN {col_name} {col_type}")
-    except Exception as e:
-        print(f"[DB] Activity streams migration note: {e}")
+
+    _exec_ddl_savepoint(cur, is_pg, "sp_streams_mig", _migrate_streams_cols, "Activity streams migration")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS personal_records (
@@ -661,7 +818,7 @@ def init_db() -> None:
         )
     """)
 
-    try:
+    def _migrate_pr_cols():
         if is_pg:
             cur.execute("ALTER TABLE personal_records ADD COLUMN IF NOT EXISTS is_official INTEGER DEFAULT 0")
         else:
@@ -669,22 +826,8 @@ def init_db() -> None:
             pr_cols = [r[1] for r in cur.fetchall()]
             if "is_official" not in pr_cols:
                 cur.execute("ALTER TABLE personal_records ADD COLUMN is_official INTEGER DEFAULT 0")
-    except Exception as e:
-        print(f"[DB] PR migration note: {e}")
 
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS segments (
-            id {id_col},
-            name TEXT NOT NULL,
-            sport_type TEXT NOT NULL,
-            start_lat REAL NOT NULL,
-            start_lon REAL NOT NULL,
-            end_lat REAL NOT NULL,
-            end_lon REAL NOT NULL,
-            distance_m REAL DEFAULT 0,
-            elevation_gain REAL DEFAULT 0
-        )
-    """)
+    _exec_ddl_savepoint(cur, is_pg, "sp_pr_mig", _migrate_pr_cols, "PR migration")
 
     cur.execute(f"""
         CREATE TABLE IF NOT EXISTS segment_efforts (
@@ -713,7 +856,7 @@ def init_db() -> None:
     """)
 
     # Safe migration if gear table already existed without created_at
-    try:
+    def _migrate_gear_cols():
         if is_pg:
             cur.execute("ALTER TABLE gear ADD COLUMN IF NOT EXISTS created_at TEXT DEFAULT ''")
         else:
@@ -721,48 +864,10 @@ def init_db() -> None:
             cols = [r[1] for r in cur.fetchall()]
             if "created_at" not in cols:
                 cur.execute("ALTER TABLE gear ADD COLUMN created_at TEXT DEFAULT ''")
-    except Exception as e:
-        print(f"[DB] Gear migration note: {e}")
 
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS routes (
-            id {id_col},
-            name TEXT NOT NULL,
-            sport_type TEXT NOT NULL,
-            distance_m REAL DEFAULT 0,
-            elevation_gain REAL DEFAULT 0,
-            elevation_loss REAL DEFAULT 0,
-            polyline_json TEXT NOT NULL,
-            elevations_json TEXT,
-            source_activity_id TEXT,
-            created_at TEXT DEFAULT ''
-        )
-    """)
+    _exec_ddl_savepoint(cur, is_pg, "sp_gear_mig", _migrate_gear_cols, "Gear migration")
 
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS privacy_zones (
-            id {id_col},
-            label TEXT NOT NULL,
-            lat REAL NOT NULL,
-            lon REAL NOT NULL,
-            radius_m REAL DEFAULT 250,
-            enabled INTEGER DEFAULT 1,
-            created_at TEXT DEFAULT ''
-        )
-    """)
-
-    cur.execute(f"""
-        CREATE TABLE IF NOT EXISTS training_goals (
-            id {id_col},
-            period TEXT NOT NULL,
-            sport_type TEXT DEFAULT 'all',
-            target_km REAL DEFAULT 0,
-            target_sessions INTEGER DEFAULT 0,
-            label TEXT DEFAULT '',
-            active INTEGER DEFAULT 1,
-            created_at TEXT DEFAULT ''
-        )
-    """)
+    _ensure_phase6_tables(cur, id_col)
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (
@@ -888,21 +993,16 @@ def init_db() -> None:
             "ALTER TABLE garmin_workout_sync ADD COLUMN fence_token INTEGER NOT NULL DEFAULT 0",
         ]
     )
-    if is_pg:
-        conn.commit()
-    for alter_sql in alter_stmts:
-        try:
-            cur.execute(alter_sql)
-            if is_pg:
-                conn.commit()
-        except Exception:
-            try:
-                if is_pg:
-                    conn.rollback()
-            except Exception:
-                pass
+    for idx_i, alter_sql in enumerate(alter_stmts):
+        _exec_ddl_savepoint(
+            cur,
+            is_pg,
+            f"sp_garmin_sync_alter_{idx_i}",
+            lambda sql=alter_sql: cur.execute(sql),
+            "Garmin sync alter",
+        )
 
-    for idx_sql in [
+    for idx_i, idx_sql in enumerate([
         "CREATE INDEX IF NOT EXISTS idx_activities_start_date ON activities (start_date DESC)",
         "CREATE INDEX IF NOT EXISTS idx_activities_sport_date ON activities (sport_type, start_date DESC)",
         "CREATE INDEX IF NOT EXISTS idx_activities_source ON activities (source)",
@@ -914,24 +1014,19 @@ def init_db() -> None:
         "CREATE INDEX IF NOT EXISTS idx_garmin_sync_fp ON garmin_workout_sync (garmin_account_id, workout_fingerprint)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_garmin_sync_sched ON garmin_workout_sync (garmin_account_id, garmin_workout_id, scheduled_date) WHERE garmin_workout_id IS NOT NULL AND scheduled_date IS NOT NULL AND scheduled_date <> ''",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_garmin_sync_schedule_id ON garmin_workout_sync (garmin_account_id, garmin_schedule_id) WHERE garmin_schedule_id IS NOT NULL AND garmin_schedule_id <> ''",
-    ]:
-        try:
-            cur.execute(idx_sql)
-            if is_pg:
-                conn.commit()
-        except Exception as idx_err:
-            print(f"[DB] Index note: {idx_err}")
-            try:
-                if is_pg:
-                    conn.rollback()
-            except Exception:
-                pass
+    ]):
+        _exec_ddl_savepoint(
+            cur,
+            is_pg,
+            f"sp_idx_{idx_i}",
+            lambda sql=idx_sql: cur.execute(sql),
+            "Index",
+        )
 
     # Seed default gear if empty
     cur.execute("SELECT COUNT(*) FROM gear")
     count = cur.fetchone()[0]
     if count == 0:
-        ph = "%s" if is_pg else "?"
         cur.execute(
             f"INSERT INTO gear (name, gear_type, brand, initial_km, logged_km, alert_km, active) VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})",
             ("Zapatillas Running", "shoes", "Principal", 0.0, 0.0, 650.0, 1),
@@ -941,7 +1036,6 @@ def init_db() -> None:
             ("Bici de Carretera", "bike", "Cadena / Cubiertas", 0.0, 0.0, 3000.0, 1),
         )
 
-    ph = "%s" if is_pg else "?"
     for ver_key in (
         "schema_version_garmin_sync_v3",
         "schema_version_coach_v1",
@@ -949,17 +1043,12 @@ def init_db() -> None:
         "schema_version_autonomous_coach_v1",
         "schema_version_multidevice_v1",
     ):
-        ver_val = "3" if ver_key == "schema_version_multidevice_v1" else ("2" if ver_key == "schema_version_adaptive_v1" else "1")
+        ver_val = "4" if ver_key == "schema_version_multidevice_v1" else ("2" if ver_key == "schema_version_adaptive_v1" else "1")
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             (ver_key, ver_val),
         )
-
-    conn.commit()
-    conn.close()
-
-    _DB_INITIALIZED = True
 
 
 def _ph(conn) -> str:
@@ -1498,15 +1587,17 @@ def get_device_connections(user_id: str = "aaron") -> List[Dict[str, Any]]:
     """Lists configured device connections for the specified user."""
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    uid = str(user_id or "aaron").strip() or "aaron"
-    cur.execute(
-        f"SELECT user_id, provider, status, account_label, metadata_json, created_at, updated_at FROM device_connections WHERE user_id = {p} ORDER BY updated_at DESC",
-        (uid,),
-    )
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        uid = str(user_id or "aaron").strip() or "aaron"
+        cur.execute(
+            f"SELECT user_id, provider, status, account_label, metadata_json, created_at, updated_at FROM device_connections WHERE user_id = {p} ORDER BY updated_at DESC",
+            (uid,),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
     out: List[Dict[str, Any]] = []
     for r in rows:
         try:
@@ -1530,31 +1621,35 @@ def disconnect_device_connection(user_id: str, provider: str) -> bool:
     from datetime import datetime, timezone
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    uid = str(user_id or "aaron").strip() or "aaron"
-    prov = str(provider or "").strip().lower()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    cur.execute(
-        f"UPDATE device_connections SET status = {p}, updated_at = {p} WHERE user_id = {p} AND provider = {p}",
-        ("disconnected", now_iso, uid, prov),
-    )
-    changed = cur.rowcount > 0
-    conn.commit()
-    conn.close()
-    return changed
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        uid = str(user_id or "aaron").strip() or "aaron"
+        prov = str(provider or "").strip().lower()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cur.execute(
+            f"UPDATE device_connections SET status = {p}, updated_at = {p} WHERE user_id = {p} AND provider = {p}",
+            ("disconnected", now_iso, uid, prov),
+        )
+        changed = cur.rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
 
 
 def get_athlete_profile(user_id: str = "aaron") -> Dict[str, Any]:
     """Returns persisted athlete profile for user_id, with safe defaults when unconfigured."""
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    uid = str(user_id or "aaron").strip() or "aaron"
-    cur.execute(f"SELECT * FROM athlete_profiles WHERE user_id = {p}", (uid,))
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        uid = str(user_id or "aaron").strip() or "aaron"
+        cur.execute(f"SELECT * FROM athlete_profiles WHERE user_id = {p}", (uid,))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
     if rows:
         r = rows[0]
         try:
@@ -3011,26 +3106,30 @@ def add_or_update_gear(name: str, gear_type: str, brand: str, initial_km: float,
 def get_setting(key: str) -> Optional[str]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(f"SELECT value FROM app_settings WHERE key = {p}", (key,))
-    row = cur.fetchone()
-    conn.close()
-    return row[0] if row else None
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(f"SELECT value FROM app_settings WHERE key = {p}", (key,))
+        row = cur.fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
 
 
 def set_setting(key: str, value: str) -> None:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(f"SELECT key FROM app_settings WHERE key = {p}", (key,))
-    if cur.fetchone():
-        cur.execute(f"UPDATE app_settings SET value = {p} WHERE key = {p}", (value, key))
-    else:
-        cur.execute(f"INSERT INTO app_settings (key, value) VALUES ({p}, {p})", (key, value))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(f"SELECT key FROM app_settings WHERE key = {p}", (key,))
+        if cur.fetchone():
+            cur.execute(f"UPDATE app_settings SET value = {p} WHERE key = {p}", (value, key))
+        else:
+            cur.execute(f"INSERT INTO app_settings (key, value) VALUES ({p}, {p})", (key, value))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def atomic_update_setting(key: str, transform_fn) -> str:
