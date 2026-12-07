@@ -89,6 +89,479 @@ def _delta_pct(curr: Optional[float], prev: Optional[float]) -> Optional[float]:
     return round(((curr - prev) / abs(prev)) * 100.0, 1)
 
 
+MOVING_SPEED_THRESHOLDS_MPS: Dict[str, float] = {
+    "Carrera": 0.55,      # ~1.98 km/h (~30 min/mile, Strava running threshold)
+    "Ciclismo": 1.00,     # 3.6 km/h (Strava cycling threshold)
+    "Senderismo": 0.35,   # 1.26 km/h
+    "Natación": 0.25,     # 0.90 km/h
+    "Otro": 0.50,
+}
+
+
+def compute_moving_time_from_series(
+    chart_series: Optional[Dict[str, Any]],
+    sport: str = "Carrera",
+    is_race: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Computes Moving Time vs Elapsed Time from telemetry stream using sport-specific speed
+    thresholds and a 3-point median filter to reject GPS drift when stopped.
+    Honors full elapsed time when is_race=True (matching Strava race tagging).
+    """
+    if not isinstance(chart_series, dict):
+        return None
+    time_sec = chart_series.get("time_sec") or []
+    if len(time_sec) < 2:
+        return None
+
+    speed_arr = chart_series.get("speed_mps") or []
+    dist_arr = chart_series.get("dist_km") or []
+
+    first_t = float(time_sec[0] or 0.0)
+    last_t = float(time_sec[-1] or 0.0)
+    elapsed_sec = max(0.0, last_t - first_t)
+    if elapsed_sec <= 0.0:
+        return None
+
+    total_dist_km = float(dist_arr[-1] or 0.0) if dist_arr else 0.0
+    if is_race or sport == "Fuerza":
+        pace_str = _fmt_pace(elapsed_sec / total_dist_km) if (sport == "Carrera" and total_dist_km > 0.1) else None
+        return {
+            "moving_time_sec": round(elapsed_sec, 1),
+            "elapsed_time_sec": round(elapsed_sec, 1),
+            "stopped_time_sec": 0.0,
+            "moving_duration_min": round(elapsed_sec / 60.0, 2),
+            "elapsed_duration_min": round(elapsed_sec / 60.0, 2),
+            "avg_moving_pace_str": pace_str,
+            "method": "race_elapsed" if is_race else "non_gps_elapsed",
+        }
+
+    threshold = MOVING_SPEED_THRESHOLDS_MPS.get(sport, MOVING_SPEED_THRESHOLDS_MPS["Otro"])
+
+    # Build raw per-interval speed and dt
+    intervals: List[Tuple[float, float]] = []
+    for i in range(1, len(time_sec)):
+        t_prev = time_sec[i - 1]
+        t_curr = time_sec[i]
+        if t_prev is None or t_curr is None:
+            continue
+        dt = float(t_curr) - float(t_prev)
+        if dt <= 0.0:
+            continue
+
+        inst_spd: Optional[float] = None
+        if i < len(speed_arr) and speed_arr[i] is not None:
+            try:
+                val = float(speed_arr[i])
+                if val >= 0.0:
+                    inst_spd = val
+            except (TypeError, ValueError):
+                inst_spd = None
+        if inst_spd is None and i < len(dist_arr) and dist_arr[i] is not None and dist_arr[i - 1] is not None:
+            dd_m = max(0.0, (float(dist_arr[i]) - float(dist_arr[i - 1])) * 1000.0)
+            inst_spd = dd_m / dt
+        if inst_spd is None:
+            inst_spd = 0.0
+        intervals.append((dt, inst_spd))
+
+    if not intervals:
+        return None
+
+    # 3-point median smoothing removes single-sample GPS drift spikes while standing still
+    moving_sec = 0.0
+    n_iv = len(intervals)
+    for i, (dt, inst_spd) in enumerate(intervals):
+        if dt > 30.0 and inst_spd < threshold:
+            # Explicit long pause gap
+            continue
+        lo = max(0, i - 1)
+        hi = min(n_iv, i + 2)
+        window = sorted(intervals[k][1] for k in range(lo, hi))
+        smoothed_spd = window[len(window) // 2]
+        if smoothed_spd >= threshold:
+            moving_sec += dt
+
+    moving_sec = min(elapsed_sec, max(0.0, moving_sec))
+    pace_str = _fmt_pace(moving_sec / total_dist_km) if (sport == "Carrera" and total_dist_km > 0.1 and moving_sec > 0) else None
+    return {
+        "moving_time_sec": round(moving_sec, 1),
+        "elapsed_time_sec": round(elapsed_sec, 1),
+        "stopped_time_sec": round(max(0.0, elapsed_sec - moving_sec), 1),
+        "moving_duration_min": round(moving_sec / 60.0, 2),
+        "elapsed_duration_min": round(elapsed_sec / 60.0, 2),
+        "avg_moving_pace_str": pace_str,
+        "method": "stream_speed_threshold",
+    }
+
+
+def compute_elevation_metrics(
+    elevations: Optional[List[Optional[float]]],
+    hysteresis_m: float = 3.0,
+) -> Dict[str, Any]:
+    """
+    Computes cumulative elevation gain/loss with a hysteresis threshold (default 3.0m)
+    to prevent vertical GPS noise from inflating total ascent/descent.
+    """
+    valid = [float(e) for e in (elevations or []) if e is not None]
+    if not valid:
+        return {"elevation_gain": 0.0, "elevation_loss": 0.0, "min_elevation_m": None, "max_elevation_m": None}
+    gain = 0.0
+    loss = 0.0
+    anchor = valid[0]
+    thresh = max(0.5, float(hysteresis_m))
+    for e in valid[1:]:
+        diff = e - anchor
+        if diff >= thresh:
+            gain += diff
+            anchor = e
+        elif diff <= -thresh:
+            loss += abs(diff)
+            anchor = e
+    return {
+        "elevation_gain": round(gain, 1),
+        "elevation_loss": round(loss, 1),
+        "min_elevation_m": round(min(valid), 1),
+        "max_elevation_m": round(max(valid), 1),
+    }
+
+
+def sanitize_hr_stream(
+    hr_series: Optional[List[Optional[float]]],
+    min_hr: int = 35,
+    max_hr_cap: int = 210,
+    spike_delta: int = 35,
+) -> List[Optional[int]]:
+    """
+    Removes optical wrist-HR sensor artifacts (out-of-range values and isolated 1-sample
+    spikes > spike_delta bpm above both neighbors) before TRIMP/ATL/ACWR calculation.
+    """
+    if not hr_series:
+        return []
+    cleaned: List[Optional[int]] = []
+    for raw in hr_series:
+        if raw is None:
+            cleaned.append(None)
+            continue
+        try:
+            v = int(round(float(raw)))
+        except (TypeError, ValueError):
+            cleaned.append(None)
+            continue
+        cleaned.append(v if min_hr <= v <= max_hr_cap else None)
+
+    n = len(cleaned)
+    result = list(cleaned)
+    for i in range(1, n - 1):
+        curr = cleaned[i]
+        prev_v = cleaned[i - 1]
+        next_v = cleaned[i + 1]
+        if curr is not None and prev_v is not None and next_v is not None:
+            if (curr - prev_v) > spike_delta and (curr - next_v) > spike_delta:
+                result[i] = int(round((prev_v + next_v) / 2.0))
+    return result
+
+
+MODALITY_LOAD_FACTORS: Dict[str, float] = {
+    "Carrera": 0.90,
+    "Ciclismo": 0.75,
+    "Natación": 0.80,
+    "Fuerza": 0.65,
+    "Senderismo": 0.60,
+    "Otro": 0.75,
+}
+
+
+def compute_universal_session_load(
+    duration_min: float,
+    sport: str = "Carrera",
+    *,
+    chart_series: Optional[Dict[str, Any]] = None,
+    hr_zones: Optional[List[Dict[str, Any]]] = None,
+    avg_hr: Optional[float] = None,
+    real_power_w: Optional[float] = None,
+    ftp: float = 220.0,
+    rpe: Optional[int] = None,
+    hr_zone_cutoffs: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """
+    Device-independent 3-tier session load score for Banister EWMA (CTL/ATL/TSB) & ACWR:
+      Tier 1: External Power TSS (when real power meter / Stryd watts + FTP are present)
+      Tier 2: Internal HR TRIMP (from spike-filtered HR stream, HR zones, or avg HR)
+      Tier 3: RPE or duration x modality fallback
+    """
+    dur = float(duration_min or 0.0)
+    if dur <= 0.0:
+        return {"load_score": 0.0, "load_method": "none", "intensity_factor": None}
+
+    # Tier 1: External Power TSS
+    np_w: Optional[float] = None
+    if isinstance(chart_series, dict) and (chart_series.get("power_w") or []):
+        pwr_vals = [float(p) for p in chart_series["power_w"] if p is not None and float(p) > 0]
+        if len(pwr_vals) >= 10:
+            np_w = compute_normalized_power(chart_series["power_w"])
+    if np_w is None and real_power_w is not None and float(real_power_w) > 0:
+        np_w = float(real_power_w)
+
+    if np_w is not None and ftp > 0:
+        if_val = np_w / float(ftp)
+        tss = ((dur * 60.0) * np_w * if_val) / (float(ftp) * 3600.0) * 100.0
+        return {
+            "load_score": round(max(0.0, tss), 1),
+            "load_method": "tss_power",
+            "intensity_factor": round(if_val, 2),
+        }
+
+    # Tier 2: Internal HR TRIMP (normalized across Garmin, Apple, Polar, Coros, Wahoo)
+    weights = [0.8, 1.3, 2.0, 3.2, 4.8]
+    c1, c2, c3, c4 = (hr_zone_cutoffs[:4] if (hr_zone_cutoffs and len(hr_zone_cutoffs) >= 4) else [125, 145, 160, 175])
+    if isinstance(chart_series, dict) and (chart_series.get("hr") or []):
+        sanitized = sanitize_hr_stream(chart_series["hr"])
+        valid_hrs = [h for h in sanitized if h is not None]
+        if valid_hrs:
+            counts = [0, 0, 0, 0, 0]
+            for h in valid_hrs:
+                if h < c1:
+                    counts[0] += 1
+                elif h < c2:
+                    counts[1] += 1
+                elif h < c3:
+                    counts[2] += 1
+                elif h < c4:
+                    counts[3] += 1
+                else:
+                    counts[4] += 1
+            total_pts = len(valid_hrs)
+            trimp = sum(dur * (counts[i] / total_pts) * weights[i] for i in range(5))
+            return {"load_score": round(trimp, 1), "load_method": "trimp_hr_stream", "intensity_factor": None}
+
+    if hr_zones and sum(float(z.get("pct") or 0) for z in hr_zones) > 0:
+        trimp = sum(dur * (float(z.get("pct") or 0) / 100.0) * weights[i] for i, z in enumerate(hr_zones[:5]))
+        return {"load_score": round(trimp, 1), "load_method": "trimp_hr_zones", "intensity_factor": None}
+
+    if avg_hr is not None and float(avg_hr) > 40:
+        hr = float(avg_hr)
+        w = 0.8 if hr < c1 else 1.3 if hr < c2 else 2.0 if hr < c3 else 3.2 if hr < c4 else 4.8
+        return {"load_score": round(dur * w, 1), "load_method": "trimp_avg_hr", "intensity_factor": None}
+
+    # Tier 3: RPE or Duration x Modality fallback
+    if rpe is not None and 1 <= int(rpe) <= 10:
+        return {"load_score": round(dur * (int(rpe) ** 1.5) * 0.4, 1), "load_method": "rpe", "intensity_factor": None}
+
+    factor = MODALITY_LOAD_FACTORS.get(sport, MODALITY_LOAD_FACTORS["Otro"])
+    return {"load_score": round(dur * factor, 1), "load_method": "duration_modality", "intensity_factor": None}
+
+
+def build_post_workout_intelligence(
+    activity: Dict[str, Any],
+    history_activities: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Deterministic Strava-style Athlete Intelligence context: compares a session against
+    same-sport activities in the preceding 30-day rolling window and detects verified milestones.
+    """
+    ext_id = str(activity.get("external_id") or activity.get("id") or "")
+    sport = str(activity.get("sport_type") or activity.get("tipo") or "Carrera")
+    act_date_str = str(activity.get("start_date") or activity.get("fecha") or "")[:10]
+    act_date = _parse_date(act_date_str)
+
+    dist_km = float(activity.get("distance_km") or activity.get("distancia_km") or 0.0)
+    dur_min = float(activity.get("moving_duration_min") or activity.get("duration_min") or activity.get("duracion_min") or 0.0)
+    elev_m = float(activity.get("elevation_gain") or activity.get("desnivel_m") or 0.0)
+    avg_hr = activity.get("avg_hr") or activity.get("frecuencia_cardiaca_media")
+    avg_hr_f = float(avg_hr) if avg_hr is not None and float(avg_hr) > 35 else None
+    load_val = activity.get("relative_effort")
+    load_f = float(load_val) if load_val is not None else None
+    pace_sec_km = (dur_min * 60.0 / dist_km) if (sport == "Carrera" and dist_km > 0.2 and dur_min > 0) else None
+
+    window_start = (act_date - timedelta(days=30)) if act_date else None
+    peers: List[Dict[str, Any]] = []
+    for h in history_activities:
+        h_id = str(h.get("external_id") or h.get("id") or "")
+        if ext_id and h_id == ext_id:
+            continue
+        h_sport = str(h.get("sport_type") or h.get("tipo") or "")
+        if h_sport != sport:
+            continue
+        h_dt = _parse_date(str(h.get("start_date") or h.get("fecha") or "")[:10])
+        if act_date and window_start and h_dt:
+            if not (window_start <= h_dt <= act_date):
+                continue
+        peers.append(h)
+
+    sample_count = len(peers)
+    sample_sufficient = sample_count >= 3
+
+    p_dists = [float(p.get("distance_km") or p.get("distancia_km") or 0.0) for p in peers if float(p.get("distance_km") or p.get("distancia_km") or 0.0) > 0]
+    p_durs = [float(p.get("moving_duration_min") or p.get("duration_min") or p.get("duracion_min") or 0.0) for p in peers if float(p.get("duration_min") or p.get("duracion_min") or 0.0) > 0]
+    p_elevs = [float(p.get("elevation_gain") or p.get("desnivel_m") or 0.0) for p in peers]
+    p_hrs = [float(p.get("avg_hr") or p.get("frecuencia_cardiaca_media")) for p in peers if (p.get("avg_hr") or p.get("frecuencia_cardiaca_media")) is not None and float(p.get("avg_hr") or p.get("frecuencia_cardiaca_media")) > 35]
+    p_loads = [float(p.get("relative_effort")) for p in peers if p.get("relative_effort") is not None]
+    p_paces = [
+        (float(p.get("moving_duration_min") or p.get("duration_min") or p.get("duracion_min") or 0.0) * 60.0) / float(p.get("distance_km") or p.get("distancia_km"))
+        for p in peers
+        if sport == "Carrera" and float(p.get("distance_km") or p.get("distancia_km") or 0.0) > 0.2 and float(p.get("duration_min") or p.get("duracion_min") or 0.0) > 0
+    ]
+
+    avg_dist_30d = round(sum(p_dists) / len(p_dists), 2) if p_dists else None
+    avg_dur_30d = round(sum(p_durs) / len(p_durs), 1) if p_durs else None
+    avg_hr_30d = round(sum(p_hrs) / len(p_hrs), 1) if p_hrs else None
+    avg_load_30d = round(sum(p_loads) / len(p_loads), 1) if p_loads else None
+    avg_pace_30d = round(sum(p_paces) / len(p_paces), 1) if p_paces else None
+
+    deltas: Dict[str, Any] = {}
+    if sample_sufficient:
+        deltas["distance_pct"] = _delta_pct(dist_km, avg_dist_30d) if (dist_km > 0 and avg_dist_30d) else None
+        deltas["duration_pct"] = _delta_pct(dur_min, avg_dur_30d) if (dur_min > 0 and avg_dur_30d) else None
+        deltas["load_pct"] = _delta_pct(load_f, avg_load_30d) if (load_f is not None and avg_load_30d) else None
+        deltas["hr_delta_bpm"] = round(avg_hr_f - avg_hr_30d, 1) if (avg_hr_f is not None and avg_hr_30d is not None) else None
+        deltas["pace_delta_sec_km"] = round(pace_sec_km - avg_pace_30d, 1) if (pace_sec_km is not None and avg_pace_30d is not None) else None
+
+    milestones: List[str] = []
+    if sample_count >= 1:
+        if p_dists and dist_km > max(p_dists) and dist_km >= 1.0:
+            milestones.append(f"Mayor distancia de los últimos 30 días en {sport} ({round(dist_km, 2)} km)")
+        if p_elevs and elev_m > max(p_elevs) and elev_m >= 50.0:
+            milestones.append(f"Mayor desnivel positivo de los últimos 30 días ({round(elev_m)} m)")
+        if p_loads and load_f is not None and load_f > max(p_loads) and load_f > 0:
+            milestones.append(f"Mayor carga de esfuerzo de los últimos 30 días ({round(load_f, 1)})")
+        if sample_sufficient and pace_sec_km is not None and avg_pace_30d is not None and avg_hr_f is not None and avg_hr_30d is not None:
+            if pace_sec_km <= avg_pace_30d - 5.0 and avg_hr_f <= avg_hr_30d + 2.0:
+                milestones.append(f"Ritmo más rápido que tu media de 30 días ({_fmt_pace(pace_sec_km)}) con FC controlada ({round(avg_hr_f)} bpm)")
+
+    # Deterministic human-readable summary
+    parts: List[str] = [
+        f"Sesión de {sport}: {round(dist_km, 2)} km en {round(dur_min, 1)} min"
+        + (f" ({_fmt_pace(pace_sec_km)})" if pace_sec_km else "")
+        + (f", FC media {round(avg_hr_f)} bpm" if avg_hr_f else "")
+        + (f", carga {round(load_f, 1)}" if load_f is not None else "")
+        + "."
+    ]
+    if not sample_sufficient:
+        parts.append(f"Muestra insuficiente en los últimos 30 días ({sample_count} sesiones previas de {sport}; se requieren al menos 3 para tendencia fiable).")
+    else:
+        cmp_bits: List[str] = []
+        if deltas.get("distance_pct") is not None:
+            cmp_bits.append(f"distancia {deltas['distance_pct']:+.1f}%")
+        if deltas.get("load_pct") is not None:
+            cmp_bits.append(f"carga {deltas['load_pct']:+.1f}%")
+        if deltas.get("hr_delta_bpm") is not None:
+            cmp_bits.append(f"FC {deltas['hr_delta_bpm']:+.1f} bpm")
+        if cmp_bits:
+            parts.append(f"Comparativa frente a tu media de 30 días ({sample_count} sesiones): {', '.join(cmp_bits)}.")
+    if milestones:
+        parts.append("Hitos detectados: " + "; ".join(milestones) + ".")
+
+    return {
+        "schema_version": "post_workout_intelligence_v1",
+        "external_id": ext_id,
+        "sport": sport,
+        "date": act_date_str,
+        "window_days": 30,
+        "sample_count_30d": sample_count,
+        "sample_sufficient": sample_sufficient,
+        "session_metrics": {
+            "distance_km": round(dist_km, 2),
+            "duration_min": round(dur_min, 1),
+            "elevation_gain_m": round(elev_m, 1),
+            "avg_hr_bpm": round(avg_hr_f, 1) if avg_hr_f is not None else None,
+            "load_score": round(load_f, 1) if load_f is not None else None,
+            "pace_str": _fmt_pace(pace_sec_km) if pace_sec_km else None,
+        },
+        "baseline_30d": {
+            "avg_distance_km": avg_dist_30d,
+            "avg_duration_min": avg_dur_30d,
+            "avg_hr_bpm": avg_hr_30d,
+            "avg_load_score": avg_load_30d,
+            "avg_pace_str": _fmt_pace(avg_pace_30d) if avg_pace_30d else None,
+        },
+        "deltas_vs_30d": deltas,
+        "milestones": milestones,
+        "deterministic_summary": " ".join(parts),
+    }
+
+
+def compute_user_training_zones(profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Computes personalized HR zones (Karvonen HRR when resting_hr & max_hr exist, else Tanaka % max_hr),
+    Runna-style running pace zones from threshold_pace_sec_km, and Coggan power zones from ftp_w.
+    """
+    prof = profile or {}
+    age = int(prof.get("age") or 35)
+    raw_max_hr = prof.get("max_hr")
+    max_hr = int(raw_max_hr) if raw_max_hr else int(round(208.0 - 0.7 * age))
+    hr_source = "measured" if raw_max_hr else "estimated_tanaka"
+
+    raw_rest_hr = prof.get("resting_hr")
+    if raw_rest_hr and max_hr > int(raw_rest_hr) + 20:
+        rhr = int(raw_rest_hr)
+        hrr = max_hr - rhr
+        hr_method = "karvonen_hrr"
+        hr_pcts = [(0.50, 0.60), (0.60, 0.70), (0.70, 0.80), (0.80, 0.90), (0.90, 1.00)]
+        hr_zones = [
+            {"zone": f"Z{i + 1}", "min_bpm": int(round(rhr + lo * hrr)), "max_bpm": int(round(rhr + hi * hrr))}
+            for i, (lo, hi) in enumerate(hr_pcts)
+        ]
+    else:
+        hr_method = "max_hr_pct"
+        hr_pcts = [(0.55, 0.65), (0.65, 0.75), (0.75, 0.85), (0.85, 0.92), (0.92, 1.00)]
+        hr_zones = [
+            {"zone": f"Z{i + 1}", "min_bpm": int(round(lo * max_hr)), "max_bpm": int(round(hi * max_hr))}
+            for i, (lo, hi) in enumerate(hr_pcts)
+        ]
+    hr_cutoffs = [hr_zones[0]["max_bpm"], hr_zones[1]["max_bpm"], hr_zones[2]["max_bpm"], hr_zones[3]["max_bpm"]]
+
+    raw_thresh = prof.get("threshold_pace_sec_km")
+    thresh = float(raw_thresh) if (raw_thresh and float(raw_thresh) > 150.0) else 300.0
+    pace_source = "configured" if raw_thresh else "estimated_default"
+    pace_bands = [
+        ("recovery", 1.25, 1.38),
+        ("easy", 1.14, 1.25),
+        ("steady_marathon", 1.05, 1.13),
+        ("threshold", 0.98, 1.03),
+        ("interval", 0.88, 0.94),
+        ("repetition", 0.80, 0.86),
+    ]
+    pace_zones = {
+        name: {
+            "fast_sec_km": round(thresh * lo, 1),
+            "slow_sec_km": round(thresh * hi, 1),
+            "range_str": f"{_fmt_pace(thresh * lo)} - {_fmt_pace(thresh * hi)}",
+        }
+        for name, lo, hi in pace_bands
+    }
+
+    raw_ftp = prof.get("ftp_w")
+    ftp = float(raw_ftp) if (raw_ftp and float(raw_ftp) > 60.0) else 220.0
+    ftp_source = "configured" if raw_ftp else "estimated_default"
+    power_bands = [
+        ("Z1 Active Recovery", 0.0, 0.55),
+        ("Z2 Endurance", 0.56, 0.75),
+        ("Z3 Tempo", 0.76, 0.90),
+        ("Z4 Threshold", 0.91, 1.05),
+        ("Z5 VO2Max", 1.06, 1.20),
+        ("Z6 Anaerobic", 1.21, 1.50),
+    ]
+    power_zones = [
+        {"zone": name, "min_w": int(round(ftp * lo)), "max_w": int(round(ftp * hi))}
+        for name, lo, hi in power_bands
+    ]
+
+    return {
+        "max_hr": max_hr,
+        "resting_hr": int(raw_rest_hr) if raw_rest_hr else None,
+        "hr_source": hr_source,
+        "hr_method": hr_method,
+        "hr_zones": hr_zones,
+        "hr_cutoffs": hr_cutoffs,
+        "threshold_pace_sec_km": round(thresh, 1),
+        "pace_source": pace_source,
+        "pace_zones": pace_zones,
+        "ftp_w": round(ftp, 1),
+        "ftp_source": ftp_source,
+        "power_zones": power_zones,
+    }
+
+
 def summarize_activities_period(
     activities: List[Dict[str, Any]],
     start_date: str,

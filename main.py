@@ -8,6 +8,7 @@ import os
 import re
 import json
 import time
+import base64
 import httpx
 import requests
 from dotenv import load_dotenv
@@ -20,6 +21,7 @@ import adaptive_history
 import adaptive_service
 import garmin_client
 import strava_client
+import ingest_engine
 import fit_encoder
 import database
 import analytics_engine
@@ -3038,6 +3040,52 @@ async def post_cancel_plan_day(payload: CancelPlanDayPayload):
     return {"status": "ok", "plan": plan}
 
 
+class PlanReschedulePayload(BaseModel):
+    source_date: str
+    action: Literal["move", "skip"] = "move"
+    target_date: Optional[str] = None
+
+
+@app.post("/api/plan/reschedule", dependencies=[Depends(require_owner_session)])
+async def reschedule_plan_day(payload: PlanReschedulePayload):
+    from datetime import date
+    import adaptive_plan
+
+    reschedule_out: dict = {}
+    error_holder: dict = {}
+
+    def _apply_reschedule(current_raw: Optional[str]) -> Optional[str]:
+        if not current_raw:
+            error_holder["err"] = ("not_found", "No hay un plan semanal activo para reprogramar.")
+            return None
+        try:
+            cur_p = json.loads(current_raw)
+        except Exception:
+            error_holder["err"] = ("bad_plan", "Plan semanal almacenado inválido.")
+            return None
+        try:
+            out = adaptive_plan.reschedule_weekly_plan(
+                cur_p,
+                source_date=payload.source_date,
+                action=payload.action,
+                target_date=payload.target_date,
+                today_str=date.today().isoformat(),
+            )
+            reschedule_out["plan"] = out["plan"]
+            reschedule_out["summary"] = out["summary"]
+            return json.dumps(out["plan"], ensure_ascii=False)
+        except ValueError as exc:
+            error_holder["err"] = ("invalid", str(exc))
+            return None
+
+    database.atomic_update_setting("locked_weekly_plan", _apply_reschedule)
+    if "err" in error_holder:
+        kind, msg = error_holder["err"]
+        raise HTTPException(status_code=404 if kind == "not_found" else 400, detail=msg)
+    invalidate_dashboard_cache()
+    return {"status": "ok", "summary": reschedule_out.get("summary"), "plan": reschedule_out.get("plan")}
+
+
 @app.get("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
 async def get_carrera_objetivo():
     state_data = _load_plan_state()
@@ -3421,6 +3469,241 @@ def _find_matched_runs(current_act: dict) -> list:
 
     matched.sort(key=lambda x: x["start_date"])
     return matched
+
+
+class ActivityFileImportPayload(BaseModel):
+    filename: str
+    content_base64: str
+    source: Optional[str] = None
+
+
+@app.get("/api/devices", dependencies=[Depends(require_owner_session)])
+async def api_list_devices(request: Request):
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    saved = database.get_device_connections(owner)
+    by_prov = {d["provider"]: d for d in saved}
+    providers = [
+        {
+            "provider": "garmin",
+            "label": "Garmin Connect",
+            "connected": garmin_client.is_garmin_connected() or by_prov.get("garmin", {}).get("status") == "connected",
+            "mode": "readonly" if garmin_client.is_garmin_readonly() else "read_write",
+        },
+        {
+            "provider": "strava",
+            "label": "Strava",
+            "connected": strava_client.is_strava_configured() or by_prov.get("strava", {}).get("status") == "connected",
+            "mode": "read",
+        },
+        {
+            "provider": "fit_tcx_gpx",
+            "label": "Archivo Universal (.fit / .tcx / .gpx)",
+            "connected": True,
+            "mode": "import",
+        },
+    ]
+    for prov, rec in by_prov.items():
+        if prov not in ("garmin", "strava", "fit_tcx_gpx"):
+            providers.append({
+                "provider": prov,
+                "label": rec.get("account_label") or prov.title(),
+                "connected": rec.get("status") == "connected",
+                "mode": "import",
+            })
+    return {"status": "ok", "user_id": owner, "devices": providers}
+
+
+class AthleteProfileUpdatePayload(BaseModel):
+    age: Optional[int] = None
+    weight_kg: Optional[float] = None
+    height_cm: Optional[float] = None
+    max_hr: Optional[int] = None
+    resting_hr: Optional[int] = None
+    threshold_pace_sec_km: Optional[float] = None
+    ftp_w: Optional[float] = None
+    weekly_days_target: Optional[int] = None
+    equipment: Optional[List[str]] = None
+
+
+@app.get("/api/athlete/profile", dependencies=[Depends(require_owner_session)])
+async def api_get_athlete_profile(request: Request):
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    prof = database.get_athlete_profile(owner)
+    zones = analytics_engine.compute_user_training_zones(prof)
+    return {"status": "ok", "profile": prof, "zones": zones}
+
+
+@app.put("/api/athlete/profile", dependencies=[Depends(require_owner_session)])
+async def api_update_athlete_profile(payload: AthleteProfileUpdatePayload, request: Request):
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    prof = database.upsert_athlete_profile(owner, **updates)
+    zones = analytics_engine.compute_user_training_zones(prof)
+    invalidate_dashboard_cache()
+    ai_coach.invalidate_ai_cache()
+    return {"status": "ok", "profile": prof, "zones": zones}
+
+
+@app.post("/api/activities/import-file", dependencies=[Depends(require_owner_session)])
+async def api_import_activity_file(payload: ActivityFileImportPayload, request: Request):
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    b64_txt = str(payload.content_base64 or "").strip()
+    if "," in b64_txt and b64_txt.lower().startswith("data:"):
+        b64_txt = b64_txt.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(b64_txt, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Contenido base64 inválido.")
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Archivo demasiado grande (máximo 15 MB).")
+
+    try:
+        parsed = ingest_engine.parse_activity_file(
+            filename=payload.filename,
+            data=raw_bytes,
+            user_id=owner,
+            source_override=payload.source,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    act = parsed["activity"]
+    stream = parsed["stream"]
+    inserted = database.upsert_activities([act], user_id=owner)
+    if stream.get("polyline") or stream.get("splits") or stream.get("chart_series"):
+        database.save_activity_stream(
+            act["id"],
+            stream.get("polyline"),
+            stream.get("splits", []),
+            stream.get("hr_zones", []),
+            stream.get("chart_series", {}),
+            stream.get("elevation_gain", 0),
+        )
+    database.upsert_device_connection(
+        user_id=owner,
+        provider=str(act.get("fuente") or "file_import").lower().replace(" ", "_"),
+        status="connected",
+        account_label=act.get("device_name"),
+        metadata={"last_imported_file": payload.filename},
+    )
+    invalidate_dashboard_cache()
+    ai_coach.invalidate_ai_cache()
+    return {
+        "status": "ok",
+        "inserted": inserted,
+        "already_existing": 1 if inserted == 0 else 0,
+        "activity_id": act["id"],
+        "sport": act["tipo"],
+        "name": act["nombre"],
+        "date": act["fecha"],
+        "distance_km": act["distancia_km"],
+        "duration_min": act["duracion_min"],
+        "moving_duration_min": act.get("moving_duration_min"),
+        "elapsed_duration_min": act.get("elapsed_duration_min"),
+        "polyline_points": len(stream.get("polyline") or []),
+        "chart_points": len((stream.get("chart_series") or {}).get("time_sec") or []),
+    }
+
+
+@app.post("/api/activities/{external_id}/recalculate-moving-time", dependencies=[Depends(require_owner_session)])
+async def api_recalculate_moving_time(external_id: str, is_race: bool = False):
+    detail = database.get_activity_detail(external_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Actividad no encontrada")
+    cs = detail.get("chart_series") or {}
+    sport = detail.get("sport_type") or "Carrera"
+    res = analytics_engine.compute_moving_time_from_series(cs, sport=sport, is_race=is_race)
+    if not res:
+        raise HTTPException(status_code=400, detail="La actividad no tiene serie temporal suficiente para recalcular Moving Time.")
+    database.update_activity_moving_time(
+        external_id=external_id,
+        moving_duration_min=res["moving_duration_min"],
+        elapsed_duration_min=res["elapsed_duration_min"],
+        avg_pace_str=res.get("avg_moving_pace_str"),
+    )
+    invalidate_dashboard_cache()
+    ai_coach.invalidate_ai_cache()
+    return {"status": "ok", "external_id": external_id, **res}
+
+
+@app.post("/api/activities/{external_id}/correct-elevation", dependencies=[Depends(require_owner_session)])
+async def api_correct_activity_elevation(external_id: str, restore_device: bool = False):
+    detail = database.get_activity_detail(external_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Actividad no encontrada")
+    cs = detail.get("chart_series") or {}
+    if restore_device:
+        orig_elevs = cs.get("device_elevation_m")
+        if not orig_elevs:
+            raise HTTPException(status_code=400, detail="No hay copia de altitud original del dispositivo.")
+        metrics = analytics_engine.compute_elevation_metrics(orig_elevs)
+        database.update_activity_elevation(
+            external_id=external_id,
+            elevation_gain=metrics["elevation_gain"],
+            elevation_loss=metrics["elevation_loss"],
+            elevation_source="device",
+            elevations_m=orig_elevs,
+        )
+        invalidate_dashboard_cache()
+        ai_coach.invalidate_ai_cache()
+        return {"status": "ok", "external_id": external_id, "elevation_source": "device", **metrics}
+
+    polyline = detail.get("polyline") or []
+    if len(polyline) < 2:
+        raise HTTPException(status_code=400, detail="La actividad no tiene ruta GPS suficiente para corregir altitud.")
+    target_len = len(cs.get("elevation_m") or []) or len(polyline)
+    corrected = ingest_engine.correct_elevation_with_dem(polyline, target_length=target_len)
+    if not corrected:
+        raise HTTPException(status_code=502, detail="No se pudo obtener elevación DEM en este momento.")
+    database.update_activity_elevation(
+        external_id=external_id,
+        elevation_gain=corrected["elevation_gain"],
+        elevation_loss=corrected["elevation_loss"],
+        elevation_source="dem_corrected",
+        elevations_m=corrected["elevations_m"],
+    )
+    invalidate_dashboard_cache()
+    ai_coach.invalidate_ai_cache()
+    return {
+        "status": "ok",
+        "external_id": external_id,
+        "elevation_source": "dem_corrected",
+        "elevation_gain": corrected["elevation_gain"],
+        "elevation_loss": corrected["elevation_loss"],
+        "min_elevation_m": corrected["min_elevation_m"],
+        "max_elevation_m": corrected["max_elevation_m"],
+        "sampled_points": corrected["sampled_points"],
+    }
+
+
+@app.get("/api/activities/{external_id}/intelligence", dependencies=[Depends(require_owner_session)])
+async def api_activity_intelligence(external_id: str, request: Request, refresh: bool = False):
+    from datetime import date, timedelta
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    detail = database.get_activity_detail(external_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Actividad no encontrada")
+
+    cached_analysis = detail.get("analysis") if isinstance(detail.get("analysis"), dict) else {}
+    if not refresh and isinstance(cached_analysis.get("athlete_intelligence"), dict):
+        return {"status": "ok", "cached": True, "intelligence": cached_analysis["athlete_intelligence"]}
+
+    act_date_str = str(detail.get("start_date") or "")[:10]
+    try:
+        act_dt = date.fromisoformat(act_date_str)
+    except ValueError:
+        act_dt = date.today()
+    win_start = (act_dt - timedelta(days=30)).isoformat()
+    history = database.get_activities_in_date_window(
+        date_from=win_start,
+        date_to=act_dt.isoformat(),
+        sport_type=detail.get("sport_type"),
+        user_id=detail.get("user_id") or owner,
+    )
+    ctx = analytics_engine.build_post_workout_intelligence(detail, history)
+    intel = ai_coach.generate_post_workout_intelligence(ctx, use_gemini=True)
+    database.save_activity_intelligence(external_id, intel)
+    return {"status": "ok", "cached": False, "intelligence": intel}
 
 
 @app.get("/api/activities/{external_id}", dependencies=[Depends(require_owner_session)])

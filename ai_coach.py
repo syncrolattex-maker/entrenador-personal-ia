@@ -392,6 +392,83 @@ def generate_session_deep_interpretation(analysis_summary: Dict[str, Any]) -> Di
         return _deterministic_session_interpretation(compact_summary, mode="deterministic_fallback_on_error")
 
 
+class PostWorkoutIntelligenceResponse(BaseModel):
+    headline: str = Field(..., description="Titular breve (max 12 palabras) resumiendo la sesión.")
+    summary: str = Field(..., description="Resumen claro de 2-3 frases comparando la sesión con la ventana de 30 días sin inventar cifras.")
+    next_step: str = Field(..., description="Recomendación práctica breve de recuperación o siguiente paso.")
+
+
+def generate_post_workout_intelligence(
+    intel_ctx: Dict[str, Any],
+    use_gemini: bool = True,
+) -> Dict[str, Any]:
+    """
+    Generates Strava Athlete Intelligence-style post-workout takeaway strictly grounded in
+    build_post_workout_intelligence() numbers, with deterministic fallback.
+    """
+    milestones = intel_ctx.get("milestones") or []
+    sport = intel_ctx.get("sport") or "Entrenamiento"
+    headline_det = milestones[0] if milestones else f"Resumen de {sport} ({intel_ctx.get('date') or ''})"
+    next_det = (
+        "Hidratación y descanso suave antes de la próxima sesión de calidad."
+        if (intel_ctx.get("deltas_vs_30d") or {}).get("load_pct", 0) and (intel_ctx.get("deltas_vs_30d") or {}).get("load_pct", 0) > 15
+        else "Mantén tu progresión habitual según sensaciones y descanso."
+    )
+    base_result = {
+        **intel_ctx,
+        "headline": headline_det,
+        "summary": intel_ctx.get("deterministic_summary") or "",
+        "next_step": next_det,
+        "source_mode": "deterministic_fallback",
+    }
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not use_gemini or not HAS_GENAI or not api_key:
+        return base_result
+
+    compact = sanitize_snapshot_for_gemini({
+        "sport": intel_ctx.get("sport"),
+        "date": intel_ctx.get("date"),
+        "sample_count_30d": intel_ctx.get("sample_count_30d"),
+        "sample_sufficient": intel_ctx.get("sample_sufficient"),
+        "session_metrics": intel_ctx.get("session_metrics"),
+        "baseline_30d": intel_ctx.get("baseline_30d"),
+        "deltas_vs_30d": intel_ctx.get("deltas_vs_30d"),
+        "milestones": milestones,
+    })
+    system_instruction = (
+        "Eres el analista deportivo de AaronFit. Redacta un resumen breve tipo Athlete Intelligence.\n"
+        "REGLAS ESTRICTAS:\n"
+        "1. Cita ÚNICAMENTE cifras presentes en el JSON recibido.\n"
+        "2. Si sample_sufficient es false, indica que la muestra de 30 días es insuficiente y NO inventes tendencias.\n"
+        "3. No prescribas planes ni modifiques el calendario."
+    )
+    try:
+        client = genai.Client(api_key=api_key, http_options={"timeout": 12000})
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=f"Resume esta sesión y su comparativa de 30 días:\n{json.dumps(compact, ensure_ascii=False)}",
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=PostWorkoutIntelligenceResponse,
+                temperature=0.15,
+            ),
+        )
+        parsed = json.loads(resp.text)
+        validated = PostWorkoutIntelligenceResponse(**parsed).model_dump()
+        return {
+            **intel_ctx,
+            "headline": validated["headline"],
+            "summary": validated["summary"],
+            "next_step": validated["next_step"],
+            "source_mode": "gemini_live",
+        }
+    except Exception as e:
+        print(f"[AI Coach Intelligence] Gemini fallback triggered: {e}")
+        return base_result
+
+
 class WellnessCoachResponse(BaseModel):
     estado_diario: str = Field(..., description="Estado de preparación del día (RECUPERACIÓN FAVORABLE, ESTADO NORMAL, PRECAUCIÓN / FATIGA, DATOS INSUFICIENTES).")
     lectura_descanso: str = Field(..., description="Análisis del sueño nocturno frente a la media personal de 7 y 28 días.")

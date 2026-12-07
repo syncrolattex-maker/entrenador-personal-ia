@@ -399,3 +399,163 @@ def build_adaptive_proposal(
         "applicable": applicable,
         "status": "proposed",
     }
+
+
+_WORKOUT_PAYLOAD_KEYS = (
+    "tipo",
+    "titulo",
+    "detalle",
+    "opcional",
+    "duracion_min",
+    "distancia_km",
+    "zona_objetivo",
+    "workout_steps",
+    "garmin_workout",
+    "fuerza_ejercicios",
+    "cancelado",
+)
+
+
+def reschedule_weekly_plan(
+    plan: Dict[str, Any],
+    source_date: str,
+    action: str = "move",
+    target_date: Optional[str] = None,
+    *,
+    today_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Runna-style deterministic calendar rescheduler:
+      - action='move': moves a pending workout to target_date (swapping if target has a workout,
+        or placing Descanso on source_date) while enforcing NO back-to-back quality sessions and
+        protecting past/completed sessions and Taper phases.
+      - action='skip': marks source_date as cancelled and, outside Taper/Descarga, safely redistributes
+        up to +15% (max +2.5 km) onto one future non-adjacent easy/moderate running day if available.
+    """
+    if not isinstance(plan, dict) or not isinstance(plan.get("dias"), list):
+        raise ValueError("Plan semanal inválido o sin días.")
+
+    src_d = str(source_date or "")[:10]
+    act = str(action or "move").strip().lower()
+    if act not in ("move", "skip"):
+        raise ValueError("Acción de reprogramación no válida (usa 'move' o 'skip').")
+
+    updated = copy.deepcopy(plan)
+    dias = updated["dias"]
+    idx_by_date = {str(d.get("fecha") or "")[:10]: i for i, d in enumerate(dias) if isinstance(d, dict)}
+    if src_d not in idx_by_date:
+        raise ValueError(f"La fecha origen {src_d} no pertenece al plan semanal actual.")
+
+    src_idx = idx_by_date[src_d]
+    src_day = dias[src_idx]
+    if src_day.get("completado"):
+        raise ValueError("No se puede reprogramar una sesión ya completada.")
+    if str(src_day.get("tipo") or "") == "Descanso":
+        raise ValueError("No hay sesión activa que reprogramar en un día de descanso.")
+    if today_str and src_d < today_str[:10]:
+        raise ValueError("No se puede reprogramar una fecha pasada.")
+
+    plan_phase = str(updated.get("plan_type") or "").strip().lower()
+    is_taper_or_deload = any(k in plan_phase for k in ("taper", "descarga", "recuperaci"))
+
+    def _active_quality_at(pos: int) -> bool:
+        if pos < 0 or pos >= len(dias):
+            return False
+        day = dias[pos]
+        if day.get("cancelado") or str(day.get("tipo") or "") == "Descanso":
+            return False
+        return _is_quality_session(day)
+
+    summary: Dict[str, Any] = {"action": act, "source_date": src_d, "target_date": None, "redistributed_to": None}
+
+    if act == "move":
+        tgt_d = str(target_date or "")[:10]
+        if not tgt_d or tgt_d not in idx_by_date:
+            raise ValueError("Debes indicar una fecha destino válida dentro de la semana actual.")
+        if tgt_d == src_d:
+            raise ValueError("La fecha destino debe ser distinta de la fecha origen.")
+        if today_str and tgt_d < today_str[:10]:
+            raise ValueError("No se puede mover una sesión a una fecha pasada.")
+
+        tgt_idx = idx_by_date[tgt_d]
+        tgt_day = dias[tgt_idx]
+        if tgt_day.get("completado"):
+            raise ValueError("No se puede mover a un día ya completado.")
+
+        if is_taper_or_deload and _is_quality_session(src_day) and tgt_idx >= len(dias) - 1:
+            raise ValueError("En fase de Taper/Descarga no se puede mover una sesión de calidad al último día previo a la competición.")
+
+        src_payload = {k: copy.deepcopy(src_day[k]) for k in _WORKOUT_PAYLOAD_KEYS if k in src_day}
+        tgt_payload = {k: copy.deepcopy(tgt_day[k]) for k in _WORKOUT_PAYLOAD_KEYS if k in tgt_day}
+
+        # Apply swap (target gets source workout; source gets target workout or Descanso if target was cancelled)
+        for k in _WORKOUT_PAYLOAD_KEYS:
+            if k in src_payload:
+                tgt_day[k] = src_payload[k]
+            else:
+                tgt_day.pop(k, None)
+        tgt_day["cancelado"] = False
+
+        if tgt_payload.get("tipo") and tgt_payload.get("tipo") != "Descanso" and not tgt_payload.get("cancelado"):
+            for k in _WORKOUT_PAYLOAD_KEYS:
+                if k in tgt_payload:
+                    src_day[k] = tgt_payload[k]
+                else:
+                    src_day.pop(k, None)
+            src_day["cancelado"] = False
+        else:
+            src_day["tipo"] = "Descanso"
+            src_day["titulo"] = "Descanso (Reprogramado)"
+            src_day["detalle"] = f"Sesión movida al {tgt_d}."
+            src_day["duracion_min"] = 0
+            src_day["distancia_km"] = 0.0
+            src_day["zona_objetivo"] = "Z1"
+            src_day["cancelado"] = False
+            for extra_k in ("workout_steps", "garmin_workout", "fuerza_ejercicios"):
+                src_day.pop(extra_k, None)
+
+        # Enforce NO back-to-back quality sessions after move/swap
+        for check_idx in (tgt_idx, src_idx):
+            if _active_quality_at(check_idx) and (_active_quality_at(check_idx - 1) or _active_quality_at(check_idx + 1)):
+                raise ValueError("No se pueden encadenar dos sesiones de alta intensidad en días consecutivos.")
+
+        tgt_day["rescheduled_note"] = f"Movido desde {src_d}"
+        summary["target_date"] = tgt_d
+        return {"plan": updated, "summary": summary}
+
+    # action == "skip"
+    skipped_km = float(src_day.get("distancia_km") or 0.0)
+    skipped_min = float(src_day.get("duracion_min") or 0.0)
+    skipped_sport = str(src_day.get("tipo") or "")
+    src_day["cancelado"] = True
+    src_day["rescheduled_note"] = "Sesión saltada por el atleta"
+
+    if not is_taper_or_deload and skipped_sport == "Carrera" and skipped_km > 0:
+        # Find best future pending easy/moderate running day to absorb up to +15% (max +2.5 km)
+        for idx in range(src_idx + 1, len(dias)):
+            cand = dias[idx]
+            cand_d = str(cand.get("fecha") or "")[:10]
+            if today_str and cand_d < today_str[:10]:
+                continue
+            if cand.get("completado") or cand.get("cancelado"):
+                continue
+            if str(cand.get("tipo") or "") != "Carrera":
+                continue
+            if _is_quality_session(cand):
+                continue
+            cur_km = float(cand.get("distancia_km") or 0.0)
+            cur_min = float(cand.get("duracion_min") or 0.0)
+            if cur_km <= 0:
+                continue
+            add_km = round(min(2.5, cur_km * 0.15, skipped_km * 0.5), 1)
+            add_min = int(round(min(12.0, cur_min * 0.15, skipped_min * 0.5))) if cur_min > 0 else 0
+            if add_km > 0:
+                cand["distancia_km"] = round(cur_km + add_km, 1)
+                if add_min > 0:
+                    cand["duracion_min"] = int(cur_min + add_min)
+                cand["rescheduled_note"] = f"+{add_km} km compensando sesión saltada del {src_d}"
+                summary["redistributed_to"] = cand_d
+                summary["redistributed_km"] = add_km
+                break
+
+    return {"plan": updated, "summary": summary}

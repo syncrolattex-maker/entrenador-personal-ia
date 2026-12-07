@@ -470,6 +470,8 @@ def init_db() -> None:
         ("raw_payload_json", "TEXT"),
         ("data_quality_json", "TEXT"),
         ("updated_at", "TEXT"),
+        ("user_id", "TEXT DEFAULT 'aaron'"),
+        ("elevation_source", "TEXT DEFAULT 'device'"),
     ]
     try:
         if is_pg:
@@ -483,6 +485,36 @@ def init_db() -> None:
                     cur.execute(f"ALTER TABLE activities ADD COLUMN {col_name} {col_type}")
     except Exception as e:
         print(f"[DB] Activities migration note: {e}")
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS device_connections (
+            id {id_col},
+            user_id TEXT NOT NULL DEFAULT 'aaron',
+            provider TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'connected',
+            account_label TEXT,
+            metadata_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(user_id, provider)
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS athlete_profiles (
+            user_id TEXT PRIMARY KEY,
+            age INTEGER,
+            weight_kg REAL,
+            height_cm REAL,
+            max_hr INTEGER,
+            resting_hr INTEGER,
+            threshold_pace_sec_km REAL,
+            ftp_w REAL,
+            weekly_days_target INTEGER DEFAULT 4,
+            equipment_json TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS activity_streams (
@@ -1034,8 +1066,8 @@ def validate_activity_record(a: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _find_duplicate_activity(cur, p: str, ext_id: str, strava_id: Optional[str], sport: str, fecha: str, dist_km: float, dur_min: float):
-    """Detects duplicates by external_id, strava_id, or (sport + date + distance ±3% + duration ±5%)."""
+def _find_duplicate_activity(cur, p: str, ext_id: str, strava_id: Optional[str], sport: str, fecha: str, dist_km: float, dur_min: float, user_id: str = "aaron"):
+    """Detects duplicates by external_id, strava_id, or (user + sport + date + distance ±3% + duration ±5%)."""
     cur.execute(f"SELECT id, external_id, source, polyline_json, strava_id, avg_hr, max_hr, avg_cadence, avg_temp_c, elevation_loss, avg_power_w, device_name, raw_payload_json FROM activities WHERE external_id = {p}", (ext_id,))
     row = cur.fetchone()
     if row:
@@ -1048,8 +1080,8 @@ def _find_duplicate_activity(cur, p: str, ext_id: str, strava_id: Optional[str],
     d_day = (fecha or "")[:10]
     if d_day and dur_min > 1.0:
         cur.execute(
-            f"SELECT id, external_id, source, polyline_json, strava_id, avg_hr, max_hr, avg_cadence, avg_temp_c, elevation_loss, avg_power_w, device_name, raw_payload_json, distance_km, duration_min FROM activities WHERE sport_type = {p} AND start_date LIKE {p}",
-            (sport, f"{d_day}%"),
+            f"SELECT id, external_id, source, polyline_json, strava_id, avg_hr, max_hr, avg_cadence, avg_temp_c, elevation_loss, avg_power_w, device_name, raw_payload_json, distance_km, duration_min FROM activities WHERE sport_type = {p} AND start_date LIKE {p} AND (user_id = {p} OR user_id IS NULL)",
+            (sport, f"{d_day}%", user_id),
         )
         for cand in _rows_to_dicts(cur, cur.fetchall()):
             c_dist = float(cand.get("distance_km") or 0)
@@ -1141,9 +1173,10 @@ def rebuild_daily_summaries(date_from: Optional[str] = None) -> int:
     return len(by_day)
 
 
-def upsert_activities(activities: List[Dict[str, Any]]) -> int:
-    """Inserts new activities incrementally and enriches existing ones without overwriting user notes or Garmin metrics with Strava."""
+def upsert_activities(activities: List[Dict[str, Any]], user_id: str = "aaron") -> int:
+    """Inserts new activities incrementally and enriches existing ones respecting multi-device source priority."""
     from datetime import date, datetime, timezone
+    import ingest_engine
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
@@ -1158,6 +1191,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
         if not ext_id:
             continue
 
+        row_user_id = str(a.get("user_id") or user_id or "aaron")
         sport = a.get("tipo", "Carrera")
         fecha = a.get("fecha", "")
         dist_km = float(a.get("distancia_km") or 0)
@@ -1171,11 +1205,9 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
         quality = validate_activity_record(a)
         raw_json = json.dumps(a.get("raw_payload") or {k: v for k, v in a.items() if k != "polyline"})
 
-        existing = _find_duplicate_activity(cur, p, ext_id, strava_id, sport, fecha, dist_km, dur_min)
+        existing = _find_duplicate_activity(cur, p, ext_id, strava_id, sport, fecha, dist_km, dur_min, user_id=row_user_id)
         if existing:
-            # Incremental enrichment: never overwrite Garmin physiological metrics with Strava
-            is_incoming_strava = "strava" in incoming_source.lower()
-            is_existing_garmin = "garmin" in str(existing.get("source") or "").lower()
+            can_enrich = ingest_engine.should_enrich_existing(existing.get("source"), incoming_source)
             updates = []
             params = []
             if strava_id and not existing.get("strava_id"):
@@ -1184,7 +1216,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
             if poly and not existing.get("polyline_json"):
                 updates.append(f"polyline_json = {p}")
                 params.append(json.dumps(poly))
-            if not (is_incoming_strava and is_existing_garmin):
+            if can_enrich:
                 for col, val in [
                     ("avg_cadence", a.get("cadencia_media") or a.get("avg_cadence")),
                     ("avg_temp_c", a.get("avg_temp_c")),
@@ -1199,7 +1231,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
                     updates.append(f"raw_payload_json = {p}")
                     params.append(raw_json)
             if updates:
-                if not (is_incoming_strava and is_existing_garmin):
+                if can_enrich:
                     updates.append(f"data_quality_json = {p}")
                     params.append(json.dumps(quality))
                 updates.append(f"updated_at = {p}")
@@ -1209,7 +1241,16 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
                 touched += 1
             continue
 
-        rel_effort = compute_relative_effort(dur_min, hr_zones=None, rpe=None, avg_hr=avg_hr)
+        import analytics_engine
+        load_info = analytics_engine.compute_universal_session_load(
+            dur_min,
+            sport=sport,
+            avg_hr=avg_hr,
+            real_power_w=a.get("avg_power_w"),
+            ftp=ftp,
+            rpe=a.get("rpe"),
+        )
+        rel_effort = load_info["load_score"] if load_info["load_method"] != "none" else None
         phys = compute_cycling_and_vam_metrics(
             sport, dist_km, dur_min, elev_m, chart_series=None, ftp=ftp, existing_power_w=a.get("avg_power_w")
         )
@@ -1221,8 +1262,8 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
              elevation_gain, elevation_loss, avg_hr, max_hr, calories, avg_pace_str, aerobic_te, polyline_json,
              relative_effort, rpe, avg_power_w, energy_kj, intensity_pct, vam_mh,
              moving_duration_min, elapsed_duration_min, avg_cadence, avg_temp_c, device_name, gear_id,
-             description, private_notes, timezone, strava_id, raw_payload_json, data_quality_json, updated_at)
-            VALUES ({','.join([p]*34)})
+             description, private_notes, timezone, strava_id, raw_payload_json, data_quality_json, updated_at, user_id)
+            VALUES ({','.join([p]*35)})
             """,
             (
                 ext_id,
@@ -1250,7 +1291,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
                 a.get("elapsed_duration_min") or dur_min,
                 a.get("cadencia_media") or a.get("avg_cadence"),
                 a.get("avg_temp_c"),
-                a.get("device_name") or "Garmin Connect",
+                a.get("device_name") or incoming_source,
                 a.get("gear_id"),
                 a.get("description") or "",
                 a.get("private_notes") or "",
@@ -1259,6 +1300,7 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
                 raw_json,
                 json.dumps(quality),
                 now_iso,
+                row_user_id,
             ),
         )
         if poly:
@@ -1274,6 +1316,353 @@ def upsert_activities(activities: List[Dict[str, Any]]) -> int:
         if inserted > 0:
             recalculate_gear_and_prs()
     return inserted
+
+
+def upsert_device_connection(
+    user_id: str,
+    provider: str,
+    status: str = "connected",
+    account_label: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Creates or updates a multi-device connection record for a given user_id and provider."""
+    from datetime import datetime, timezone
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    uid = str(user_id or "aaron").strip() or "aaron"
+    prov = str(provider or "").strip().lower()
+    if not prov:
+        raise ValueError("provider es obligatorio")
+    meta_json = json.dumps(metadata or {})
+
+    cur.execute(
+        f"""
+        INSERT INTO device_connections (user_id, provider, status, account_label, metadata_json, created_at, updated_at)
+        VALUES ({','.join([p]*7)})
+        ON CONFLICT(user_id, provider) DO UPDATE SET
+            status = EXCLUDED.status,
+            account_label = COALESCE(EXCLUDED.account_label, device_connections.account_label),
+            metadata_json = EXCLUDED.metadata_json,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (uid, prov, status, account_label, meta_json, now_iso, now_iso),
+    )
+    conn.commit()
+    conn.close()
+    return {
+        "user_id": uid,
+        "provider": prov,
+        "status": status,
+        "account_label": account_label,
+        "metadata": metadata or {},
+        "updated_at": now_iso,
+    }
+
+
+def get_device_connections(user_id: str = "aaron") -> List[Dict[str, Any]]:
+    """Lists configured device connections for the specified user."""
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    uid = str(user_id or "aaron").strip() or "aaron"
+    cur.execute(
+        f"SELECT user_id, provider, status, account_label, metadata_json, created_at, updated_at FROM device_connections WHERE user_id = {p} ORDER BY updated_at DESC",
+        (uid,),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            meta = json.loads(r.get("metadata_json") or "{}")
+        except Exception:
+            meta = {}
+        out.append({
+            "user_id": r["user_id"],
+            "provider": r["provider"],
+            "status": r["status"],
+            "account_label": r.get("account_label"),
+            "metadata": meta,
+            "created_at": r.get("created_at"),
+            "updated_at": r.get("updated_at"),
+        })
+    return out
+
+
+def disconnect_device_connection(user_id: str, provider: str) -> bool:
+    """Marks a user's device provider connection as disconnected."""
+    from datetime import datetime, timezone
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    uid = str(user_id or "aaron").strip() or "aaron"
+    prov = str(provider or "").strip().lower()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cur.execute(
+        f"UPDATE device_connections SET status = {p}, updated_at = {p} WHERE user_id = {p} AND provider = {p}",
+        ("disconnected", now_iso, uid, prov),
+    )
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def get_athlete_profile(user_id: str = "aaron") -> Dict[str, Any]:
+    """Returns persisted athlete profile for user_id, with safe defaults when unconfigured."""
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    uid = str(user_id or "aaron").strip() or "aaron"
+    cur.execute(f"SELECT * FROM athlete_profiles WHERE user_id = {p}", (uid,))
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    if rows:
+        r = rows[0]
+        try:
+            equip = json.loads(r.get("equipment_json") or "[]")
+        except Exception:
+            equip = []
+        return {
+            "user_id": uid,
+            "age": r.get("age"),
+            "weight_kg": r.get("weight_kg"),
+            "height_cm": r.get("height_cm"),
+            "max_hr": r.get("max_hr"),
+            "resting_hr": r.get("resting_hr"),
+            "threshold_pace_sec_km": r.get("threshold_pace_sec_km"),
+            "ftp_w": r.get("ftp_w"),
+            "weekly_days_target": r.get("weekly_days_target") or 4,
+            "equipment": equip,
+            "is_configured": True,
+            "updated_at": r.get("updated_at"),
+        }
+    if uid == "aaron":
+        return {
+            "user_id": "aaron",
+            "age": 43,
+            "weight_kg": 93.0,
+            "height_cm": 183.0,
+            "max_hr": None,
+            "resting_hr": None,
+            "threshold_pace_sec_km": None,
+            "ftp_w": 220.0,
+            "weekly_days_target": 4,
+            "equipment": ["Mancuernas 5 kg", "Cintas elásticas"],
+            "is_configured": False,
+            "updated_at": None,
+        }
+    return {
+        "user_id": uid,
+        "age": 35,
+        "weight_kg": None,
+        "height_cm": None,
+        "max_hr": None,
+        "resting_hr": None,
+        "threshold_pace_sec_km": None,
+        "ftp_w": 200.0,
+        "weekly_days_target": 4,
+        "equipment": [],
+        "is_configured": False,
+        "updated_at": None,
+    }
+
+
+def upsert_athlete_profile(user_id: str = "aaron", **fields: Any) -> Dict[str, Any]:
+    """Creates or updates an athlete profile for user_id."""
+    from datetime import datetime, timezone
+    current = get_athlete_profile(user_id)
+    uid = current["user_id"]
+    age = fields.get("age", current.get("age"))
+    weight_kg = fields.get("weight_kg", current.get("weight_kg"))
+    height_cm = fields.get("height_cm", current.get("height_cm"))
+    max_hr = fields.get("max_hr", current.get("max_hr"))
+    resting_hr = fields.get("resting_hr", current.get("resting_hr"))
+    threshold_pace_sec_km = fields.get("threshold_pace_sec_km", current.get("threshold_pace_sec_km"))
+    ftp_w = fields.get("ftp_w", current.get("ftp_w"))
+    weekly_days_target = fields.get("weekly_days_target", current.get("weekly_days_target") or 4)
+    equipment = fields.get("equipment", current.get("equipment") or [])
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(
+        f"""
+        INSERT INTO athlete_profiles
+        (user_id, age, weight_kg, height_cm, max_hr, resting_hr, threshold_pace_sec_km, ftp_w, weekly_days_target, equipment_json, updated_at)
+        VALUES ({','.join([p]*11)})
+        ON CONFLICT(user_id) DO UPDATE SET
+            age = EXCLUDED.age,
+            weight_kg = EXCLUDED.weight_kg,
+            height_cm = EXCLUDED.height_cm,
+            max_hr = EXCLUDED.max_hr,
+            resting_hr = EXCLUDED.resting_hr,
+            threshold_pace_sec_km = EXCLUDED.threshold_pace_sec_km,
+            ftp_w = EXCLUDED.ftp_w,
+            weekly_days_target = EXCLUDED.weekly_days_target,
+            equipment_json = EXCLUDED.equipment_json,
+            updated_at = EXCLUDED.updated_at
+        """,
+        (
+            uid,
+            int(age) if age is not None else None,
+            float(weight_kg) if weight_kg is not None else None,
+            float(height_cm) if height_cm is not None else None,
+            int(max_hr) if max_hr is not None else None,
+            int(resting_hr) if resting_hr is not None else None,
+            float(threshold_pace_sec_km) if threshold_pace_sec_km is not None else None,
+            float(ftp_w) if ftp_w is not None else None,
+            int(weekly_days_target) if weekly_days_target is not None else 4,
+            json.dumps(list(equipment)),
+            now_iso,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    return get_athlete_profile(uid)
+
+
+def update_activity_moving_time(
+    external_id: str,
+    moving_duration_min: float,
+    elapsed_duration_min: float,
+    avg_pace_str: Optional[str] = None,
+) -> bool:
+    """Updates moving_duration_min, elapsed_duration_min, duration_min, and optional avg_pace_str."""
+    from datetime import datetime, timezone
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if avg_pace_str is not None:
+        cur.execute(
+            f"UPDATE activities SET moving_duration_min = {p}, elapsed_duration_min = {p}, duration_min = {p}, avg_pace_str = {p}, updated_at = {p} WHERE external_id = {p}",
+            (moving_duration_min, elapsed_duration_min, moving_duration_min, avg_pace_str, now_iso, external_id),
+        )
+    else:
+        cur.execute(
+            f"UPDATE activities SET moving_duration_min = {p}, elapsed_duration_min = {p}, duration_min = {p}, updated_at = {p} WHERE external_id = {p}",
+            (moving_duration_min, elapsed_duration_min, moving_duration_min, now_iso, external_id),
+        )
+    changed = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def update_activity_elevation(
+    external_id: str,
+    elevation_gain: float,
+    elevation_loss: float,
+    elevation_source: str = "dem_corrected",
+    elevations_m: Optional[List[float]] = None,
+) -> bool:
+    """Updates activity elevation_gain/loss/source and backs up device_elevation_m in chart_series_json."""
+    from datetime import datetime, timezone
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cur.execute(
+        f"UPDATE activities SET elevation_gain = {p}, elevation_loss = {p}, elevation_source = {p}, updated_at = {p} WHERE external_id = {p}",
+        (elevation_gain, elevation_loss, elevation_source, now_iso, external_id),
+    )
+    changed = cur.rowcount > 0
+    if changed and elevations_m is not None:
+        cur.execute(f"SELECT chart_series_json FROM activity_streams WHERE activity_id = {p}", (external_id,))
+        row = cur.fetchone()
+        if row:
+            raw_cs = row[0] if not isinstance(row, dict) else row.get("chart_series_json")
+            try:
+                cs = json.loads(raw_cs) if raw_cs else {}
+            except Exception:
+                cs = {}
+            if isinstance(cs, dict):
+                if "device_elevation_m" not in cs and "elevation_m" in cs:
+                    cs["device_elevation_m"] = cs["elevation_m"]
+                cs["elevation_m"] = elevations_m
+                cur.execute(
+                    f"UPDATE activity_streams SET chart_series_json = {p} WHERE activity_id = {p}",
+                    (json.dumps(cs), external_id),
+                )
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def get_activities_in_date_window(
+    date_from: str,
+    date_to: str,
+    sport_type: Optional[str] = None,
+    user_id: str = "aaron",
+) -> List[Dict[str, Any]]:
+    """Fetches activities within [date_from, date_to] scoped by user_id and optional sport_type."""
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    uid = str(user_id or "aaron").strip() or "aaron"
+    clauses = [f"start_date >= {p}", f"start_date <= {p}", f"(user_id = {p} OR user_id IS NULL)"]
+    params: List[Any] = [date_from[:10], f"{date_to[:10]}~", uid]
+    if sport_type:
+        clauses.append(f"sport_type = {p}")
+        params.append(sport_type)
+    cur.execute(
+        f"""
+        SELECT id, external_id, source, sport_type, name, start_date, distance_km, duration_min,
+               moving_duration_min, elapsed_duration_min, elevation_gain, elevation_loss,
+               avg_hr, max_hr, relative_effort, avg_power_w, avg_pace_str, user_id
+        FROM activities
+        WHERE {' AND '.join(clauses)}
+        ORDER BY start_date DESC
+        """,
+        tuple(params),
+    )
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+    return rows
+
+
+def save_activity_intelligence(external_id: str, intelligence: Dict[str, Any]) -> None:
+    """Persists athlete_intelligence inside activity_streams.analysis_json without clobbering deep analysis."""
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+    cur.execute(f"SELECT analysis_json FROM activity_streams WHERE activity_id = {p}", (str(external_id),))
+    row = cur.fetchone()
+    existing_analysis: Dict[str, Any] = {}
+    if row:
+        raw = row[0] if not isinstance(row, dict) else row.get("analysis_json")
+        try:
+            parsed = json.loads(raw) if raw else {}
+            if isinstance(parsed, dict):
+                existing_analysis = parsed
+        except Exception:
+            existing_analysis = {}
+        existing_analysis["athlete_intelligence"] = intelligence
+        cur.execute(
+            f"UPDATE activity_streams SET analysis_json = {p} WHERE activity_id = {p}",
+            (json.dumps(existing_analysis), str(external_id)),
+        )
+    else:
+        existing_analysis["athlete_intelligence"] = intelligence
+        cur.execute(
+            f"INSERT INTO activity_streams (activity_id, splits_json, hr_zones_json, chart_series_json, laps_json, analysis_json) VALUES ({p}, {p}, {p}, {p}, {p}, {p})",
+            (str(external_id), "[]", "[]", "{}", "[]", json.dumps(existing_analysis)),
+        )
+    conn.commit()
+    conn.close()
 
 
 def save_activity_stream(
