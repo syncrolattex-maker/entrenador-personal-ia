@@ -562,6 +562,447 @@ def compute_user_training_zones(profile: Optional[Dict[str, Any]] = None) -> Dic
     }
 
 
+def _haversine_m_ae(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _interpolate_gate_time(
+    polyline: List[List[float]],
+    times: List[float],
+    idx: int,
+    gate_lat: float,
+    gate_lon: float,
+) -> float:
+    """Linearly interpolates timestamp at the closest projection near gate (sub-sample precision)."""
+    t_idx = float(times[idx])
+    d_curr = _haversine_m_ae(float(polyline[idx][0]), float(polyline[idx][1]), gate_lat, gate_lon)
+    best_t = t_idx
+    for nb in (idx - 1, idx + 1):
+        if 0 <= nb < len(polyline):
+            d_nb = _haversine_m_ae(float(polyline[nb][0]), float(polyline[nb][1]), gate_lat, gate_lon)
+            span_d = _haversine_m_ae(float(polyline[idx][0]), float(polyline[idx][1]), float(polyline[nb][0]), float(polyline[nb][1]))
+            if span_d > 1.0 and d_curr < span_d and d_nb < span_d:
+                frac = d_curr / (d_curr + d_nb)
+                t_nb = float(times[nb])
+                best_t = t_idx + frac * (t_nb - t_idx)
+                break
+    return best_t
+
+
+def match_segment_to_track(
+    segment: Dict[str, Any],
+    polyline: List[List[float]],
+    *,
+    time_sec: Optional[List[Optional[float]]] = None,
+    total_duration_sec: float = 0.0,
+    hr_series: Optional[List[Optional[float]]] = None,
+    gate_radius_m: float = 35.0,
+    corridor_radius_m: float = 45.0,
+) -> Optional[Dict[str, Any]]:
+    """
+    Geometric Strava-style segment matcher:
+      1. Finds local-minimum entry/exit gates within gate_radius_m.
+      2. Validates traversed distance (+/-18% of segment distance_m).
+      3. Validates monotonic forward corridor adherence against segment path_polyline (>=75% checkpoints).
+      4. Linearly interpolates entry/exit timestamps and computes slice avg_hr and VAM.
+    """
+    if not polyline or len(polyline) < 3:
+        return None
+    try:
+        s_lat = float(segment["start_lat"])
+        s_lon = float(segment["start_lon"])
+        e_lat = float(segment["end_lat"])
+        e_lon = float(segment["end_lon"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    # Build time axis aligned with polyline
+    n_pts = len(polyline)
+    if time_sec and len(time_sec) == n_pts and all(t is not None for t in time_sec):
+        times = [float(t) for t in time_sec]
+    elif total_duration_sec > 0:
+        times = [(i / float(max(1, n_pts - 1))) * float(total_duration_sec) for i in range(n_pts)]
+    else:
+        return None
+
+    # Find all candidate local-minimum start gates
+    start_candidates: List[int] = []
+    i = 0
+    while i < n_pts - 1:
+        d = _haversine_m_ae(float(polyline[i][0]), float(polyline[i][1]), s_lat, s_lon)
+        if d <= gate_radius_m:
+            best_i = i
+            best_d = d
+            j = i + 1
+            while j < n_pts - 1:
+                dj = _haversine_m_ae(float(polyline[j][0]), float(polyline[j][1]), s_lat, s_lon)
+                if dj <= best_d:
+                    best_d = dj
+                    best_i = j
+                    j += 1
+                elif dj > gate_radius_m:
+                    break
+                else:
+                    j += 1
+            start_candidates.append(best_i)
+            i = best_i + 1
+        else:
+            i += 1
+
+    if not start_candidates:
+        return None
+
+    expected_m = float(segment.get("distance_m") or 0.0)
+    raw_path = segment.get("path_polyline")
+    if isinstance(raw_path, str):
+        try:
+            raw_path = json.loads(raw_path)
+        except Exception:
+            raw_path = None
+    ref_path = raw_path if (isinstance(raw_path, list) and len(raw_path) >= 3) else None
+
+    for i_start in start_candidates:
+        # Find local-minimum end gate after i_start
+        i_end = None
+        j = i_start + 1
+        while j < n_pts:
+            dj = _haversine_m_ae(float(polyline[j][0]), float(polyline[j][1]), e_lat, e_lon)
+            if dj <= gate_radius_m:
+                best_j = j
+                best_d = dj
+                k = j + 1
+                while k < n_pts:
+                    dk = _haversine_m_ae(float(polyline[k][0]), float(polyline[k][1]), e_lat, e_lon)
+                    if dk <= best_d:
+                        best_d = dk
+                        best_j = k
+                        k += 1
+                    elif dk > gate_radius_m:
+                        break
+                    else:
+                        k += 1
+                i_end = best_j
+                break
+            j += 1
+
+        if i_end is None or i_end <= i_start:
+            continue
+
+        # 2. Distance check (+/-18%)
+        sub_poly = polyline[i_start:i_end + 1]
+        traversed_m = 0.0
+        for p_idx in range(1, len(sub_poly)):
+            traversed_m += _haversine_m_ae(
+                float(sub_poly[p_idx - 1][0]), float(sub_poly[p_idx - 1][1]),
+                float(sub_poly[p_idx][0]), float(sub_poly[p_idx][1]),
+            )
+        if expected_m > 50.0:
+            if traversed_m < expected_m * 0.82 or traversed_m > expected_m * 1.18:
+                continue
+
+        # 3. Monotonic corridor adherence check against path_polyline
+        if ref_path:
+            n_ck = min(10, len(ref_path))
+            step = (len(ref_path) - 1) / float(max(1, n_ck - 1))
+            checkpoints = [ref_path[int(round(c * step))] for c in range(n_ck)]
+            matched_ck = 0
+            last_sub_idx = 0
+            for cp in checkpoints:
+                cp_lat, cp_lon = float(cp[0]), float(cp[1])
+                for s_idx in range(last_sub_idx, len(sub_poly)):
+                    if _haversine_m_ae(float(sub_poly[s_idx][0]), float(sub_poly[s_idx][1]), cp_lat, cp_lon) <= corridor_radius_m:
+                        matched_ck += 1
+                        last_sub_idx = s_idx
+                        break
+            if (matched_ck / float(len(checkpoints))) < 0.75:
+                continue
+
+        # 4. Sub-sample interpolated elapsed time
+        t_start = _interpolate_gate_time(polyline, times, i_start, s_lat, s_lon)
+        t_end = _interpolate_gate_time(polyline, times, i_end, e_lat, e_lon)
+        elapsed_sec = max(1.0, round(t_end - t_start, 1))
+
+        # 5. Slice avg_hr & VAM
+        slice_avg_hr: Optional[int] = None
+        if hr_series and len(hr_series) == n_pts:
+            cleaned_hr = [h for h in sanitize_hr_stream(hr_series[i_start:i_end + 1]) if h is not None]
+            if cleaned_hr:
+                slice_avg_hr = int(round(sum(cleaned_hr) / len(cleaned_hr)))
+
+        seg_elev = float(segment.get("elevation_gain") or 0.0)
+        vam = round(seg_elev / (elapsed_sec / 3600.0)) if seg_elev > 5.0 and elapsed_sec > 0 else None
+
+        return {
+            "start_idx": i_start,
+            "end_idx": i_end,
+            "elapsed_sec": elapsed_sec,
+            "traversed_m": round(traversed_m, 1),
+            "avg_hr": slice_avg_hr,
+            "vam_mh": vam,
+        }
+    return None
+
+
+def _format_mmss(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds or 0.0))))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def compute_segment_progression(
+    segment: Dict[str, Any],
+    efforts: List[Dict[str, Any]],
+    ref_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Computes PR, 90-day Local Legend count, and physiological efficiency progression."""
+    ref_day = date.fromisoformat(ref_date[:10]) if ref_date else date.today()
+    cutoff_90d = (ref_day - timedelta(days=89)).isoformat()
+    ref_iso = ref_day.isoformat()
+
+    dist_m = float(segment.get("distance_m") or 0.0)
+    elev_gain = float(segment.get("elevation_gain") or 0.0)
+
+    ordered = sorted(
+        efforts or [],
+        key=lambda e: ((e.get("achieved_date") or e.get("recorded_at") or "")[:19], int(e.get("id") or 0)),
+    )
+
+    if not ordered:
+        return {
+            "segment_id": segment.get("id"),
+            "segment_name": segment.get("name"),
+            "sport_type": segment.get("sport_type"),
+            "distance_m": round(dist_m, 1),
+            "elevation_gain": round(elev_gain, 1),
+            "total_efforts": 0,
+            "efforts_90d_count": 0,
+            "local_legend_90d_count": 0,
+            "best_elapsed_sec": None,
+            "best_elapsed_str": None,
+            "best_effort": None,
+            "latest_elapsed_sec": None,
+            "latest_elapsed_str": None,
+            "latest_effort": None,
+            "delta_vs_pr_sec": None,
+            "efficiency_delta_pct": None,
+            "elapsed_delta_pct": None,
+            "trend_label": "insufficient_data",
+            "history": [],
+        }
+
+    efforts_90d = 0
+    history: List[Dict[str, Any]] = []
+    running_best: Optional[float] = None
+
+    for eff in ordered:
+        elapsed = float(eff.get("elapsed_sec") or 0.0)
+        rec_at = eff.get("achieved_date") or eff.get("recorded_at") or ""
+        rec_day = rec_at[:10]
+        if rec_day and cutoff_90d <= rec_day <= ref_iso:
+            efforts_90d += 1
+
+        avg_hr_raw = eff.get("avg_hr")
+        avg_hr = float(avg_hr_raw) if avg_hr_raw is not None and float(avg_hr_raw) > 0 else None
+        pace_sec_km = round(elapsed / (dist_m / 1000.0), 1) if dist_m > 0 and elapsed > 0 else None
+        speed_kmh = round((dist_m / 1000.0) / (elapsed / 3600.0), 2) if dist_m > 0 and elapsed > 0 else None
+        vam_mh = round(elev_gain / (elapsed / 3600.0)) if elev_gain > 5.0 and elapsed > 0 else None
+        hr_eff = round((speed_kmh * 100.0) / avg_hr, 2) if (speed_kmh is not None and avg_hr) else None
+
+        is_pr_at_time = running_best is None or elapsed < running_best
+        if is_pr_at_time:
+            running_best = elapsed
+
+        history.append({
+            "effort_id": eff.get("id"),
+            "activity_id": eff.get("activity_id"),
+            "activity_name": eff.get("activity_name"),
+            "recorded_at": rec_at,
+            "elapsed_sec": round(elapsed, 1),
+            "elapsed_str": _format_mmss(elapsed),
+            "avg_hr": int(round(avg_hr)) if avg_hr else None,
+            "pace_sec_km": pace_sec_km,
+            "speed_kmh": speed_kmh,
+            "vam_mh": vam_mh,
+            "hr_efficiency": hr_eff,
+            "is_pr": is_pr_at_time,
+        })
+
+    best_item = min(history, key=lambda h: h["elapsed_sec"])
+    latest_item = history[-1]
+    best_sec = best_item["elapsed_sec"]
+    latest_sec = latest_item["elapsed_sec"]
+    delta_vs_pr = round(latest_sec - best_sec, 1)
+
+    for h in history:
+        h["is_best"] = h["elapsed_sec"] == best_sec
+        h["delta_vs_pr_sec"] = round(h["elapsed_sec"] - best_sec, 1)
+
+    first_item = history[0]
+    elapsed_delta_pct = (
+        round(((latest_sec - first_item["elapsed_sec"]) / first_item["elapsed_sec"]) * 100.0, 1)
+        if len(history) >= 2 and first_item["elapsed_sec"] > 0
+        else None
+    )
+
+    hr_items = [h for h in history if h["hr_efficiency"] is not None]
+    efficiency_delta_pct: Optional[float] = None
+    if len(hr_items) >= 2 and hr_items[0]["hr_efficiency"] > 0:
+        efficiency_delta_pct = round(
+            ((hr_items[-1]["hr_efficiency"] - hr_items[0]["hr_efficiency"]) / hr_items[0]["hr_efficiency"]) * 100.0,
+            1,
+        )
+
+    trend_label = "insufficient_data"
+    if len(history) >= 2:
+        if efficiency_delta_pct is not None:
+            if efficiency_delta_pct >= 2.0:
+                trend_label = "improving"
+            elif efficiency_delta_pct <= -2.0:
+                trend_label = "fatigued"
+            else:
+                trend_label = "stable"
+        elif elapsed_delta_pct is not None:
+            if elapsed_delta_pct <= -2.0:
+                trend_label = "improving"
+            elif elapsed_delta_pct >= 2.0:
+                trend_label = "fatigued"
+            else:
+                trend_label = "stable"
+
+    return {
+        "segment_id": segment.get("id"),
+        "segment_name": segment.get("name"),
+        "sport_type": segment.get("sport_type"),
+        "distance_m": round(dist_m, 1),
+        "elevation_gain": round(elev_gain, 1),
+        "total_efforts": len(history),
+        "efforts_90d_count": efforts_90d,
+        "local_legend_90d_count": efforts_90d,
+        "best_elapsed_sec": best_sec,
+        "best_elapsed_str": best_item["elapsed_str"],
+        "best_effort": best_item,
+        "latest_elapsed_sec": latest_sec,
+        "latest_elapsed_str": latest_item["elapsed_str"],
+        "latest_effort": latest_item,
+        "delta_vs_pr_sec": delta_vs_pr,
+        "efficiency_delta_pct": efficiency_delta_pct,
+        "elapsed_delta_pct": elapsed_delta_pct,
+        "trend_label": trend_label,
+        "history": history,
+    }
+
+
+def build_personal_heatmap(
+    activities: List[Dict[str, Any]],
+    sport_type: Optional[str] = None,
+    days: Optional[int] = None,
+    ref_date: Optional[str] = None,
+    max_points_per_track: int = 120,
+) -> Dict[str, Any]:
+    """Aggregates GPS polylines into a personal heatmap (density grid + clean tracks + bounds)."""
+    sport_filter = (sport_type or "").strip().lower()
+    if sport_filter in ("", "all", "todos", "todo"):
+        sport_filter = ""
+
+    cutoff_iso: Optional[str] = None
+    if days is not None and int(days) > 0:
+        ref_day = date.fromisoformat(ref_date[:10]) if ref_date else date.today()
+        cutoff_iso = (ref_day - timedelta(days=int(days) - 1)).isoformat()
+        ref_iso = ref_day.isoformat()
+    else:
+        ref_iso = None
+
+    tracks: List[Dict[str, Any]] = []
+    cell_counts: Dict[Tuple[float, float], int] = {}
+    total_km = 0.0
+    min_lat, max_lat = 90.0, -90.0
+    min_lon, max_lon = 180.0, -180.0
+
+    for act in activities or []:
+        act_sport = str(act.get("sport_type") or "").strip().lower()
+        if sport_filter and act_sport != sport_filter:
+            continue
+
+        act_date = str(act.get("start_date") or "")[:10]
+        if cutoff_iso and ref_iso:
+            if not act_date or not (cutoff_iso <= act_date <= ref_iso):
+                continue
+
+        poly = act.get("polyline") or []
+        if len(poly) < 2:
+            continue
+
+        # Update grid density using full polyline
+        for pt in poly:
+            if len(pt) < 2:
+                continue
+            lat, lon = float(pt[0]), float(pt[1])
+            min_lat = min(min_lat, lat)
+            max_lat = max(max_lat, lat)
+            min_lon = min(min_lon, lon)
+            max_lon = max(max_lon, lon)
+            cell = (round(lat, 4), round(lon, 4))
+            cell_counts[cell] = cell_counts.get(cell, 0) + 1
+
+        # Downsample track for fast Leaflet rendering while preserving endpoints
+        if len(poly) > max_points_per_track:
+            step = (len(poly) - 1) / float(max_points_per_track - 1)
+            sampled = [
+                [round(float(poly[int(round(i * step))][0]), 5), round(float(poly[int(round(i * step))][1]), 5)]
+                for i in range(max_points_per_track)
+            ]
+        else:
+            sampled = [[round(float(pt[0]), 5), round(float(pt[1]), 5)] for pt in poly if len(pt) >= 2]
+
+        dist_km = float(act.get("distance_km") or 0.0)
+        total_km += dist_km
+        tracks.append({
+            "activity_id": act.get("external_id") or act.get("id"),
+            "name": act.get("name") or act_sport or "Actividad",
+            "sport_type": act_sport or "running",
+            "start_date": act_date,
+            "distance_km": round(dist_km, 2),
+            "coords": sampled,
+        })
+
+    if not tracks:
+        return {
+            "total_activities": 0,
+            "total_km": 0.0,
+            "unique_cells": 0,
+            "bounds": None,
+            "center": None,
+            "top_zone_center": None,
+            "heat_points": [],
+            "tracks": [],
+        }
+
+    max_count = max(cell_counts.values()) if cell_counts else 1
+    sorted_cells = sorted(cell_counts.items(), key=lambda kv: kv[1], reverse=True)
+    # Cap heat_points to 2500 highest-density cells for snappy client rendering
+    heat_points = [
+        [lat, lon, round(min(1.0, count / float(max_count)), 3)]
+        for (lat, lon), count in sorted_cells[:2500]
+    ]
+    top_cell = sorted_cells[0][0] if sorted_cells else None
+
+    return {
+        "total_activities": len(tracks),
+        "total_km": round(total_km, 1),
+        "unique_cells": len(cell_counts),
+        "bounds": [[round(min_lat, 5), round(min_lon, 5)], [round(max_lat, 5), round(max_lon, 5)]],
+        "center": [round((min_lat + max_lat) / 2.0, 5), round((min_lon + max_lon) / 2.0, 5)],
+        "top_zone_center": [top_cell[0], top_cell[1]] if top_cell else None,
+        "heat_points": heat_points,
+        "tracks": tracks,
+    }
+
+
 def summarize_activities_period(
     activities: List[Dict[str, Any]],
     start_date: str,

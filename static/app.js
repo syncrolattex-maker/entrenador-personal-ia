@@ -4536,14 +4536,165 @@ async function loadSegmentsList() {
       return `
         <div class="segment-card-row">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-            <strong style="font-size:0.92rem; color:var(--on-surface);">${seg.name}</strong>
-            <span class="pill-tag orange tabular-num">${seg.sport_type} • ${distKm} km</span>
+            <button type="button" onclick="openSegmentProgression(${seg.id})" style="background:none; border:none; padding:0; text-align:left; cursor:pointer; font-weight:700; font-size:0.92rem; color:var(--on-surface); display:inline-flex; align-items:center; gap:6px;">
+              <span>${seg.name}</span>
+              <span style="font-size:0.74rem; color:var(--accent-orange, #EE5A2B); font-weight:600;">Progresión →</span>
+            </button>
+            <div style="display:flex; gap:6px; align-items:center;">
+              ${(seg.local_legend_90d_count || 0) > 0 ? `<span class="pill-tag tabular-num" title="Esfuerzos en los últimos 90 días">${seg.local_legend_90d_count}x (90d)</span>` : ''}
+              <span class="pill-tag orange tabular-num">${seg.sport_type} • ${distKm} km</span>
+            </div>
           </div>
           <div class="segment-efforts-list">${effortsHtml || `<span class="body-xs">Sin intentos detectados todavía.</span>`}</div>
         </div>
       `;
     }).join("");
   } catch (e) {}
+  if (typeof loadPersonalHeatmap === "function") {
+    loadPersonalHeatmap();
+  }
+}
+
+let _heatmapMap = null;
+let _heatmapLayerGroup = null;
+let _heatmapSport = "all";
+let _heatmapDays = 0;
+
+function setHeatmapSport(sport, btnEl) {
+  _heatmapSport = sport || "all";
+  document.querySelectorAll("#heatmap-sport-pills .stride-period-pill").forEach(b => b.classList.remove("active"));
+  if (btnEl) btnEl.classList.add("active");
+  loadPersonalHeatmap();
+}
+
+function setHeatmapDays(days, btnEl) {
+  _heatmapDays = Number(days) || 0;
+  document.querySelectorAll("#heatmap-days-pills .stride-period-pill").forEach(b => b.classList.remove("active"));
+  if (btnEl) btnEl.classList.add("active");
+  loadPersonalHeatmap();
+}
+
+async function loadPersonalHeatmap() {
+  const mapEl = document.getElementById("personal-heatmap-map");
+  if (!mapEl || typeof L === "undefined") return;
+  try {
+    const params = new URLSearchParams();
+    if (_heatmapSport && _heatmapSport !== "all") params.set("sport_type", _heatmapSport);
+    if (_heatmapDays > 0) params.set("days", String(_heatmapDays));
+    const qs = params.toString();
+    const res = await aaronfitAuthFetch(`/api/maps/heatmap${qs ? "?" + qs : ""}`);
+    if (!res.ok) return;
+    const payload = await res.json();
+    const hm = payload.heatmap || {};
+
+    const actsEl = document.getElementById("heatmap-stat-acts");
+    const kmEl = document.getElementById("heatmap-stat-km");
+    const cellsEl = document.getElementById("heatmap-stat-cells");
+    const emptyEl = document.getElementById("personal-heatmap-empty");
+    if (actsEl) actsEl.textContent = `${hm.total_activities || 0} rutas GPS`;
+    if (kmEl) kmEl.textContent = `${hm.total_km || 0} km acumulados`;
+    if (cellsEl) cellsEl.textContent = `${hm.unique_cells || 0} zonas`;
+
+    if (!_heatmapMap) {
+      _heatmapMap = L.map(mapEl, { zoomControl: true, preferCanvas: true }).setView([40.4168, -3.7038], 12);
+      L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+        attribution: "&copy; OpenStreetMap &copy; CARTO",
+        maxZoom: 18,
+      }).addTo(_heatmapMap);
+      _heatmapLayerGroup = L.layerGroup().addTo(_heatmapMap);
+    }
+
+    _heatmapLayerGroup.clearLayers();
+    const tracks = hm.tracks || [];
+    const heatPts = hm.heat_points || [];
+
+    if (tracks.length === 0) {
+      if (emptyEl) emptyEl.style.display = "block";
+      return;
+    }
+    if (emptyEl) emptyEl.style.display = "none";
+
+    tracks.forEach(tr => {
+      if (!tr.coords || tr.coords.length < 2) return;
+      const line = L.polyline(tr.coords, {
+        color: "#EE5A2B",
+        weight: 2.6,
+        opacity: 0.42,
+      });
+      line.bindTooltip(`${tr.name} (${tr.distance_km} km • ${tr.start_date})`);
+      _heatmapLayerGroup.addLayer(line);
+    });
+
+    heatPts.forEach(pt => {
+      const intensity = Number(pt[2] || 0.2);
+      if (intensity < 0.25) return;
+      L.circleMarker([pt[0], pt[1]], {
+        radius: 3 + intensity * 6,
+        stroke: false,
+        fillColor: intensity > 0.7 ? "#FFF3E0" : "#FF6B35",
+        fillOpacity: Math.min(0.55, 0.14 + intensity * 0.4),
+      }).addTo(_heatmapLayerGroup);
+    });
+
+    if (hm.bounds) {
+      _heatmapMap.fitBounds(hm.bounds, { padding: [22, 22], maxZoom: 15 });
+    }
+    setTimeout(() => _heatmapMap && _heatmapMap.invalidateSize(), 120);
+  } catch (e) {}
+}
+
+async function openSegmentProgression(segmentId) {
+  const panel = document.getElementById("segment-progression-panel");
+  if (!panel) return;
+  panel.style.display = "block";
+  panel.innerHTML = `<span class="body-sm-muted">Cargando progresión fisiológica...</span>`;
+  try {
+    const res = await aaronfitAuthFetch(`/api/segments/${segmentId}/progression`);
+    if (!res.ok) {
+      panel.innerHTML = `<span class="body-sm-muted">No se pudo cargar la progresión del segmento.</span>`;
+      return;
+    }
+    const data = await res.json();
+    const p = data.progression || {};
+    const trendMap = {
+      improving: { label: "Tendencia positiva", color: "#15803D" },
+      fatigued: { label: "Fatiga / Caída", color: "#BA1A1A" },
+      stable: { label: "Estable", color: "#6B7280" },
+      insufficient_data: { label: "Datos insuficientes", color: "#6B7280" },
+    };
+    const tr = trendMap[p.trend_label] || trendMap.insufficient_data;
+    const effDelta = p.efficiency_delta_pct != null ? `${p.efficiency_delta_pct > 0 ? "+" : ""}${p.efficiency_delta_pct}% efic. FC` : "—";
+    const rowsHtml = (p.history || []).slice().reverse().map(h => `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 0; border-top:1px solid rgba(0,0,0,0.06); font-size:0.82rem;">
+        <div>
+          <strong class="tabular-num">${h.elapsed_str}</strong>
+          ${h.is_best ? `<span class="pill-tag orange" style="font-size:0.68rem; padding:1px 6px; margin-left:4px;">PR</span>` : `<span class="body-xs tabular-num" style="margin-left:4px;">+${h.delta_vs_pr_sec}s</span>`}
+          <span class="body-xs" style="margin-left:6px;">${(h.recorded_at || "").slice(0, 10)}</span>
+        </div>
+        <div class="tabular-num body-xs">
+          ${h.avg_hr ? `${h.avg_hr} bpm` : "—"} · ${h.hr_efficiency != null ? `Efic ${h.hr_efficiency}` : (h.vam_mh ? `${h.vam_mh} m/h` : "—")}
+        </div>
+      </div>
+    `).join("");
+
+    panel.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+        <div>
+          <strong style="font-size:0.95rem;">${p.segment_name || "Segmento"}</strong>
+          <span class="body-xs" style="margin-left:6px;">${((p.distance_m || 0) / 1000).toFixed(2)} km · +${Math.round(p.elevation_gain || 0)} m</span>
+        </div>
+        <button type="button" class="strava-chip-btn" onclick="document.getElementById('segment-progression-panel').style.display='none'" style="font-size:0.75rem; padding:3px 9px;">Cerrar</button>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <span class="pill-tag orange tabular-num">PR: ${p.best_elapsed_str || "—"}</span>
+        <span class="pill-tag tabular-num">Local Legend 90d: ${p.local_legend_90d_count || 0}x</span>
+        <span class="pill-tag tabular-num" style="color:${tr.color};">${tr.label} (${effDelta})</span>
+      </div>
+      <div>${rowsHtml || `<span class="body-xs">Sin esfuerzos históricos registrados.</span>`}</div>
+    `;
+  } catch (e) {
+    panel.innerHTML = `<span class="body-sm-muted">Error al cargar la progresión.</span>`;
+  }
 }
 
 async function createSegmentFromActivity(externalId, defaultName) {

@@ -822,6 +822,36 @@
             <div id="summit-segments-list" style="display:flex; flex-direction:column; gap:10px;">
               <p class="body-sm-muted">Abre cualquier actividad con mapa y pulsa «Guardar como Segmento» para seguir tus tiempos históricos.</p>
             </div>
+            <div id="segment-progression-panel" style="display:none; margin-top:12px; padding:14px; border-radius:18px; background:var(--stitch-bg, #F5F5F4); border:1px solid var(--stitch-border, #ECECEA);"></div>
+          </div>
+
+          <!-- Heatmap Personal GPS -->
+          <div class="glass-card summit-fitness-full" id="personal-heatmap-card">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+              <div>
+                <span class="label-caps" style="color:var(--accent-orange);">MAPA PERSONAL GPS</span>
+                <h2 class="headline-sm" style="margin:2px 0 0 0;">Heatmap de Rutas y Zonas</h2>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                <div class="stride-period-pills" id="heatmap-sport-pills">
+                  <button type="button" class="stride-period-pill active" onclick="setHeatmapSport('all', this)">Todo</button>
+                  <button type="button" class="stride-period-pill" onclick="setHeatmapSport('running', this)">Carrera</button>
+                  <button type="button" class="stride-period-pill" onclick="setHeatmapSport('cycling', this)">Ciclismo</button>
+                </div>
+                <div class="stride-period-pills" id="heatmap-days-pills">
+                  <button type="button" class="stride-period-pill" onclick="setHeatmapDays(90, this)">90d</button>
+                  <button type="button" class="stride-period-pill" onclick="setHeatmapDays(365, this)">1 año</button>
+                  <button type="button" class="stride-period-pill active" onclick="setHeatmapDays(0, this)">Todo</button>
+                </div>
+              </div>
+            </div>
+            <div id="personal-heatmap-stats" style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
+              <span class="pill-tag tabular-num" id="heatmap-stat-acts">0 rutas GPS</span>
+              <span class="pill-tag tabular-num" id="heatmap-stat-km">0 km acumulados</span>
+              <span class="pill-tag tabular-num" id="heatmap-stat-cells">0 zonas</span>
+            </div>
+            <div id="personal-heatmap-map" style="width:100%; height:360px; border-radius:18px; overflow:hidden; background:#151415; border:1px solid var(--stitch-border, #ECECEA);"></div>
+            <p id="personal-heatmap-empty" class="body-sm-muted" style="display:none; margin-top:10px;">Sin trazas GPS almacenadas para este filtro todavía.</p>
           </div>
         </div>
 

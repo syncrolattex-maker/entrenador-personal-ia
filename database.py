@@ -382,6 +382,31 @@ def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
         )
     """)
 
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS segments (
+            id {id_col},
+            name TEXT NOT NULL,
+            sport_type TEXT NOT NULL,
+            start_lat REAL NOT NULL,
+            start_lon REAL NOT NULL,
+            end_lat REAL NOT NULL,
+            end_lon REAL NOT NULL,
+            distance_m REAL DEFAULT 0,
+            elevation_gain REAL DEFAULT 0
+        )
+    """)
+
+    seg_cols = [("path_polyline_json", "TEXT"), ("user_id", "TEXT DEFAULT 'aaron'")]
+    if is_pg:
+        for col_name, col_type in seg_cols:
+            cur.execute(f"ALTER TABLE segments ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        cur.execute("PRAGMA table_info(segments)")
+        existing_seg_cols = [r[1] for r in cur.fetchall()]
+        for col_name, col_type in seg_cols:
+            if col_name not in existing_seg_cols:
+                cur.execute(f"ALTER TABLE segments ADD COLUMN {col_name} {col_type}")
+
 
 def init_db() -> None:
     """Creates core tables and runs independent idempotent schema migrations (Garmin + Coach + Adaptive + Multidevice)."""
@@ -416,7 +441,7 @@ def init_db() -> None:
         coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
         adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
         autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
-        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "1"
+        multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "2"
     except Exception:
         try:
             conn.rollback()
@@ -454,7 +479,7 @@ def init_db() -> None:
                 cur.execute(
                     f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
                     f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                    ("schema_version_multidevice_v1", "1"),
+                    ("schema_version_multidevice_v1", "2"),
                 )
             conn.commit()
             _DB_INITIALIZED = True
@@ -569,6 +594,31 @@ def init_db() -> None:
             updated_at TEXT NOT NULL
         )
     """)
+
+    cur.execute(f"""
+        CREATE TABLE IF NOT EXISTS segments (
+            id {id_col},
+            name TEXT NOT NULL,
+            sport_type TEXT NOT NULL,
+            start_lat REAL NOT NULL,
+            start_lon REAL NOT NULL,
+            end_lat REAL NOT NULL,
+            end_lon REAL NOT NULL,
+            distance_m REAL DEFAULT 0,
+            elevation_gain REAL DEFAULT 0
+        )
+    """)
+
+    seg_cols = [("path_polyline_json", "TEXT"), ("user_id", "TEXT DEFAULT 'aaron'")]
+    if is_pg:
+        for col_name, col_type in seg_cols:
+            cur.execute(f"ALTER TABLE segments ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        cur.execute("PRAGMA table_info(segments)")
+        existing_seg_cols = [r[1] for r in cur.fetchall()]
+        for col_name, col_type in seg_cols:
+            if col_name not in existing_seg_cols:
+                cur.execute(f"ALTER TABLE segments ADD COLUMN {col_name} {col_type}")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS activity_streams (
@@ -859,7 +909,7 @@ def init_db() -> None:
         "schema_version_autonomous_coach_v1",
         "schema_version_multidevice_v1",
     ):
-        ver_val = "2" if ver_key == "schema_version_adaptive_v1" else "1"
+        ver_val = "2" if ver_key in ("schema_version_adaptive_v1", "schema_version_multidevice_v1") else "1"
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -1022,41 +1072,28 @@ def _detect_segments_in_conn(
     if not segs:
         return
 
+    import analytics_engine
     times = (chart_series or {}).get("time_sec") or []
+    hr_series = (chart_series or {}).get("hr") or []
     total_sec = float(duration_min or 0) * 60.0
 
     for seg in segs:
-        s_lat, s_lon = float(seg["start_lat"]), float(seg["start_lon"])
-        e_lat, e_lon = float(seg["end_lat"]), float(seg["end_lon"])
-
-        i_start = None
-        for i, pt in enumerate(polyline):
-            if len(pt) >= 2 and haversine_m(float(pt[0]), float(pt[1]), s_lat, s_lon) <= 35.0:
-                i_start = i
-                break
-        if i_start is None:
+        matched = analytics_engine.match_segment_to_track(
+            {
+                **seg,
+                "path_polyline": seg.get("path_polyline_json"),
+            },
+            polyline,
+            time_sec=times if times else None,
+            total_duration_sec=total_sec,
+            hr_series=hr_series if hr_series else None,
+        )
+        if not matched:
             continue
 
-        i_end = None
-        for j in range(i_start + 1, len(polyline)):
-            pt = polyline[j]
-            if len(pt) >= 2 and haversine_m(float(pt[0]), float(pt[1]), e_lat, e_lon) <= 35.0:
-                i_end = j
-                break
-        if i_end is None:
-            continue
-
-        elapsed_sec = 0.0
-        if len(times) == len(polyline) and times[i_start] is not None and times[i_end] is not None:
-            elapsed_sec = max(1.0, float(times[i_end]) - float(times[i_start]))
-        elif total_sec > 0:
-            frac = (i_end - i_start) / max(1, len(polyline) - 1)
-            elapsed_sec = max(1.0, round(frac * total_sec, 1))
-        else:
-            continue
-
-        seg_elev = float(seg.get("elevation_gain") or 0)
-        vam = round(seg_elev / (elapsed_sec / 3600.0)) if seg_elev > 5 and elapsed_sec > 0 else None
+        elapsed_sec = matched["elapsed_sec"]
+        effort_hr = matched["avg_hr"] if matched.get("avg_hr") is not None else avg_hr
+        vam = matched.get("vam_mh")
 
         cur.execute(
             f"SELECT id FROM segment_efforts WHERE segment_id = {p} AND activity_id = {p}",
@@ -1066,12 +1103,12 @@ def _detect_segments_in_conn(
         if existing:
             cur.execute(
                 f"UPDATE segment_efforts SET elapsed_sec = {p}, avg_hr = {p}, vam_mh = {p}, achieved_date = {p} WHERE id = {p}",
-                (round(elapsed_sec, 1), avg_hr, vam, start_date, existing[0]),
+                (round(elapsed_sec, 1), effort_hr, vam, start_date, existing[0]),
             )
         else:
             cur.execute(
                 f"INSERT INTO segment_efforts (segment_id, activity_id, elapsed_sec, avg_hr, vam_mh, achieved_date) VALUES ({','.join([p]*6)})",
-                (seg["id"], str(external_id), round(elapsed_sec, 1), avg_hr, vam, start_date),
+                (seg["id"], str(external_id), round(elapsed_sec, 1), effort_hr, vam, start_date),
             )
 
 
@@ -2346,41 +2383,252 @@ def create_segment(
     end_lon: float,
     distance_m: float = 0.0,
     elevation_gain: float = 0.0,
+    path_polyline: Optional[List[List[float]]] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Creates a custom segment and scans existing activities with polylines for efforts."""
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
     p = _ph(conn)
-    dist = float(distance_m or 0) or round(haversine_m(start_lat, start_lon, end_lat, end_lon), 1)
 
+    dist = float(distance_m or 0)
+    if dist <= 0 and path_polyline and len(path_polyline) >= 2:
+        dist = sum(
+            haversine_m(
+                float(path_polyline[i - 1][0]),
+                float(path_polyline[i - 1][1]),
+                float(path_polyline[i][0]),
+                float(path_polyline[i][1]),
+            )
+            for i in range(1, len(path_polyline))
+        )
+    if dist <= 0:
+        dist = haversine_m(start_lat, start_lon, end_lat, end_lon)
+    dist = round(dist, 1)
+
+    poly_json = json.dumps(path_polyline) if path_polyline and len(path_polyline) >= 2 else None
     cur.execute(
-        f"INSERT INTO segments (name, sport_type, start_lat, start_lon, end_lat, end_lon, distance_m, elevation_gain) VALUES ({','.join([p]*8)})",
-        (name.strip(), sport_type, float(start_lat), float(start_lon), float(end_lat), float(end_lon), dist, float(elevation_gain or 0)),
+        f"""INSERT INTO segments
+            (name, sport_type, start_lat, start_lon, end_lat, end_lon, distance_m, elevation_gain, path_polyline_json, user_id)
+            VALUES ({','.join([p]*10)})""",
+        (
+            name.strip(),
+            sport_type,
+            float(start_lat),
+            float(start_lon),
+            float(end_lat),
+            float(end_lon),
+            dist,
+            float(elevation_gain or 0),
+            poly_json,
+            user_id,
+        ),
     )
+    cur.execute("SELECT MAX(id) FROM segments")
+    row_id = cur.fetchone()
+    seg_id = int(row_id[0]) if row_id and row_id[0] is not None else None
     conn.commit()
 
-    # Scan existing activities with polylines so historical efforts appear immediately
-    cur.execute(f"SELECT * FROM activities WHERE sport_type = {p} AND polyline_json IS NOT NULL", (sport_type,))
+    # Scan existing activities with polylines + streams so historical efforts appear immediately
+    cur.execute(
+        f"""SELECT a.*, s.chart_series_json
+            FROM activities a
+            LEFT JOIN activity_streams s ON s.activity_id = a.external_id
+            WHERE a.sport_type = {p} AND a.polyline_json IS NOT NULL""",
+        (sport_type,),
+    )
     acts = _rows_to_dicts(cur, cur.fetchall())
     for a in acts:
         try:
             poly = json.loads(a["polyline_json"])
         except Exception:
             poly = []
+        try:
+            cs = json.loads(a["chart_series_json"]) if a.get("chart_series_json") else None
+        except Exception:
+            cs = None
         if poly:
             _detect_segments_in_conn(
-                cur, p, a["external_id"], sport_type, poly,
-                float(a.get("duration_min") or 0), a.get("avg_hr"), a.get("start_date", "")
+                cur,
+                p,
+                a["external_id"],
+                sport_type,
+                poly,
+                float(a.get("duration_min") or 0),
+                a.get("avg_hr"),
+                a.get("start_date", ""),
+                chart_series=cs,
             )
     conn.commit()
     conn.close()
 
-    return {"status": "ok", "name": name.strip()}
+    return {"status": "ok", "segment_id": seg_id, "name": name.strip()}
+
+
+def create_segment_from_activity(
+    name: str,
+    activity_id: str,
+    start_idx: int,
+    end_idx: int,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Creates a personal segment from an activity GPS slice [start_idx..end_idx] and rescans history."""
+    act = get_activity_detail(str(activity_id))
+    if not act:
+        raise ValueError("Actividad no encontrada")
+    poly = act.get("polyline") or []
+    if len(poly) < 2:
+        raise ValueError("La actividad no tiene polilínea GPS")
+    if start_idx < 0 or end_idx >= len(poly) or start_idx >= end_idx:
+        raise ValueError("Rango de índices GPS inválido para crear segmento")
+
+    sub_poly = [[float(pt[0]), float(pt[1])] for pt in poly[start_idx : end_idx + 1]]
+    dist_m = sum(
+        haversine_m(sub_poly[i - 1][0], sub_poly[i - 1][1], sub_poly[i][0], sub_poly[i][1])
+        for i in range(1, len(sub_poly))
+    )
+
+    elev_gain = 0.0
+    chart_series = act.get("chart_series") or {}
+    elev_series = chart_series.get("elevation") or []
+    if len(elev_series) == len(poly):
+        sub_elev = [float(v) for v in elev_series[start_idx : end_idx + 1] if v is not None]
+        for i in range(1, len(sub_elev)):
+            delta = sub_elev[i] - sub_elev[i - 1]
+            if delta > 0.3:
+                elev_gain += delta
+
+    sport = act.get("sport_type") or "running"
+    return create_segment(
+        name=name,
+        sport_type=sport,
+        start_lat=sub_poly[0][0],
+        start_lon=sub_poly[0][1],
+        end_lat=sub_poly[-1][0],
+        end_lon=sub_poly[-1][1],
+        distance_m=round(dist_m, 1),
+        elevation_gain=round(elev_gain, 1),
+        path_polyline=sub_poly,
+        user_id=user_id,
+    )
+
+
+def rescan_segment_efforts(segment_id: int) -> Dict[str, Any]:
+    """Re-scans stored activities for a specific segment using corridor matching."""
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+
+    cur.execute(f"SELECT * FROM segments WHERE id = {p}", (int(segment_id),))
+    seg_rows = _rows_to_dicts(cur, cur.fetchall())
+    if not seg_rows:
+        conn.close()
+        raise ValueError("Segmento no encontrado")
+    seg = seg_rows[0]
+
+    cur.execute(
+        f"""SELECT a.*, s.chart_series_json
+            FROM activities a
+            LEFT JOIN activity_streams s ON s.activity_id = a.external_id
+            WHERE a.sport_type = {p} AND a.polyline_json IS NOT NULL""",
+        (seg["sport_type"],),
+    )
+    acts = _rows_to_dicts(cur, cur.fetchall())
+    matched_count = 0
+
+    for a in acts:
+        try:
+            poly = json.loads(a["polyline_json"])
+        except Exception:
+            poly = []
+        if not poly or len(poly) < 3:
+            continue
+        try:
+            cs = json.loads(a["chart_series_json"]) if a.get("chart_series_json") else None
+        except Exception:
+            cs = None
+
+        times = (cs or {}).get("time_sec") or []
+        hr_series = (cs or {}).get("hr") or []
+        total_sec = float(a.get("duration_min") or 0) * 60.0
+
+        matched = analytics_engine.match_segment_to_track(
+            seg,
+            poly,
+            time_sec=times if times else None,
+            total_duration_sec=total_sec,
+            hr_series=hr_series if hr_series else None,
+        )
+        if not matched:
+            continue
+
+        matched_count += 1
+        elapsed_sec = matched["elapsed_sec"]
+        effort_hr = matched["avg_hr"] if matched.get("avg_hr") is not None else a.get("avg_hr")
+        vam = matched.get("vam_mh")
+        start_date = a.get("start_date", "")
+
+        cur.execute(
+            f"SELECT id FROM segment_efforts WHERE segment_id = {p} AND activity_id = {p}",
+            (seg["id"], str(a["external_id"])),
+        )
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                f"UPDATE segment_efforts SET elapsed_sec = {p}, avg_hr = {p}, vam_mh = {p}, achieved_date = {p} WHERE id = {p}",
+                (round(elapsed_sec, 1), effort_hr, vam, start_date, existing[0]),
+            )
+        else:
+            cur.execute(
+                f"INSERT INTO segment_efforts (segment_id, activity_id, elapsed_sec, avg_hr, vam_mh, achieved_date) VALUES ({','.join([p]*6)})",
+                (seg["id"], str(a["external_id"]), round(elapsed_sec, 1), effort_hr, vam, start_date),
+            )
+
+    conn.commit()
+    conn.close()
+    return {"status": "ok", "segment_id": int(segment_id), "matched_activities": matched_count}
+
+
+def get_segment_progression(segment_id: int, ref_date: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Returns physiological progression (PR, 90d Local Legend, HR efficiency) for one segment."""
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+
+    cur.execute(f"SELECT * FROM segments WHERE id = {p}", (int(segment_id),))
+    seg_rows = _rows_to_dicts(cur, cur.fetchall())
+    if not seg_rows:
+        conn.close()
+        return None
+    seg = seg_rows[0]
+
+    cur.execute(
+        f"""
+        SELECT se.*, a.name AS activity_name
+        FROM segment_efforts se
+        LEFT JOIN activities a ON a.external_id = se.activity_id
+        WHERE se.segment_id = {p}
+        ORDER BY se.achieved_date ASC, se.id ASC
+        """,
+        (seg["id"],),
+    )
+    efforts = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+
+    return analytics_engine.compute_segment_progression(seg, efforts, ref_date=ref_date)
 
 
 def get_segments_with_efforts() -> List[Dict[str, Any]]:
     """Returns all saved segments along with their historical efforts sorted fastest-first."""
+    import analytics_engine
+
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
@@ -2405,8 +2653,70 @@ def get_segments_with_efforts() -> List[Dict[str, Any]]:
             e["elapsed_str"] = f"{m}:{s:02d}"
         seg["efforts"] = efforts
         seg["best_effort"] = efforts[0] if efforts else None
+        prog = analytics_engine.compute_segment_progression(seg, efforts)
+        seg["efforts_90d_count"] = prog["efforts_90d_count"]
+        seg["local_legend_90d_count"] = prog["local_legend_90d_count"]
+        seg["trend_label"] = prog["trend_label"]
+        seg["efficiency_delta_pct"] = prog["efficiency_delta_pct"]
     conn.close()
     return segs
+
+
+def get_personal_heatmap_data(
+    sport_type: Optional[str] = None,
+    days: Optional[int] = None,
+    ref_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Loads stored GPS polylines and builds the personal heatmap payload."""
+    import analytics_engine
+
+    init_db()
+    conn = _get_conn()
+    cur = conn.cursor()
+    p = _ph(conn)
+
+    sport_filter = (sport_type or "").strip().lower()
+    if sport_filter and sport_filter not in ("all", "todos", "todo"):
+        cur.execute(
+            f"""SELECT external_id, name, sport_type, distance_km, start_date, polyline_json
+                FROM activities
+                WHERE polyline_json IS NOT NULL AND LOWER(sport_type) = {p}
+                ORDER BY start_date DESC""",
+            (sport_filter,),
+        )
+    else:
+        cur.execute(
+            """SELECT external_id, name, sport_type, distance_km, start_date, polyline_json
+               FROM activities
+               WHERE polyline_json IS NOT NULL
+               ORDER BY start_date DESC"""
+        )
+
+    rows = _rows_to_dicts(cur, cur.fetchall())
+    conn.close()
+
+    parsed_acts: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            poly = json.loads(r["polyline_json"])
+        except Exception:
+            poly = []
+        if poly and len(poly) >= 2:
+            parsed_acts.append({
+                "external_id": r.get("external_id"),
+                "name": r.get("name"),
+                "sport_type": r.get("sport_type"),
+                "distance_km": r.get("distance_km"),
+                "start_date": r.get("start_date"),
+                "polyline": poly,
+            })
+
+    return analytics_engine.build_personal_heatmap(
+        parsed_acts,
+        sport_type=sport_type,
+        days=days,
+        ref_date=ref_date,
+    )
 
 
 def get_personal_records() -> List[Dict[str, Any]]:

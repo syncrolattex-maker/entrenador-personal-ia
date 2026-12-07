@@ -4713,6 +4713,55 @@ async def api_create_segment(payload: SegmentCreatePayload):
     return {"status": "ok", "segments": database.get_segments_with_efforts()}
 
 
+class SegmentFromActivityPayload(BaseModel):
+    name: str
+    activity_id: str
+    start_idx: int
+    end_idx: int
+
+
+@app.post("/api/segments/from-activity", dependencies=[Depends(require_owner_session)])
+async def api_create_segment_from_activity(payload: SegmentFromActivityPayload):
+    if not payload.name or not payload.name.strip():
+        raise HTTPException(status_code=400, detail="Nombre de segmento requerido")
+    try:
+        created = database.create_segment_from_activity(
+            name=payload.name.strip(),
+            activity_id=payload.activity_id,
+            start_idx=payload.start_idx,
+            end_idx=payload.end_idx,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "status": "ok",
+        "segment": created,
+        "segments": database.get_segments_with_efforts(),
+    }
+
+
+@app.get("/api/segments/{segment_id}/progression", dependencies=[Depends(require_owner_session)])
+async def api_get_segment_progression(segment_id: int, ref_date: Optional[str] = None):
+    prog = database.get_segment_progression(segment_id, ref_date=ref_date)
+    if not prog:
+        raise HTTPException(status_code=404, detail="Segmento no encontrado")
+    return {"status": "ok", "progression": prog}
+
+
+@app.get("/api/maps/heatmap", dependencies=[Depends(require_owner_session)])
+async def api_get_personal_heatmap(
+    sport_type: Optional[str] = None,
+    days: Optional[int] = None,
+    ref_date: Optional[str] = None,
+):
+    data = database.get_personal_heatmap_data(
+        sport_type=sport_type,
+        days=days,
+        ref_date=ref_date,
+    )
+    return {"status": "ok", "heatmap": data}
+
+
 # ==========================================
 # FASE 5: WELLNESS, DAILY ACTIVITY & READINESS API
 # ==========================================
