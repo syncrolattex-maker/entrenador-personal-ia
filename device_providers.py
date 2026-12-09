@@ -119,6 +119,25 @@ def token_needs_refresh(expires_at_iso: Optional[str], margin_sec: int = 300) ->
         return True
 
 
+def _parse_iso_duration_sec(raw: str) -> float:
+    """Parses ISO-8601 duration (e.g. 'PT1H15M30S') into seconds."""
+    if not raw:
+        return 0.0
+    m = re.match(r"^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", raw.strip().upper())
+    if not m:
+        try:
+            return float(raw)
+        except Exception:
+            return 0.0
+    days, hrs, mins, secs = m.groups()
+    return (
+        float(days or 0) * 86400.0
+        + float(hrs or 0) * 3600.0
+        + float(mins or 0) * 60.0
+        + float(secs or 0)
+    )
+
+
 def _sanitize_provider_error(msg: Optional[str]) -> Optional[str]:
     """Strips tokens, secrets, and query credentials before storing or returning provider errors."""
     if not msg:
@@ -549,8 +568,90 @@ class PolarOAuthProvider(_StandardOAuth2Provider):
     supports_read = True
     supports_write = False
     supports_webhooks = True
+    supports_wellness = True
     env_client_id_var = "POLAR_CLIENT_ID"
     env_client_secret_var = "POLAR_CLIENT_SECRET"
+
+    def _basic_auth_header(self) -> str:
+        cid = self.get_client_id()
+        csec = self.get_client_secret()
+        if not cid or not csec:
+            raise ValueError(f"{self.display_name} OAuth no configurado ({self.env_client_id_var}).")
+        raw = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
+        return f"Basic {raw}"
+
+    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        resp = requests.post(
+            self.token_url,
+            headers={
+                "Authorization": self._basic_auth_header(),
+                "Accept": "application/json",
+            },
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"{self.display_name} token exchange error: HTTP {resp.status_code}")
+        return self._parse_token_response(resp.json())
+
+    def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
+        resp = requests.post(
+            self.token_url,
+            headers={
+                "Authorization": self._basic_auth_header(),
+                "Accept": "application/json",
+            },
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"{self.display_name} token refresh error: HTTP {resp.status_code}")
+        return self._parse_token_response(resp.json())
+
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        resp = requests.get(
+            "https://www.polaraccesslink.com/v3/exercises",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Polar AccessLink API error: HTTP {resp.status_code}")
+        items = resp.json() or []
+        if not isinstance(items, list):
+            items = items.get("exercises") or []
+        since_prefix = str(since or "")[:10]
+        out: List[Dict[str, Any]] = []
+        for a in items:
+            if len(out) >= limit:
+                break
+            fecha = str(a.get("start_time") or "")
+            if since_prefix and fecha[:10] and fecha[:10] < since_prefix:
+                continue
+            sport_raw = str(a.get("sport") or a.get("detailed_sport_info") or "").lower()
+            tipo = "Ciclismo" if ("cycl" in sport_raw or "bik" in sport_raw) else ("Fuerza" if "strength" in sport_raw else "Carrera")
+            dur_sec = _parse_iso_duration_sec(str(a.get("duration") or ""))
+            hr = a.get("heart_rate") or {}
+            out.append({
+                "id": f"polar_{a.get('id')}",
+                "fecha": fecha,
+                "tipo": tipo,
+                "nombre": a.get("detailed_sport_info") or f"Polar {tipo}",
+                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                "duracion_min": round(dur_sec / 60.0, 1),
+                "elevacion_m": round(float(a.get("ascent") or 0), 1),
+                "fc_media": int(hr["average"]) if hr.get("average") else None,
+                "fc_max": int(hr["maximum"]) if hr.get("maximum") else None,
+                "calorias": int(a["calories"]) if a.get("calories") else None,
+                "source": "Polar",
+            })
+        return out
 
 
 class WahooOAuthProvider(_StandardOAuth2Provider):
@@ -622,10 +723,12 @@ class WahooOAuthProvider(_StandardOAuth2Provider):
         return {"status": "sent", "provider": "wahoo", "external_workout_id": str(data.get("id") or "")}
 
 
-class IntervalsIcuCatalogProvider(DeviceProvider):
+class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
     provider_id = "intervals_icu"
     display_name = "Intervals.icu"
-    default_scope = "ACTIVITY:READ WELLNESS:READ"
+    auth_url = "https://intervals.icu/oauth/authorize"
+    token_url = "https://intervals.icu/api/oauth/token"
+    default_scope = "ACTIVITY:READ,WELLNESS:READ"
     supports_read = True
     supports_write = False
     supports_webhooks = True
@@ -633,20 +736,58 @@ class IntervalsIcuCatalogProvider(DeviceProvider):
     env_client_id_var = "INTERVALS_ICU_CLIENT_ID"
     env_client_secret_var = "INTERVALS_ICU_CLIENT_SECRET"
 
-    def is_configured(self) -> bool:
-        return False
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {}
+        if since:
+            params["oldest"] = str(since)[:10]
+        resp = requests.get(
+            "https://intervals.icu/api/v1/athlete/0/activities",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Intervals.icu API error: HTTP {resp.status_code}")
+        items = resp.json() or []
+        out: List[Dict[str, Any]] = []
+        for a in items[:limit]:
+            raw_type = str(a.get("type") or "").lower()
+            tipo = (
+                "Ciclismo"
+                if ("ride" in raw_type or "cycl" in raw_type)
+                else ("Fuerza" if ("weight" in raw_type or "strength" in raw_type) else "Carrera")
+            )
+            out.append({
+                "id": f"intervals_{a.get('id')}",
+                "fecha": a.get("start_date_local") or a.get("start_date") or "",
+                "tipo": tipo,
+                "nombre": a.get("name") or f"Intervals.icu {tipo}",
+                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                "duracion_min": round(float(a.get("moving_time") or a.get("elapsed_time") or 0) / 60.0, 1),
+                "elevacion_m": round(float(a.get("total_elevation_gain") or 0), 1),
+                "fc_media": int(a["average_hr"]) if a.get("average_hr") else None,
+                "fc_max": int(a["max_hr"]) if a.get("max_hr") else None,
+                "potencia_media_w": float(a["icu_average_watts"]) if a.get("icu_average_watts") else None,
+                "calorias": int(a["calories"]) if a.get("calories") else None,
+                "source": "Intervals.icu",
+            })
+        return out
 
-    def is_connectable(self) -> bool:
-        return False
-
-    def availability(self) -> str:
-        return "pending_credentials"
-
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
-        raise ValueError("Intervals.icu aún pendiente de integración.")
-
-    def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
-        raise ValueError("Intervals.icu aún pendiente de integración.")
+    def fetch_wellness(self, access_token: str, oldest: Optional[str] = None, newest: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {}
+        if oldest:
+            params["oldest"] = str(oldest)[:10]
+        if newest:
+            params["newest"] = str(newest)[:10]
+        resp = requests.get(
+            "https://intervals.icu/api/v1/athlete/0/wellness",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Intervals.icu Wellness API error: HTTP {resp.status_code}")
+        return resp.json() or []
 
 
 class AppleHealthCatalogProvider(DeviceProvider):
@@ -692,7 +833,7 @@ class ProviderRegistry:
             for p in (
                 GarminOfficialProvider(),
                 StravaOAuthProvider(),
-                IntervalsIcuCatalogProvider(),
+                IntervalsIcuOAuthProvider(),
                 PolarOAuthProvider(),
                 CorosOAuthProvider(),
                 SuuntoOAuthProvider(),
@@ -805,7 +946,12 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
     uid = str(user_id or "aaron").strip() or "aaron"
     try:
         token = ensure_valid_access_token(uid, prov.provider_id)
-        acts = prov.fetch_activities(token, since=since, limit=limit)
+        effective_since = since
+        if effective_since is None:
+            conn_row = database.get_device_connection_oauth(uid, prov.provider_id)
+            if conn_row and conn_row.get("last_sync_at"):
+                effective_since = str(conn_row["last_sync_at"])[:10]
+        acts = prov.fetch_activities(token, since=effective_since, limit=limit)
         unique_acts: List[Dict[str, Any]] = []
         dedup_skipped = 0
         for a in acts:

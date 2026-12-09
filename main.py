@@ -2893,11 +2893,17 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
                     changed = True
                 d["garmin_workout_id"] = res["workout_id"]
             if res.get("schedule_id"):
+                if d.get("garmin_schedule_id") != res["schedule_id"]:
+                    changed = True
                 d["garmin_schedule_id"] = res["schedule_id"]
             if sc_st in ("scheduled", "already_scheduled"):
                 if not d.get("garmin_scheduled"):
                     changed = True
                 d["garmin_scheduled"] = True
+            if up_st and d.get("garmin_upload_status") != up_st:
+                changed = True
+            if sc_st and d.get("garmin_schedule_status") != sc_st:
+                changed = True
             d["garmin_upload_status"] = up_st
             d["garmin_schedule_status"] = sc_st
 
@@ -2905,6 +2911,7 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
                 "fecha": f_str,
                 "titulo": d.get("titulo"),
                 "workout_id": res.get("workout_id"),
+                "schedule_id": res.get("schedule_id"),
                 "upload_status": up_st,
                 "schedule_status": sc_st,
             })
@@ -2916,7 +2923,14 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         sync_fields_by_date = {
             str(d.get("fecha")): {
                 k: d[k]
-                for k in ("garmin_workout_id", "garmin_scheduled", "garmin_sync_status")
+                for k in (
+                    "garmin_workout_id",
+                    "garmin_schedule_id",
+                    "garmin_scheduled",
+                    "garmin_upload_status",
+                    "garmin_schedule_status",
+                    "garmin_sync_status",
+                )
                 if k in d
             }
             for d in (plan.get("dias") or [])

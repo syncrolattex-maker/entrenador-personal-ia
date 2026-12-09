@@ -1898,7 +1898,7 @@ def disconnect_device_connection(user_id: str, provider: str) -> bool:
         prov = str(provider or "").strip().lower()
         now_iso = datetime.now(timezone.utc).isoformat()
         cur.execute(
-            f"UPDATE device_connections SET status = {p}, updated_at = {p} WHERE user_id = {p} AND provider = {p}",
+            f"UPDATE device_connections SET status = {p}, access_token_enc = NULL, refresh_token_enc = NULL, expires_at = NULL, updated_at = {p} WHERE user_id = {p} AND provider = {p}",
             ("disconnected", now_iso, uid, prov),
         )
         changed = cur.rowcount > 0

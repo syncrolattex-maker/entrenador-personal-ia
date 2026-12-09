@@ -1931,12 +1931,26 @@ def _sync_workout_locked(
                 "message": msg,
             }
 
-        # Case B1: Previous POST timed out ('unknown') -> verify in library, NEVER re-POST blindly
+        # Case B1: Previous POST timed out ('unknown') -> always verify fresh Garmin library, NEVER re-POST blindly
         if upload_status == "unknown":
-            found = _match_workout_in_library(adapter, library, fingerprint, norm_name)
+            try:
+                fresh_library = list_garmin_workouts_paginated(adapter)
+            except Exception:
+                fresh_library = library
+            found = _match_workout_in_library(adapter, fresh_library, fingerprint, norm_name)
+            if not found:
+                prior_fp = database.find_garmin_workout_by_fingerprint(acct, fingerprint)
+                if prior_fp and prior_fp.get("garmin_workout_id"):
+                    pid = str(prior_fp["garmin_workout_id"])
+                    if any(str(w.get("workoutId")) == pid for w in fresh_library if isinstance(w, dict)):
+                        found = {"workoutId": pid}
             if found and found.get("workoutId"):
                 workout_id = str(found["workoutId"])
                 upload_status = "uploaded"
+                if library_cache is not None and not any(str(w.get("workoutId")) == workout_id for w in library_cache if isinstance(w, dict)):
+                    cached_entry = dict(payload)
+                    cached_entry["workoutId"] = found["workoutId"]
+                    library_cache.append(cached_entry)
                 database.upsert_garmin_workout_sync(
                     acct, local_session_id, fingerprint, content_hash,
                     garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
@@ -1959,67 +1973,88 @@ def _sync_workout_locked(
                     "message": "La subida previa quedó sin confirmar y no aparece en Garmin; requiere revisión.",
                 }
 
-        # Case B2: Already linked to a Garmin workout_id
+        # Case B2: Already linked to a Garmin workout_id — verify it still exists in Garmin library
         elif workout_id and upload_status in ("uploaded", "already_exists", "updated"):
-            if rec.get("content_hash") == content_hash:
-                upload_status = "already_exists"
-            else:
-                # Modified session -> update existing template via full-document PUT (do not delete & recreate)
-                if not _is_complete_workout_payload(payload):
+            exists_in_lib = any(
+                str(w.get("workoutId")) == str(workout_id)
+                for w in library
+                if isinstance(w, dict)
+            )
+            if not exists_in_lib:
+                relinked = _match_workout_in_library(adapter, library, fingerprint, norm_name)
+                if relinked and relinked.get("workoutId"):
+                    workout_id = str(relinked["workoutId"])
+                    upload_status = "already_exists"
                     database.upsert_garmin_workout_sync(
                         acct, local_session_id, fingerprint, content_hash,
-                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
-                        scheduled_date=sched_date, upload_status="needs_review",
-                        schedule_status=schedule_status,
-                        last_error="Documento incompleto: PUT bloqueado para evitar pérdida de pasos.",
-                    )
-                    return {
-                        "status": "needs_review",
-                        "upload_status": "needs_review",
-                        "schedule_status": schedule_status,
-                        "workout_id": workout_id,
-                        "local_session_id": local_session_id,
-                        "message": "Documento incompleto para actualización PUT; marcado para revisión.",
-                    }
-                if not _ensure_lock_alive():
-                    return {
-                        "status": "lock_lost",
-                        "upload_status": "failed",
-                        "schedule_status": schedule_status,
-                        "workout_id": workout_id,
-                        "local_session_id": local_session_id,
-                        "message": "Bloqueo perdido antes de actualizar plantilla PUT; operación abortada.",
-                    }
-                try:
-                    put_payload = dict(payload)
-                    put_payload["workoutId"] = int(workout_id) if str(workout_id).isdigit() else workout_id
-                    _api_call(adapter, f"/workout-service/workout/{workout_id}", method="PUT", json_body=put_payload)
-                    upload_status = "updated"
-                    _fenced_upsert(
                         garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
                         scheduled_date=sched_date, upload_status=upload_status,
                         schedule_status=schedule_status, synced=True,
                     )
-                except database.GarminLockLostError:
-                    raise
-                except Exception as put_err:
-                    database.upsert_garmin_workout_sync(
-                        acct, local_session_id, fingerprint, content_hash,
-                        garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
-                        scheduled_date=sched_date, upload_status="needs_review",
-                        schedule_status=schedule_status, last_error=f"PUT update failed: {put_err}",
-                    )
-                    return {
-                        "status": "needs_review",
-                        "upload_status": "needs_review",
-                        "schedule_status": schedule_status,
-                        "workout_id": workout_id,
-                        "local_session_id": local_session_id,
-                        "message": f"No se pudo actualizar de forma segura la plantilla {workout_id}; pendiente de revisión.",
-                    }
+                else:
+                    workout_id = None
+                    upload_status = "pending"
+
+            if workout_id and upload_status in ("uploaded", "already_exists", "updated"):
+                if rec.get("content_hash") == content_hash:
+                    upload_status = "already_exists"
+                else:
+                    # Modified session -> update existing template via full-document PUT (do not delete & recreate)
+                    if not _is_complete_workout_payload(payload):
+                        database.upsert_garmin_workout_sync(
+                            acct, local_session_id, fingerprint, content_hash,
+                            garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                            scheduled_date=sched_date, upload_status="needs_review",
+                            schedule_status=schedule_status,
+                            last_error="Documento incompleto: PUT bloqueado para evitar pérdida de pasos.",
+                        )
+                        return {
+                            "status": "needs_review",
+                            "upload_status": "needs_review",
+                            "schedule_status": schedule_status,
+                            "workout_id": workout_id,
+                            "local_session_id": local_session_id,
+                            "message": "Documento incompleto para actualización PUT; marcado para revisión.",
+                        }
+                    if not _ensure_lock_alive():
+                        return {
+                            "status": "lock_lost",
+                            "upload_status": "failed",
+                            "schedule_status": schedule_status,
+                            "workout_id": workout_id,
+                            "local_session_id": local_session_id,
+                            "message": "Bloqueo perdido antes de actualizar plantilla PUT; operación abortada.",
+                        }
+                    try:
+                        put_payload = dict(payload)
+                        put_payload["workoutId"] = int(workout_id) if str(workout_id).isdigit() else workout_id
+                        _api_call(adapter, f"/workout-service/workout/{workout_id}", method="PUT", json_body=put_payload)
+                        upload_status = "updated"
+                        _fenced_upsert(
+                            garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                            scheduled_date=sched_date, upload_status=upload_status,
+                            schedule_status=schedule_status, synced=True,
+                        )
+                    except database.GarminLockLostError:
+                        raise
+                    except Exception as put_err:
+                        database.upsert_garmin_workout_sync(
+                            acct, local_session_id, fingerprint, content_hash,
+                            garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
+                            scheduled_date=sched_date, upload_status="needs_review",
+                            schedule_status=schedule_status, last_error=f"PUT update failed: {put_err}",
+                        )
+                        return {
+                            "status": "needs_review",
+                            "upload_status": "needs_review",
+                            "schedule_status": schedule_status,
+                            "workout_id": workout_id,
+                            "local_session_id": local_session_id,
+                            "message": f"No se pudo actualizar de forma segura la plantilla {workout_id}; pendiente de revisión.",
+                        }
 
         # Case B3: Not yet linked -> check Garmin library by structural fingerprint first
-        else:
+        if not workout_id or upload_status not in ("uploaded", "already_exists", "updated"):
             found = _match_workout_in_library(adapter, library, fingerprint, norm_name)
             if not found:
                 # Also check if another local session already synced this exact template fingerprint
@@ -2148,7 +2183,7 @@ def _sync_workout_locked(
         try:
             cal_items = (
                 calendar_cache
-                if calendar_cache is not None
+                if (calendar_cache is not None and schedule_status != "unknown")
                 else get_garmin_scheduled_workouts(adapter, sched_date, sched_date)
             )
         except Exception as cal_err:
