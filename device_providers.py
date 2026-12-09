@@ -215,6 +215,14 @@ class DeviceProvider(ABC):
     def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
+    def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Optional hook run after OAuth exchange to register/verify account before marking connected."""
+        return token_data
+
+    def revoke_token(self, access_token: str, external_user_id: Optional[str] = None) -> bool:
+        """Optional hook run on disconnect to revoke token at upstream provider."""
+        return False
+
     def describe(self) -> Dict[str, Any]:
         return {
             "provider": self.provider_id,
@@ -259,6 +267,7 @@ class _StandardOAuth2Provider(DeviceProvider):
         )
         label = (
             athlete.get("username")
+            or athlete.get("name")
             or f"{athlete.get('firstname', '')} {athlete.get('lastname', '')}".strip()
             or (str(ext_uid) if ext_uid else None)
         )
@@ -323,42 +332,85 @@ class StravaOAuthProvider(_StandardOAuth2Provider):
     env_client_id_var = "STRAVA_CLIENT_ID"
     env_client_secret_var = "STRAVA_CLIENT_SECRET"
 
+    def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
+        meta = dict(token_data.get("metadata") or {})
+        meta["strava_terms"] = "single_athlete_isolated_no_ml_training"
+        token_data["metadata"] = meta
+        return token_data
+
+    def revoke_token(self, access_token: str, external_user_id: Optional[str] = None) -> bool:
+        if not access_token:
+            return False
+        resp = requests.post(
+            "https://www.strava.com/oauth/deauthorize",
+            data={"access_token": access_token},
+            timeout=10,
+        )
+        return bool(resp.ok)
+
     def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
         import strava_client
-        params: Dict[str, Any] = {"per_page": min(100, max(1, int(limit))), "page": 1}
+        after_ts: Optional[int] = None
         if since:
             try:
-                dt = datetime.fromisoformat(since[:10]).replace(tzinfo=timezone.utc)
-                params["after"] = int(dt.timestamp())
+                raw_s = str(since).strip()
+                if "T" in raw_s:
+                    dt = datetime.fromisoformat(raw_s.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = datetime.fromisoformat(raw_s[:10]).replace(tzinfo=timezone.utc)
+                after_ts = int(dt.timestamp())
             except Exception:
-                pass
-        resp = requests.get(
-            "https://www.strava.com/api/v3/athlete/activities",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params=params,
-            timeout=15,
-        )
-        if not resp.ok:
-            raise RuntimeError(f"Strava API error: HTTP {resp.status_code}")
+                after_ts = None
+
+        max_items = max(1, int(limit))
+        per_page = min(100, max_items)
+        page = 1
         out: List[Dict[str, Any]] = []
-        for a in resp.json() or []:
-            enc_poly = (a.get("map") or {}).get("summary_polyline") or ""
-            poly = strava_client.decode_polyline(enc_poly) if enc_poly else []
-            out.append({
-                "id": f"strava_{a.get('id')}",
-                "fecha": a.get("start_date_local") or a.get("start_date") or "",
-                "tipo": strava_client._map_strava_sport(a.get("sport_type") or a.get("type") or ""),
-                "nombre": a.get("name") or "Strava Activity",
-                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
-                "duracion_min": round(float(a.get("moving_time") or a.get("elapsed_time") or 0) / 60.0, 1),
-                "elevacion_m": round(float(a.get("total_elevation_gain") or 0), 1),
-                "fc_media": int(a["average_heartrate"]) if a.get("average_heartrate") else None,
-                "fc_max": int(a["max_heartrate"]) if a.get("max_heartrate") else None,
-                "cadencia_media": int(a["average_cadence"]) if a.get("average_cadence") else None,
-                "potencia_media_w": float(a["average_watts"]) if a.get("average_watts") else None,
-                "polyline": poly,
-                "source": "Strava",
-            })
+        while len(out) < max_items:
+            params: Dict[str, Any] = {"per_page": per_page, "page": page}
+            if after_ts is not None:
+                params["after"] = after_ts
+            resp = requests.get(
+                "https://www.strava.com/api/v3/athlete/activities",
+                headers={"Authorization": f"Bearer {access_token}"},
+                params=params,
+                timeout=15,
+            )
+            if resp.status_code in (401, 403):
+                raise PermissionError(f"Strava autorización caducada o revocada (HTTP {resp.status_code}).")
+            if not resp.ok:
+                raise RuntimeError(f"Strava API error: HTTP {resp.status_code}")
+            batch = resp.json() or []
+            if not isinstance(batch, list) or not batch:
+                break
+            for a in batch:
+                if len(out) >= max_items:
+                    break
+                enc_poly = (a.get("map") or {}).get("summary_polyline") or ""
+                poly = strava_client.decode_polyline(enc_poly) if enc_poly else []
+                sid = str(a.get("id") or "")
+                out.append({
+                    "id": f"strava_{sid}",
+                    "strava_id": sid,
+                    "fecha": a.get("start_date_local") or a.get("start_date") or "",
+                    "tipo": strava_client._map_strava_sport(a.get("sport_type") or a.get("type") or ""),
+                    "nombre": a.get("name") or "Strava Activity",
+                    "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                    "duracion_min": round(float(a.get("moving_time") or a.get("elapsed_time") or 0) / 60.0, 1),
+                    "elevacion_m": round(float(a.get("total_elevation_gain") or 0), 1),
+                    "fc_media": int(a["average_heartrate"]) if a.get("average_heartrate") else None,
+                    "fc_max": int(a["max_heartrate"]) if a.get("max_heartrate") else None,
+                    "cadencia_media": int(a["average_cadence"]) if a.get("average_cadence") else None,
+                    "potencia_media_w": float(a["average_watts"]) if a.get("average_watts") else None,
+                    "polyline": poly,
+                    "fuente": "Strava",
+                    "source": "Strava",
+                })
+            if len(batch) < per_page:
+                break
+            page += 1
         return out
 
     def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -615,12 +667,68 @@ class PolarOAuthProvider(_StandardOAuth2Provider):
             raise RuntimeError(f"{self.display_name} token refresh error: HTTP {resp.status_code}")
         return self._parse_token_response(resp.json())
 
+    def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
+        # Step 1: Register athlete in Polar AccessLink (200/201 created, 409 already registered)
+        reg_resp = requests.post(
+            "https://www.polaraccesslink.com/v3/users",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={"member-id": f"aaronfit_{user_id}"},
+            timeout=15,
+        )
+        if reg_resp.status_code not in (200, 201, 204, 409):
+            raise RuntimeError(f"Polar AccessLink registro fallido: HTTP {reg_resp.status_code}")
+
+        ext_uid = token_data.get("external_user_id")
+        if reg_resp.ok and reg_resp.text:
+            try:
+                rj = reg_resp.json() or {}
+                if rj.get("polar-user-id"):
+                    ext_uid = str(rj["polar-user-id"])
+                    token_data["external_user_id"] = ext_uid
+            except Exception:
+                pass
+        if not ext_uid:
+            raise RuntimeError("Polar AccessLink no devolvió identificador de usuario.")
+
+        # Step 2: Verify read access before marking connection active
+        ver_resp = requests.get(
+            f"https://www.polaraccesslink.com/v3/users/{ext_uid}",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            timeout=15,
+        )
+        if not ver_resp.ok:
+            raise RuntimeError(f"Polar AccessLink verificación fallida: HTTP {ver_resp.status_code}")
+        try:
+            vj = ver_resp.json() or {}
+            full_name = f"{vj.get('first-name', '')} {vj.get('last-name', '')}".strip()
+            if full_name:
+                token_data["account_label"] = full_name
+        except Exception:
+            pass
+        return token_data
+
+    def revoke_token(self, access_token: str, external_user_id: Optional[str] = None) -> bool:
+        if not access_token or not external_user_id:
+            return False
+        resp = requests.delete(
+            f"https://www.polaraccesslink.com/v3/users/{external_user_id}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=10,
+        )
+        return bool(resp.ok)
+
     def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
         resp = requests.get(
             "https://www.polaraccesslink.com/v3/exercises",
             headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
             timeout=15,
         )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Polar AccessLink autorización caducada o revocada (HTTP {resp.status_code}).")
         if not resp.ok:
             raise RuntimeError(f"Polar AccessLink API error: HTTP {resp.status_code}")
         items = resp.json() or []
@@ -649,6 +757,7 @@ class PolarOAuthProvider(_StandardOAuth2Provider):
                 "fc_media": int(hr["average"]) if hr.get("average") else None,
                 "fc_max": int(hr["maximum"]) if hr.get("maximum") else None,
                 "calorias": int(a["calories"]) if a.get("calories") else None,
+                "fuente": "Polar",
                 "source": "Polar",
             })
         return out
@@ -736,6 +845,22 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
     env_client_id_var = "INTERVALS_ICU_CLIENT_ID"
     env_client_secret_var = "INTERVALS_ICU_CLIENT_SECRET"
 
+    def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
+        resp = requests.get(
+            "https://intervals.icu/api/v1/athlete/0",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"Intervals.icu verificación fallida: HTTP {resp.status_code}")
+        if resp.ok:
+            data = resp.json() or {}
+            if data.get("id"):
+                token_data["external_user_id"] = str(data["id"])
+            if data.get("name") or data.get("email") or data.get("id"):
+                token_data["account_label"] = str(data.get("name") or data.get("email") or data.get("id"))
+        return token_data
+
     def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
         params: Dict[str, Any] = {}
         if since:
@@ -746,6 +871,8 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
             params=params,
             timeout=15,
         )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Intervals.icu autorización caducada o revocada (HTTP {resp.status_code}).")
         if not resp.ok:
             raise RuntimeError(f"Intervals.icu API error: HTTP {resp.status_code}")
         items = resp.json() or []
@@ -769,6 +896,7 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
                 "fc_max": int(a["max_hr"]) if a.get("max_hr") else None,
                 "potencia_media_w": float(a["icu_average_watts"]) if a.get("icu_average_watts") else None,
                 "calorias": int(a["calories"]) if a.get("calories") else None,
+                "fuente": "Intervals.icu",
                 "source": "Intervals.icu",
             })
         return out
@@ -785,6 +913,8 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
             params=params,
             timeout=15,
         )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Intervals.icu Wellness autorización caducada (HTTP {resp.status_code}).")
         if not resp.ok:
             raise RuntimeError(f"Intervals.icu Wellness API error: HTTP {resp.status_code}")
         return resp.json() or []
@@ -851,16 +981,22 @@ class ProviderRegistry:
     def get_user_provider_matrix(self, user_id: str) -> List[Dict[str, Any]]:
         import database
 
-        conns = {c["provider"]: c for c in database.get_device_connections(user_id=user_id)}
-        garmin_legacy_connected = False
+        uid = str(user_id or "aaron").strip() or "aaron"
+        garmin_user_connected = False
         garmin_readonly = False
-        if str(user_id or "aaron").strip() == "aaron":
-            try:
-                import garmin_client
-                garmin_legacy_connected = bool(garmin_client.is_garmin_connected())
-                garmin_readonly = bool(garmin_client.is_garmin_readonly())
-            except Exception:
-                garmin_legacy_connected = False
+        garmin_cooldown_sec = 0
+        try:
+            import garmin_client
+            garmin_client.ensure_garmin_user_migrated(uid)
+            garmin_user_connected = bool(garmin_client.is_garmin_connected(user_id=uid))
+            garmin_readonly = bool(garmin_client.is_garmin_readonly())
+            budget = garmin_client.check_garmin_sync_budget(user_id=uid, manual=True, force=False)
+            if not budget.get("allowed"):
+                garmin_cooldown_sec = int(budget.get("retry_after_sec") or 0)
+        except Exception:
+            garmin_user_connected = False
+
+        conns = {c["provider"]: c for c in database.get_device_connections(user_id=uid)}
 
         matrix: List[Dict[str, Any]] = []
         for pid, prov in self._providers.items():
@@ -870,9 +1006,9 @@ class ProviderRegistry:
             if raw_status not in _VALID_CONNECTION_STATES:
                 raw_status = "disconnected"
 
-            is_conn = (raw_status == "connected") or (pid == "garmin" and garmin_legacy_connected)
-            if pid == "garmin" and garmin_legacy_connected:
-                status = "connected"
+            is_conn = (raw_status == "connected") or (pid == "garmin" and garmin_user_connected and raw_status != "disconnected")
+            if pid == "garmin" and is_conn:
+                status = "error" if raw_status == "error" and garmin_cooldown_sec > 0 else "connected"
             elif info["availability"] == "future":
                 is_conn = False
                 status = "future"
@@ -880,21 +1016,27 @@ class ProviderRegistry:
                 status = "connected" if is_conn else raw_status
 
             scopes = row.get("scopes") if row else None
+            account_label = row.get("account_label") if row else None
+            cooldown_sec = 0
             if pid == "garmin":
                 if garmin_readonly:
                     info["supports_write"] = False
                 if is_conn and not scopes:
                     scopes = "Lectura Garmin (Solo lectura)" if garmin_readonly else "Lectura y envío Garmin"
+                if is_conn and not account_label and uid == "aaron":
+                    account_label = "Aarón"
+                cooldown_sec = garmin_cooldown_sec
 
             info.update({
                 "connected": is_conn,
                 "status": status,
-                "auth_type": row.get("auth_type") if row else ("garmin_session" if (pid == "garmin" and garmin_legacy_connected) else None),
-                "account_label": row.get("account_label") if row else None,
+                "auth_type": row.get("auth_type") if row else ("garmin_session" if (pid == "garmin" and garmin_user_connected) else None),
+                "account_label": account_label,
                 "scopes": scopes,
                 "expires_at": row.get("expires_at") if row else None,
                 "last_sync_at": row.get("last_sync_at") if row else None,
                 "last_error": _sanitize_provider_error(row.get("last_error") if row else None),
+                "cooldown_remaining_sec": cooldown_sec,
             })
             matrix.append(info)
         return matrix
@@ -920,19 +1062,38 @@ def ensure_valid_access_token(user_id: str, provider_id: str) -> str:
 
     if token_needs_refresh(row.get("expires_at")):
         refresh_tok = decrypt_oauth_token(row.get("refresh_token_enc"))
-        if refresh_tok:
-            refreshed = prov.refresh_access_token(refresh_tok)
-            access_token = refreshed["access_token"]
+        if not refresh_tok:
             database.upsert_device_connection_oauth(
                 user_id,
                 prov.provider_id,
-                status="connected",
-                access_token_enc=encrypt_oauth_token(access_token),
-                refresh_token_enc=encrypt_oauth_token(refreshed.get("refresh_token") or refresh_tok),
-                expires_at=refreshed.get("expires_at"),
-                external_user_id=refreshed.get("external_user_id") or row.get("external_user_id"),
-                scopes=refreshed.get("scopes") or row.get("scopes"),
+                status="revoked",
+                last_error="Sesión caducada sin token de renovación; vuelve a conectar.",
             )
+            raise PermissionError(f"{prov.display_name}: sesión caducada; vuelve a conectar.")
+        try:
+            refreshed = prov.refresh_access_token(refresh_tok)
+        except Exception as ref_err:
+            err_msg = str(ref_err)
+            if any(code in err_msg for code in ("400", "401", "403")):
+                database.upsert_device_connection_oauth(
+                    user_id,
+                    prov.provider_id,
+                    status="revoked",
+                    last_error="Sesión caducada o revocada; vuelve a conectar.",
+                )
+                raise PermissionError(f"{prov.display_name}: autorización revocada o caducada.") from ref_err
+            raise
+        access_token = refreshed["access_token"]
+        database.upsert_device_connection_oauth(
+            user_id,
+            prov.provider_id,
+            status="connected",
+            access_token_enc=encrypt_oauth_token(access_token),
+            refresh_token_enc=encrypt_oauth_token(refreshed.get("refresh_token") or refresh_tok),
+            expires_at=refreshed.get("expires_at"),
+            external_user_id=refreshed.get("external_user_id") or row.get("external_user_id"),
+            scopes=refreshed.get("scopes") or row.get("scopes"),
+        )
     return access_token
 
 
@@ -946,16 +1107,18 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
     uid = str(user_id or "aaron").strip() or "aaron"
     try:
         token = ensure_valid_access_token(uid, prov.provider_id)
+        conn_row = database.get_device_connection_oauth(uid, prov.provider_id)
         effective_since = since
-        if effective_since is None:
-            conn_row = database.get_device_connection_oauth(uid, prov.provider_id)
-            if conn_row and conn_row.get("last_sync_at"):
-                effective_since = str(conn_row["last_sync_at"])[:10]
+        if effective_since is None and conn_row and conn_row.get("last_sync_at"):
+            effective_since = str(conn_row["last_sync_at"])[:10]
+
+        database.upsert_device_connection_oauth(uid, prov.provider_id, status="syncing", last_error=None)
         acts = prov.fetch_activities(token, since=effective_since, limit=limit)
         unique_acts: List[Dict[str, Any]] = []
         dedup_skipped = 0
         for a in acts:
             a["user_id"] = uid
+            a.setdefault("fuente", a.get("source") or prov.display_name)
             dup = database.find_duplicate_activity_for_user(
                 uid,
                 a.get("fecha") or "",
@@ -969,13 +1132,36 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
             else:
                 unique_acts.append(a)
         if unique_acts:
-            database.upsert_activities(unique_acts)
+            database.upsert_activities(unique_acts, user_id=uid)
+
+        meta: Dict[str, Any] = {}
+        if conn_row and conn_row.get("metadata_json"):
+            try:
+                parsed_m = json.loads(conn_row["metadata_json"])
+                if isinstance(parsed_m, dict):
+                    meta = parsed_m
+            except Exception:
+                meta = {}
+
+        wellness_count = 0
+        if hasattr(prov, "fetch_wellness") and callable(getattr(prov, "fetch_wellness")):
+            try:
+                oldest_w = (datetime.now(timezone.utc) - timedelta(days=7)).date().isoformat()
+                newest_w = datetime.now(timezone.utc).date().isoformat()
+                w_rows = prov.fetch_wellness(token, oldest=oldest_w, newest=newest_w)
+                if isinstance(w_rows, list) and w_rows:
+                    wellness_count = len(w_rows)
+                    meta["latest_wellness"] = w_rows[-1]
+            except Exception:
+                pass
+
         now_iso = datetime.now(timezone.utc).isoformat()
         database.upsert_device_connection_oauth(
             uid,
             prov.provider_id,
             status="connected",
             last_sync_at=now_iso,
+            metadata=meta or None,
             last_error=None,
         )
         return {
@@ -984,8 +1170,20 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
             "user_id": uid,
             "fetched": len(unique_acts),
             "dedup_skipped": dedup_skipped,
+            "wellness_days": wellness_count,
             "last_sync_at": now_iso,
         }
+    except PermissionError as auth_exc:
+        try:
+            database.upsert_device_connection_oauth(
+                uid,
+                prov.provider_id,
+                status="revoked",
+                last_error=_sanitize_provider_error(str(auth_exc)),
+            )
+        except Exception:
+            pass
+        raise
     except Exception as exc:
         try:
             database.upsert_device_connection_oauth(

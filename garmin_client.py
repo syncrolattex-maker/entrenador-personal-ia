@@ -4,6 +4,8 @@ import json
 import time
 import hashlib
 import threading
+import contextlib
+import contextvars
 import requests
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -38,45 +40,187 @@ PERSONAL_API_BASE = "https://personal.connectapi.garmin.com"
 # Temporary in-memory store for pending MFA login flows and Personal API token cache
 _pending_mfa: Dict[str, Any] = {}
 _personal_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0}
+_PERSONAL_TOKEN_CACHE_BY_USER: Dict[str, Dict[str, Any]] = {}
 _GARTH_CLIENT_LOCK = threading.RLock()
 _GARTH_CLIENT_CACHE: Dict[str, Any] = {"raw": None, "client": None}
+_GARTH_CLIENT_CACHE_BY_USER: Dict[str, Dict[str, Any]] = {}
+_CURRENT_GARMIN_USER: contextvars.ContextVar[str] = contextvars.ContextVar("garmin_user_id", default="aaron")
 
 
-def get_saved_personal_key() -> str:
-    key = os.getenv("GARMIN_PERSONAL_API_KEY", "").strip()
-    if key:
-        return key
+@contextlib.contextmanager
+def garmin_user_context(user_id: Optional[str]):
+    """Binds the active authenticated AaronFit user_id for all Garmin client operations."""
+    clean = str(user_id or "aaron").strip() or "aaron"
+    tok = _CURRENT_GARMIN_USER.set(clean)
+    try:
+        yield clean
+    finally:
+        _CURRENT_GARMIN_USER.reset(tok)
+
+
+def _resolve_garmin_user(user_id: Optional[str] = None) -> str:
+    return str(user_id or _CURRENT_GARMIN_USER.get() or "aaron").strip() or "aaron"
+
+
+def _user_token_dir(uid: str) -> Path:
+    if uid == "aaron":
+        return TOKEN_DIR
+    safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", uid) or "user"
+    return TOKEN_DIR / f"u_{safe_uid}"
+
+
+def _get_mem_token_cache(uid: str) -> Dict[str, Any]:
+    if uid == "aaron":
+        return _personal_token_cache
+    return _PERSONAL_TOKEN_CACHE_BY_USER.setdefault(uid, {"token": None, "expires_at": 0.0})
+
+
+def _get_garth_mem_cache(uid: str) -> Dict[str, Any]:
+    if uid == "aaron":
+        return _GARTH_CLIENT_CACHE
+    return _GARTH_CLIENT_CACHE_BY_USER.setdefault(uid, {"raw": None, "client": None})
+
+
+def _parse_conn_meta(row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not row:
+        return {}
+    raw = row.get("metadata_json")
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def ensure_garmin_user_migrated(user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Lazily and non-destructively mirrors Aaron's legacy app_settings Garmin credentials
+    into per-user device_connections (provider='garmin'). Never crosses over to other users.
+    """
+    uid = _resolve_garmin_user(user_id)
     try:
         import database
-        db_key = database.get_setting("garmin_personal_key")
-        if db_key:
-            return db_key.strip()
+        import device_providers
+        row = database.get_device_connection_oauth(uid, "garmin")
+        if uid != "aaron":
+            return row
+        if row and (row.get("status") == "disconnected" or row.get("access_token_enc") or row.get("refresh_token_enc")):
+            return row
+
+        legacy_oauth = (database.get_setting("garmin_oauth_tokens_json") or "").strip()
+        legacy_key = (database.get_setting("garmin_personal_key") or os.getenv("GARMIN_PERSONAL_API_KEY", "")).strip()
+        if not legacy_oauth and not legacy_key:
+            return row
+
+        meta = _parse_conn_meta(row)
+        if legacy_oauth:
+            meta["has_write_session"] = True
+        if legacy_key:
+            meta["has_personal_key"] = True
+        raw_prof = database.get_setting("garmin_athlete_profile_cache")
+        if raw_prof and not meta.get("cached_profile"):
+            try:
+                p_obj = json.loads(raw_prof)
+                if isinstance(p_obj, dict) and p_obj.get("data"):
+                    meta["cached_profile"] = p_obj
+            except Exception:
+                pass
+        raw_429 = database.get_setting("garmin_oauth_429_until") or ""
+        if raw_429 and not meta.get("oauth_429_until"):
+            try:
+                meta["oauth_429_until"] = float(raw_429)
+            except Exception:
+                pass
+
+        label = (meta.get("cached_profile") or {}).get("data", {}).get("nombre") or "Aarón"
+        auth_type = "garmin_session" if legacy_oauth else "personal_key"
+        database.upsert_device_connection_oauth(
+            "aaron",
+            "garmin",
+            status="connected",
+            auth_type=auth_type,
+            account_label=label,
+            access_token_enc=device_providers.encrypt_oauth_token(legacy_oauth) if legacy_oauth else None,
+            refresh_token_enc=device_providers.encrypt_oauth_token(legacy_key) if legacy_key else None,
+            scopes="Lectura y envío Garmin" if legacy_oauth else "Lectura Garmin",
+            metadata=meta,
+            last_error=None,
+        )
+        return database.get_device_connection_oauth("aaron", "garmin")
     except Exception:
-        pass
+        return None
+
+
+def get_saved_personal_key(user_id: Optional[str] = None) -> str:
+    uid = _resolve_garmin_user(user_id)
+    if uid == "aaron":
+        env_key = os.getenv("GARMIN_PERSONAL_API_KEY", "").strip()
+        if env_key:
+            return env_key
     try:
-        if PERSONAL_KEY_FILE.exists():
-            return PERSONAL_KEY_FILE.read_text(encoding="utf-8").strip()
+        import database
+        import device_providers
+        row = ensure_garmin_user_migrated(uid) or database.get_device_connection_oauth(uid, "garmin")
+        if row and row.get("status") != "disconnected" and row.get("refresh_token_enc"):
+            dec = device_providers.decrypt_oauth_token(row.get("refresh_token_enc"))
+            if dec:
+                return dec.strip()
+        if uid == "aaron" and (not row or row.get("status") != "disconnected"):
+            db_key = database.get_setting("garmin_personal_key")
+            if db_key:
+                return db_key.strip()
     except Exception:
         pass
+    if uid == "aaron":
+        try:
+            if PERSONAL_KEY_FILE.exists():
+                return PERSONAL_KEY_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
     return ""
 
 
-def save_personal_key(api_key: str) -> None:
+def save_personal_key(api_key: str, user_id: Optional[str] = None) -> None:
+    uid = _resolve_garmin_user(user_id)
     clean = (api_key or "").strip()
-    os.environ["GARMIN_PERSONAL_API_KEY"] = clean
-    _personal_token_cache["token"] = None
-    _personal_token_cache["expires_at"] = 0.0
+    mem = _get_mem_token_cache(uid)
+    mem["token"] = None
+    mem["expires_at"] = 0.0
+    if uid == "aaron":
+        os.environ["GARMIN_PERSONAL_API_KEY"] = clean
     try:
         import database
-        database.set_setting("garmin_personal_key", clean)
-        database.set_setting("garmin_jwt_cache", "")
+        import device_providers
+        row = database.get_device_connection_oauth(uid, "garmin")
+        meta = _parse_conn_meta(row)
+        meta["has_personal_key"] = bool(clean)
+        meta.pop("jwt_cache", None)
+        database.upsert_device_connection_oauth(
+            uid,
+            "garmin",
+            status="connected" if clean else (row.get("status") if row else "disconnected"),
+            auth_type="personal_key" if not (row and row.get("access_token_enc")) else (row.get("auth_type") or "garmin_session"),
+            refresh_token_enc=device_providers.encrypt_oauth_token(clean) if clean else None,
+            scopes="Lectura y envío Garmin" if meta.get("has_write_session") else "Lectura Garmin",
+            metadata=meta,
+            last_error=None,
+        )
+        if uid == "aaron":
+            database.set_setting("garmin_personal_key", clean)
+            database.set_setting("garmin_jwt_cache", "")
     except Exception as e:
         print(f"[Garmin] Could not persist personal key to DB: {e}")
-    try:
-        PERSONAL_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        PERSONAL_KEY_FILE.write_text(clean, encoding="utf-8")
-    except Exception as e:
-        print(f"[Garmin] Could not persist personal key to file: {e}")
+    if uid == "aaron":
+        try:
+            PERSONAL_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            PERSONAL_KEY_FILE.write_text(clean, encoding="utf-8")
+        except Exception as e:
+            print(f"[Garmin] Could not persist personal key to file: {e}")
 
 
 def _extract_jwt_expiration(token: str) -> Optional[float]:
@@ -97,23 +241,33 @@ def _extract_jwt_expiration(token: str) -> Optional[float]:
     return None
 
 
-def _invalidate_personal_api_token() -> None:
+def _invalidate_personal_api_token(user_id: Optional[str] = None) -> None:
     """Clears cached Personal API Bearer JWT in memory and in DB (used on HTTP 401 before re-exchanging API key)."""
-    _personal_token_cache["token"] = None
-    _personal_token_cache["expires_at"] = 0.0
+    uid = _resolve_garmin_user(user_id)
+    mem = _get_mem_token_cache(uid)
+    mem["token"] = None
+    mem["expires_at"] = 0.0
     try:
         import database
-        database.set_setting("garmin_jwt_cache", "")
+        row = database.get_device_connection_oauth(uid, "garmin")
+        if row:
+            meta = _parse_conn_meta(row)
+            meta.pop("jwt_cache", None)
+            database.upsert_device_connection_oauth(uid, "garmin", metadata=meta)
+        if uid == "aaron":
+            database.set_setting("garmin_jwt_cache", "")
     except Exception:
         pass
 
 
-def _get_personal_api_token_with_diagnostics(force_refresh: bool = False) -> Dict[str, Any]:
+def _get_personal_api_token_with_diagnostics(force_refresh: bool = False, user_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Exchanges GARMIN_PERSONAL_API_KEY (GCDC_...) via official endpoint:
     POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token
     Returns structured diagnostics without ever exposing ApiKey, JWT, or cookies.
     """
+    uid = _resolve_garmin_user(user_id)
+    mem = _get_mem_token_cache(uid)
     result: Dict[str, Any] = {
         "token": None,
         "http_status": None,
@@ -122,18 +276,18 @@ def _get_personal_api_token_with_diagnostics(force_refresh: bool = False) -> Dic
         "attempts": 0,
         "from_cache": False,
     }
-    api_key = get_saved_personal_key()
+    api_key = get_saved_personal_key(user_id=uid)
     if not api_key:
         result["error_type"] = "missing_key"
         result["error_detail"] = "No hay clave Garmin Personal API configurada."
         return result
 
     if force_refresh:
-        _invalidate_personal_api_token()
+        _invalidate_personal_api_token(user_id=uid)
 
     now = time.time()
-    if not force_refresh and _personal_token_cache["token"] and now < _personal_token_cache["expires_at"] - 300:
-        result["token"] = _personal_token_cache["token"]
+    if not force_refresh and mem["token"] and now < mem["expires_at"] - 300:
+        result["token"] = mem["token"]
         result["from_cache"] = True
         return result
 
@@ -141,14 +295,19 @@ def _get_personal_api_token_with_diagnostics(force_refresh: bool = False) -> Dic
     if not force_refresh:
         try:
             import database
-            cached_raw = database.get_setting("garmin_jwt_cache")
-            if cached_raw:
-                cached = json.loads(cached_raw)
+            row = database.get_device_connection_oauth(uid, "garmin")
+            meta = _parse_conn_meta(row)
+            cached = meta.get("jwt_cache") if isinstance(meta.get("jwt_cache"), dict) else None
+            if not cached and uid == "aaron":
+                cached_raw = database.get_setting("garmin_jwt_cache")
+                if cached_raw:
+                    cached = json.loads(cached_raw)
+            if isinstance(cached, dict):
                 c_token = cached.get("token")
                 c_exp = float(cached.get("expires_at") or 0.0)
                 if c_token and now < c_exp - 300:
-                    _personal_token_cache["token"] = c_token
-                    _personal_token_cache["expires_at"] = c_exp
+                    mem["token"] = c_token
+                    mem["expires_at"] = c_exp
                     result["token"] = c_token
                     result["from_cache"] = True
                     return result
@@ -181,11 +340,16 @@ def _get_personal_api_token_with_diagnostics(force_refresh: bool = False) -> Dic
                 return result
             jwt_exp = _extract_jwt_expiration(token)
             expires_at = jwt_exp if jwt_exp is not None else (now + 12 * 3600)
-            _personal_token_cache["token"] = token
-            _personal_token_cache["expires_at"] = expires_at
+            mem["token"] = token
+            mem["expires_at"] = expires_at
             try:
                 import database
-                database.set_setting("garmin_jwt_cache", json.dumps({"token": token, "expires_at": expires_at}))
+                row = database.get_device_connection_oauth(uid, "garmin")
+                meta = _parse_conn_meta(row)
+                meta["jwt_cache"] = {"token": token, "expires_at": expires_at}
+                database.upsert_device_connection_oauth(uid, "garmin", metadata=meta)
+                if uid == "aaron":
+                    database.set_setting("garmin_jwt_cache", json.dumps({"token": token, "expires_at": expires_at}))
             except Exception as db_err:
                 print(f"[Garmin Personal API] DB JWT cache write error: {type(db_err).__name__}")
             result["token"] = token
@@ -262,26 +426,67 @@ def _map_garmin_type(type_key: str) -> str:
     return type_key.replace("_", " ").title() if type_key else "Entrenamiento"
 
 
-def _save_tokens_to_db() -> None:
-    """Persists OAuth token JSON files from TOKEN_DIR into database app_settings (survives serverless restarts)."""
+def _read_garmin_oauth_raw_from_db(uid: str) -> str:
+    """Reads decrypted Garmin OAuth/garth session JSON for uid, falling back to app_settings ONLY for aaron."""
     try:
         import database
+        import device_providers
+        row = ensure_garmin_user_migrated(uid) or database.get_device_connection_oauth(uid, "garmin")
+        if row:
+            if row.get("status") == "disconnected":
+                return ""
+            if row.get("access_token_enc"):
+                dec = device_providers.decrypt_oauth_token(row.get("access_token_enc"))
+                if dec:
+                    return dec.strip()
+        if uid == "aaron" and (not row or row.get("status") != "disconnected"):
+            return (database.get_setting("garmin_oauth_tokens_json") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _save_tokens_to_db(user_id: Optional[str] = None) -> None:
+    """Persists OAuth token JSON files from user token dir into per-user device_connections (and app_settings for aaron)."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
+    try:
+        import database
+        import device_providers
         payload = {}
-        for f in TOKEN_DIR.glob("*.json"):
+        for f in tdir.glob("*.json"):
             payload[f.name] = f.read_text(encoding="utf-8")
         if payload:
-            database.set_setting("garmin_oauth_tokens_json", json.dumps(payload))
+            raw_json = json.dumps(payload)
+            row = database.get_device_connection_oauth(uid, "garmin")
+            meta = _parse_conn_meta(row)
+            meta["has_write_session"] = True
+            meta.pop("oauth_429_until", None)
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status="connected",
+                auth_type="garmin_session",
+                access_token_enc=device_providers.encrypt_oauth_token(raw_json),
+                scopes="Lectura y envío Garmin",
+                metadata=meta,
+                last_error=None,
+            )
+            if uid == "aaron":
+                database.set_setting("garmin_oauth_tokens_json", raw_json)
+                database.set_setting("garmin_oauth_429_until", "")
     except Exception as e:
         print(f"[Garmin] Save tokens to DB warning: {e}")
 
 
-def _restore_tokens_from_db() -> bool:
-    """Restores OAuth token JSON files into TOKEN_DIR from database app_settings if missing locally."""
+def _restore_tokens_from_db(user_id: Optional[str] = None) -> bool:
+    """Restores OAuth token JSON files into user token dir from per-user device_connections."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
     try:
-        if any(TOKEN_DIR.glob("*.json")):
+        if any(tdir.glob("*.json")):
             return True
-        import database
-        raw = database.get_setting("garmin_oauth_tokens_json")
+        raw = _read_garmin_oauth_raw_from_db(uid)
         if not raw:
             return False
 
@@ -290,9 +495,9 @@ def _restore_tokens_from_db() -> bool:
             try:
                 client = garth.Client()
                 client.loads(raw)
-                TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-                client.dump(str(TOKEN_DIR))
-                if any(TOKEN_DIR.glob("*.json")):
+                tdir.mkdir(parents=True, exist_ok=True)
+                client.dump(str(tdir))
+                if any(tdir.glob("*.json")):
                     return True
             except Exception:
                 pass
@@ -301,15 +506,15 @@ def _restore_tokens_from_db() -> bool:
         try:
             payload = json.loads(raw)
             if isinstance(payload, dict) and payload:
-                TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+                tdir.mkdir(parents=True, exist_ok=True)
                 for fname, content in payload.items():
                     if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
-                        (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
-                return any(TOKEN_DIR.glob("*.json"))
+                        (tdir / Path(fname).name).write_text(content, encoding="utf-8")
+                return any(tdir.glob("*.json"))
         except Exception:
             pass
 
-        return any(TOKEN_DIR.glob("*.json"))
+        return any(tdir.glob("*.json"))
     except Exception as e:
         print(f"[Garmin] Restore tokens from DB warning: {e}")
         return False
@@ -320,28 +525,145 @@ def is_garmin_readonly() -> bool:
     return os.getenv("AARONFIT_GARMIN_READONLY", "").strip() == "1"
 
 
-def has_garmin_write_session() -> bool:
-    """True when OAuth tokens (or email/password env) exist for uploading & scheduling workouts."""
-    if _restore_tokens_from_db():
+def has_garmin_write_session(user_id: Optional[str] = None) -> bool:
+    """True when OAuth tokens (or env credentials for legacy single-user) exist for uploading workouts."""
+    uid = _resolve_garmin_user(user_id)
+    if _restore_tokens_from_db(user_id=uid):
         return True
-    return bool(os.getenv("GARMIN_EMAIL", "").strip() and os.getenv("GARMIN_PASSWORD", "").strip())
+    if uid == "aaron":
+        return bool(os.getenv("GARMIN_EMAIL", "").strip() and os.getenv("GARMIN_PASSWORD", "").strip())
+    return False
 
 
-def _save_garth_dumps_to_db(dumps_str: str) -> None:
+def _save_garth_dumps_to_db(dumps_str: str, user_id: Optional[str] = None) -> None:
+    uid = _resolve_garmin_user(user_id)
     try:
         import database
+        import device_providers
         if dumps_str:
-            database.set_setting("garmin_oauth_tokens_json", dumps_str)
-            database.set_setting("garmin_oauth_429_until", "")
+            row = database.get_device_connection_oauth(uid, "garmin")
+            meta = _parse_conn_meta(row)
+            meta["has_write_session"] = True
+            meta.pop("oauth_429_until", None)
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status="connected",
+                auth_type="garmin_session",
+                access_token_enc=device_providers.encrypt_oauth_token(dumps_str),
+                scopes="Lectura y envío Garmin",
+                metadata=meta,
+                last_error=None,
+            )
+            if uid == "aaron":
+                database.set_setting("garmin_oauth_tokens_json", dumps_str)
+                database.set_setting("garmin_oauth_429_until", "")
     except Exception as e:
         print(f"[Garmin] Save garth dumps to DB warning: {e}")
 
 
-def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = False) -> bool:
+def check_garmin_sync_budget(
+    user_id: Optional[str] = None,
+    manual: bool = True,
+    force: bool = False,
+) -> Dict[str, Any]:
     """
-    Ensures garth's oauth2_token is valid and persisted to DB using a distributed lock
+    Enforces per-user Garmin API rate preservation:
+    - 15-min (900s) circuit breaker after any HTTP 429 response.
+    - 5-min (300s) cooldown between manual syncs unless force=True.
+    - 60-min (3600s) cooldown for automatic/background syncs.
+    """
+    uid = _resolve_garmin_user(user_id)
+    now = time.time()
+    try:
+        import database
+        row = database.get_device_connection_oauth(uid, "garmin")
+        meta = _parse_conn_meta(row)
+        oauth_429_until = float(meta.get("oauth_429_until") or 0.0)
+        if uid == "aaron":
+            raw_429 = database.get_setting("garmin_oauth_429_until")
+            if raw_429 == "":
+                oauth_429_until = 0.0
+            elif raw_429 and not oauth_429_until:
+                oauth_429_until = float(raw_429)
+        if now < oauth_429_until:
+            return {"allowed": False, "reason": "rate_limit_429", "retry_after_sec": int(oauth_429_until - now) + 1}
+
+        if not force:
+            limit_ts = float(meta.get("next_manual_sync_at" if manual else "next_auto_sync_at") or 0.0)
+            if now < limit_ts:
+                return {"allowed": False, "reason": "cooldown", "retry_after_sec": int(limit_ts - now) + 1}
+    except Exception:
+        pass
+    return {"allowed": True, "reason": "ok", "retry_after_sec": 0}
+
+
+def record_garmin_sync_window(
+    user_id: Optional[str] = None,
+    hit_429: bool = False,
+    error_msg: Optional[str] = None,
+) -> None:
+    """Persists sync timestamp, cooldown windows, or 15-min 429 circuit breaker per user."""
+    uid = _resolve_garmin_user(user_id)
+    now = time.time()
+    now_iso = datetime.utcnow().isoformat() + "Z"
+    is_429 = bool(hit_429 or (error_msg and ("429" in str(error_msg) or "too many requests" in str(error_msg).lower())))
+    try:
+        import database
+        import device_providers
+        row = database.get_device_connection_oauth(uid, "garmin")
+        if not row and not (uid == "aaron" and is_garmin_connected(uid)):
+            return
+        meta = _parse_conn_meta(row)
+        safe_err = device_providers._sanitize_provider_error(error_msg) if error_msg else None
+        if is_429:
+            until_429 = now + 900.0
+            meta["oauth_429_until"] = until_429
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status="error",
+                metadata=meta,
+                last_error=safe_err or "Garmin Connect limitó temporalmente las peticiones (429). Enfriamiento de 15 min activo.",
+            )
+            if uid == "aaron":
+                database.set_setting("garmin_oauth_429_until", str(until_429))
+        elif error_msg:
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status=row.get("status") if row else "connected",
+                metadata=meta,
+                last_error=safe_err,
+            )
+        else:
+            meta.pop("oauth_429_until", None)
+            meta["next_manual_sync_at"] = now + 300.0
+            meta["next_auto_sync_at"] = now + 3600.0
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status="connected",
+                last_sync_at=now_iso,
+                metadata=meta,
+                last_error=None,
+            )
+            if uid == "aaron":
+                database.set_setting("garmin_oauth_429_until", "")
+    except Exception:
+        pass
+
+
+def _ensure_garth_oauth2_fresh_and_persisted(
+    client: Any,
+    force_refresh: bool = False,
+    user_id: Optional[str] = None,
+) -> bool:
+    """
+    Ensures garth's oauth2_token is valid and persisted per-user using a distributed lock
     so concurrent Vercel serverless instances do not trigger a 429 OAuth exchange storm.
     """
+    uid = _resolve_garmin_user(user_id)
     if not HAS_GARTH or client is None:
         return False
     tok = getattr(client, "oauth2_token", None)
@@ -350,33 +672,32 @@ def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = 
     if getattr(client, "oauth1_token", None) is None or not hasattr(client, "refresh_oauth2"):
         return False
 
+    g_cache = _get_garth_mem_cache(uid)
+    tdir = _user_token_dir(uid)
+    lock_key = "__garth_oauth_refresh__" if uid == "aaron" else f"__garth_oauth_refresh__:{uid}"
+
     try:
         import database
         if not force_refresh:
-            cooldown_raw = database.get_setting("garmin_oauth_429_until") or ""
-            if cooldown_raw:
-                try:
-                    until_ts = float(cooldown_raw)
-                    if time.time() < until_ts:
-                        return False
-                except Exception:
-                    pass
+            budget = check_garmin_sync_budget(user_id=uid, manual=False, force=True)
+            if budget.get("reason") == "rate_limit_429":
+                return False
 
         import uuid
         owner = uuid.uuid4().hex
         chk = database.acquire_garmin_sync_checking(
-            "default", "__garth_oauth_refresh__", "oauth2", "oauth2",
+            "default", lock_key, "oauth2", "oauth2",
             owner_id=owner, lock_ttl_sec=15.0,
         )
         if not chk.get("acquired"):
-            # Another instance is currently refreshing; wait briefly and reload from DB
             time.sleep(0.5)
-            fresh_raw = database.get_setting("garmin_oauth_tokens_json")
+            fresh_raw = _read_garmin_oauth_raw_from_db(uid)
             if fresh_raw and hasattr(client, "loads"):
                 try:
                     client.loads(fresh_raw)
-                    _GARTH_CLIENT_CACHE["raw"] = fresh_raw
-                    _GARTH_CLIENT_CACHE["client"] = client
+                    with _GARTH_CLIENT_LOCK:
+                        g_cache["raw"] = fresh_raw
+                        g_cache["client"] = client
                     ftok = getattr(client, "oauth2_token", None)
                     return bool(ftok is not None and not getattr(ftok, "expired", False))
                 except Exception:
@@ -385,8 +706,7 @@ def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = 
 
         fence = int(chk.get("fence_token") or 0)
         try:
-            # Re-check DB inside lock in case another instance just finished refreshing
-            fresh_raw = database.get_setting("garmin_oauth_tokens_json")
+            fresh_raw = _read_garmin_oauth_raw_from_db(uid)
             if fresh_raw and hasattr(client, "loads"):
                 try:
                     probe = garth.Client()
@@ -394,8 +714,9 @@ def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = 
                     ptok = getattr(probe, "oauth2_token", None)
                     if ptok is not None and not getattr(ptok, "expired", False) and not force_refresh:
                         client.loads(fresh_raw)
-                        _GARTH_CLIENT_CACHE["raw"] = fresh_raw
-                        _GARTH_CLIENT_CACHE["client"] = client
+                        with _GARTH_CLIENT_LOCK:
+                            g_cache["raw"] = fresh_raw
+                            g_cache["client"] = client
                         return True
                 except Exception:
                     pass
@@ -405,78 +726,76 @@ def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = 
                 if hasattr(client, "dumps"):
                     dumped = client.dumps()
                     if dumped and isinstance(dumped, str):
-                        _GARTH_CLIENT_CACHE["raw"] = dumped
-                        _GARTH_CLIENT_CACHE["client"] = client
-                        _save_garth_dumps_to_db(dumped)
+                        g_cache["raw"] = dumped
+                        g_cache["client"] = client
+                        _save_garth_dumps_to_db(dumped, user_id=uid)
                         try:
-                            client.dump(str(TOKEN_DIR))
+                            tdir.mkdir(parents=True, exist_ok=True)
+                            client.dump(str(tdir))
                         except Exception:
                             pass
             return True
         except Exception as exc:
             msg = str(exc)
             if "429" in msg or "too many requests" in msg.lower():
-                try:
-                    database.set_setting("garmin_oauth_429_until", str(time.time() + 120.0))
-                except Exception:
-                    pass
+                record_garmin_sync_window(user_id=uid, hit_429=True, error_msg=msg)
             print(f"[Garmin] OAuth2 refresh warning: {exc}")
             return False
         finally:
             try:
-                database.release_garmin_sync_lock("default", "__garth_oauth_refresh__", owner, fence_token=fence)
+                database.release_garmin_sync_lock("default", lock_key, owner, fence_token=fence)
             except Exception:
                 pass
     except Exception:
         return False
 
 
-def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
-    """Returns an authenticated garth.Client using DB/disk OAuth tokens or env credentials (pure Python, Vercel-safe)."""
+def _get_garth_client(allow_login: bool = True, user_id: Optional[str] = None) -> Optional[Any]:
+    """Returns an authenticated garth.Client for the active user using DB/disk OAuth tokens."""
     if not HAS_GARTH:
         return None
-    TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
+    g_cache = _get_garth_mem_cache(uid)
+    tdir.mkdir(parents=True, exist_ok=True)
     # 1. Try restoring garth dumps or JSON files from DB
     try:
-        import database
-        raw = database.get_setting("garmin_oauth_tokens_json")
+        raw = _read_garmin_oauth_raw_from_db(uid)
         if raw:
             cached_c = None
             with _GARTH_CLIENT_LOCK:
-                if _GARTH_CLIENT_CACHE.get("client") is not None and _GARTH_CLIENT_CACHE.get("raw") == raw:
-                    cached_c = _GARTH_CLIENT_CACHE["client"]
+                if g_cache.get("client") is not None and g_cache.get("raw") == raw:
+                    cached_c = g_cache["client"]
             if cached_c is not None:
-                _ensure_garth_oauth2_fresh_and_persisted(cached_c, force_refresh=False)
+                _ensure_garth_oauth2_fresh_and_persisted(cached_c, force_refresh=False, user_id=uid)
                 return cached_c
             client = garth.Client()
             try:
-                # Try garth.dumps() format first
                 client.loads(raw)
                 with _GARTH_CLIENT_LOCK:
-                    _GARTH_CLIENT_CACHE["raw"] = raw
-                    _GARTH_CLIENT_CACHE["client"] = client
-                _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=False)
+                    g_cache["raw"] = raw
+                    g_cache["client"] = client
+                _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=False, user_id=uid)
                 return client
             except Exception:
-                # Fallback: dict of {filename: content}
                 payload = json.loads(raw)
                 if isinstance(payload, dict) and payload:
                     for fname, content in payload.items():
                         if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
-                            (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
+                            (tdir / Path(fname).name).write_text(content, encoding="utf-8")
     except Exception as e:
         print(f"[Garmin] Garth DB restore warning: {e}")
 
-    if any(TOKEN_DIR.glob("*.json")):
+    if any(tdir.glob("*.json")):
         try:
             client = garth.Client()
-            client.load(str(TOKEN_DIR))
+            client.load(str(tdir))
             return client
         except Exception as e:
             print(f"[Garmin] Garth disk token load failed: {e}")
 
-    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD env vars (disabled in read-only fallback)
-    if not allow_login:
+    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD env vars ONLY for aaron
+    if not allow_login or uid != "aaron":
         return None
     email = os.getenv("GARMIN_EMAIL", "").strip()
     password = os.getenv("GARMIN_PASSWORD", "").strip()
@@ -485,52 +804,59 @@ def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
             client = garth.Client()
             res_type, client_state = client.login(email, password, return_on_mfa=True)
             if res_type == "needs_mfa":
-                _pending_mfa["client"] = client
-                _pending_mfa["state"] = client_state
-                _pending_mfa["mode"] = "garth"
+                _pending_mfa[uid] = {"client": client, "state": client_state, "mode": "garth"}
+                if uid == "aaron":
+                    _pending_mfa["client"] = client
+                    _pending_mfa["state"] = client_state
+                    _pending_mfa["mode"] = "garth"
                 return None
-            client.dump(str(TOKEN_DIR))
-            _save_garth_dumps_to_db(client.dumps())
+            client.dump(str(tdir))
+            _save_garth_dumps_to_db(client.dumps(), user_id=uid)
             return client
         except Exception as e:
             print(f"[Garmin] Garth env credential login failed: {e}")
     return None
 
 
-def get_garmin_client() -> Optional[Any]:
-    """Returns an authenticated Garmin client using saved tokens or .env credentials."""
+def get_garmin_client(user_id: Optional[str] = None) -> Optional[Any]:
+    """Returns an authenticated Garmin client for user_id using saved tokens or .env credentials."""
     if not HAS_GARMINCONNECT:
         return None
-    TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-    _restore_tokens_from_db()
-    token_files = list(TOKEN_DIR.glob("*.json"))
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
+    g_cache = _get_garth_mem_cache(uid)
+    tdir.mkdir(parents=True, exist_ok=True)
+    _restore_tokens_from_db(user_id=uid)
+    token_files = list(tdir.glob("*.json"))
 
     # 1. Try existing tokens first (no password or MFA needed)
     if token_files:
         try:
-            # Refresh & persist oauth2_token under distributed lock before garminconnect loads from disk
-            g_pre = _get_garth_client(allow_login=False)
+            g_pre = _get_garth_client(allow_login=False, user_id=uid)
             if g_pre is not None and hasattr(g_pre, "dump"):
                 try:
-                    g_pre.dump(str(TOKEN_DIR))
+                    g_pre.dump(str(tdir))
                 except Exception:
                     pass
             client = Garmin()
-            client.login(str(TOKEN_DIR))
+            client.login(str(tdir))
             if hasattr(client, "garth") and hasattr(client.garth, "dumps"):
                 try:
                     dumped = client.garth.dumps()
-                    if dumped and dumped != _GARTH_CLIENT_CACHE.get("raw"):
-                        _GARTH_CLIENT_CACHE["raw"] = dumped
-                        _GARTH_CLIENT_CACHE["client"] = client.garth
-                        _save_garth_dumps_to_db(dumped)
+                    if dumped and dumped != g_cache.get("raw"):
+                        with _GARTH_CLIENT_LOCK:
+                            g_cache["raw"] = dumped
+                            g_cache["client"] = client.garth
+                        _save_garth_dumps_to_db(dumped, user_id=uid)
                 except Exception:
                     pass
             return client
         except Exception as e:
             print(f"[Garmin] Saved token login failed, trying credentials: {e}")
 
-    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD from .env
+    # 2. Fallback to GARMIN_EMAIL & GARMIN_PASSWORD ONLY for aaron
+    if uid != "aaron":
+        return None
     email = os.getenv("GARMIN_EMAIL", "").strip()
     password = os.getenv("GARMIN_PASSWORD", "").strip()
     if not email or not password:
@@ -544,28 +870,37 @@ def get_garmin_client() -> Optional[Any]:
             _pending_mfa["state"] = client_state
             print("[Garmin] MFA required. Submit code via /api/garmin/mfa.")
             return None
-        client.garth.dump(str(TOKEN_DIR))
-        _save_tokens_to_db()
+        client.garth.dump(str(tdir))
+        _save_tokens_to_db(user_id=uid)
         return client
     except Exception as e:
         print(f"[Garmin] Credential login error: {e}")
         return None
 
 
-def start_garmin_login(email: str, password: str) -> Dict[str, Any]:
-    """Starts a Garmin Connect login flow using garth (pure Python) or garminconnect. Supports 2FA/MFA."""
+def start_garmin_login(email: str, password: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Starts a Garmin Connect login flow for user_id using garth or garminconnect. Supports 2FA/MFA."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
     if HAS_GARTH:
-        TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+        tdir.mkdir(parents=True, exist_ok=True)
         try:
             client = garth.Client()
             res_type, client_state = client.login(email, password, return_on_mfa=True)
             if res_type == "needs_mfa":
-                _pending_mfa["client"] = client
-                _pending_mfa["state"] = client_state
-                _pending_mfa["mode"] = "garth"
+                _pending_mfa[uid] = {"client": client, "state": client_state, "mode": "garth", "email": email}
+                if uid == "aaron":
+                    _pending_mfa["client"] = client
+                    _pending_mfa["state"] = client_state
+                    _pending_mfa["mode"] = "garth"
                 return {"status": "needs_mfa", "message": "Introduce el código 2FA enviado por Garmin."}
-            client.dump(str(TOKEN_DIR))
-            _save_garth_dumps_to_db(client.dumps())
+            client.dump(str(tdir))
+            _save_garth_dumps_to_db(client.dumps(), user_id=uid)
+            try:
+                import database
+                database.upsert_device_connection_oauth(uid, "garmin", status="connected", account_label=email.split("@")[0])
+            except Exception:
+                pass
             return {"status": "connected", "message": "Garmin Connect vinculado correctamente."}
         except Exception as e:
             err_msg = str(e)
@@ -578,46 +913,56 @@ def start_garmin_login(email: str, password: str) -> Dict[str, Any]:
 
     if not HAS_GARMINCONNECT:
         return {"status": "error", "message": "Instala garth o usa GARMIN_PERSONAL_API_KEY (GCDC_...)."}
-    TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+    tdir.mkdir(parents=True, exist_ok=True)
     try:
         client = Garmin(email=email, password=password, return_on_mfa=True)
         res_type, client_state = client.login()
         if res_type == "needs_mfa":
-            _pending_mfa["client"] = client
-            _pending_mfa["state"] = client_state
-            _pending_mfa["mode"] = "garminconnect"
+            _pending_mfa[uid] = {"client": client, "state": client_state, "mode": "garminconnect", "email": email}
+            if uid == "aaron":
+                _pending_mfa["client"] = client
+                _pending_mfa["state"] = client_state
+                _pending_mfa["mode"] = "garminconnect"
             return {"status": "needs_mfa", "message": "Introduce el código 2FA enviado por Garmin."}
-        client.garth.dump(str(TOKEN_DIR))
-        _save_tokens_to_db()
+        client.garth.dump(str(tdir))
+        _save_tokens_to_db(user_id=uid)
         return {"status": "connected", "message": "Garmin Connect vinculado correctamente."}
     except Exception as e:
         return {"status": "error", "message": f"Error de login Garmin: {str(e)}"}
 
 
-def complete_garmin_mfa(mfa_code: str) -> Dict[str, Any]:
-    """Completes a pending Garmin MFA login and persists OAuth tokens."""
-    client = _pending_mfa.get("client")
-    state = _pending_mfa.get("state")
-    mode = _pending_mfa.get("mode", "garminconnect")
+def complete_garmin_mfa(mfa_code: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Completes a pending Garmin MFA login for user_id and persists encrypted OAuth tokens."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
+    pending = _pending_mfa.get(uid) if isinstance(_pending_mfa.get(uid), dict) else None
+    client = (pending or {}).get("client") or (_pending_mfa.get("client") if uid == "aaron" else None)
+    state = (pending or {}).get("state") or (_pending_mfa.get("state") if uid == "aaron" else None)
+    mode = (pending or {}).get("mode") or (_pending_mfa.get("mode", "garminconnect") if uid == "aaron" else "garth")
     if not client or not state:
         return {"status": "error", "message": "No hay sesión MFA pendiente."}
     try:
         client.resume_login(state, mfa_code.strip())
-        TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+        tdir.mkdir(parents=True, exist_ok=True)
         if mode == "garth":
-            client.dump(str(TOKEN_DIR))
-            _save_garth_dumps_to_db(client.dumps())
+            client.dump(str(tdir))
+            _save_garth_dumps_to_db(client.dumps(), user_id=uid)
         else:
-            client.garth.dump(str(TOKEN_DIR))
-            _save_tokens_to_db()
-        _pending_mfa.clear()
+            client.garth.dump(str(tdir))
+            _save_tokens_to_db(user_id=uid)
+        _pending_mfa.pop(uid, None)
+        if uid == "aaron":
+            for k in ("client", "state", "mode"):
+                _pending_mfa.pop(k, None)
         return {"status": "connected", "message": "Garmin Connect autenticado y tokens guardados."}
     except Exception as e:
         return {"status": "error", "message": f"Código MFA inválido o expirado: {str(e)}"}
 
 
-def import_garth_tokens(token_str: str) -> Dict[str, Any]:
-    """Validates and persists a garth.dumps() token string (generated locally) into DB."""
+def import_garth_tokens(token_str: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Validates and persists a garth.dumps() token string (generated locally) for user_id."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
     if not HAS_GARTH:
         return {"status": "error", "message": "garth no está instalado en el servidor."}
     clean = (token_str or "").strip()
@@ -626,16 +971,41 @@ def import_garth_tokens(token_str: str) -> Dict[str, Any]:
     try:
         client = garth.Client()
         client.loads(clean)
-        TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-        client.dump(str(TOKEN_DIR))
-        _save_garth_dumps_to_db(client.dumps())
+        tdir.mkdir(parents=True, exist_ok=True)
+        client.dump(str(tdir))
+        _save_garth_dumps_to_db(client.dumps(), user_id=uid)
         return {"status": "connected", "message": "Tokens OAuth de Garmin importados y guardados."}
     except Exception as e:
         return {"status": "error", "message": f"Token OAuth inválido: {str(e)}"}
 
 
-def is_garmin_connected() -> bool:
-    return bool(get_saved_personal_key()) or has_garmin_write_session()
+def is_garmin_connected(user_id: Optional[str] = None) -> bool:
+    uid = _resolve_garmin_user(user_id)
+    return bool(get_saved_personal_key(user_id=uid)) or has_garmin_write_session(user_id=uid)
+
+
+def disconnect_garmin_user(user_id: Optional[str] = None) -> bool:
+    """Disconnects Garmin for user_id cleanly in device_connections and clears cached runtime tokens."""
+    uid = _resolve_garmin_user(user_id)
+    tdir = _user_token_dir(uid)
+    g_cache = _get_garth_mem_cache(uid)
+    with _GARTH_CLIENT_LOCK:
+        g_cache["raw"] = None
+        g_cache["client"] = None
+    mem = _get_mem_token_cache(uid)
+    mem["token"] = None
+    mem["expires_at"] = 0.0
+    try:
+        if tdir.exists():
+            for f in tdir.glob("*.json"):
+                f.unlink()
+    except Exception:
+        pass
+    try:
+        import database
+        return database.disconnect_device_connection(uid, "garmin")
+    except Exception:
+        return False
 
 
 def _normalize_garmin_activities(raw_activities: List[dict]) -> List[dict]:
@@ -1199,37 +1569,55 @@ def get_garmin_wellness(target_date: Optional[str] = None) -> Dict[str, Any]:
 
 
 _PROFILE_MEM_CACHE: Dict[str, Any] = {"expires_at": 0.0, "data": None}
+_PROFILE_MEM_CACHE_BY_USER: Dict[str, Dict[str, Any]] = {}
 
 
-def get_garmin_athlete_profile(use_cache: bool = True) -> Dict[str, Any]:
-    """Fetches user profile & body metrics from Garmin Connect (cached 6h in DB/memory)."""
-    if get_saved_personal_key():
-        return {
-            "nombre": "Aarón",
-            "edad": 43,
-            "altura_cm": 183,
-            "peso_kg": 93.0,
-            "fuente": "Garmin Personal API",
-        }
+def get_garmin_athlete_profile(
+    use_cache: bool = True,
+    user_id: Optional[str] = None,
+    db_only: bool = False,
+) -> Dict[str, Any]:
+    """Fetches user profile & body metrics from DB cache first (or Garmin Connect when db_only=False)."""
+    uid = _resolve_garmin_user(user_id)
+    if get_saved_personal_key(user_id=uid):
+        if uid == "aaron":
+            return {
+                "nombre": "Aarón",
+                "edad": 43,
+                "altura_cm": 183,
+                "peso_kg": 93.0,
+                "fuente": "Garmin Personal API",
+            }
+        return {"fuente": "Garmin Personal API"}
 
+    prof_cache = _PROFILE_MEM_CACHE if uid == "aaron" else _PROFILE_MEM_CACHE_BY_USER.setdefault(uid, {"expires_at": 0.0, "data": None})
     now = time.time()
-    if use_cache and _PROFILE_MEM_CACHE["data"] and now < _PROFILE_MEM_CACHE["expires_at"]:
-        return _PROFILE_MEM_CACHE["data"]
+    if use_cache and prof_cache["data"] and now < prof_cache["expires_at"]:
+        return prof_cache["data"]
 
-    if use_cache:
+    if use_cache or db_only:
         try:
             import database
-            raw_cached = database.get_setting("garmin_athlete_profile_cache")
-            if raw_cached:
-                cached_obj = json.loads(raw_cached)
-                if isinstance(cached_obj, dict) and cached_obj.get("data") and now < float(cached_obj.get("expires_at") or 0):
-                    _PROFILE_MEM_CACHE["data"] = cached_obj["data"]
-                    _PROFILE_MEM_CACHE["expires_at"] = float(cached_obj["expires_at"])
+            row = database.get_device_connection_oauth(uid, "garmin")
+            meta = _parse_conn_meta(row)
+            cached_obj = meta.get("cached_profile") if isinstance(meta.get("cached_profile"), dict) else None
+            if not cached_obj and uid == "aaron":
+                raw_cached = database.get_setting("garmin_athlete_profile_cache")
+                if raw_cached:
+                    cached_obj = json.loads(raw_cached)
+            if isinstance(cached_obj, dict) and cached_obj.get("data"):
+                exp_ts = float(cached_obj.get("expires_at") or 0)
+                if db_only or now < exp_ts:
+                    prof_cache["data"] = cached_obj["data"]
+                    prof_cache["expires_at"] = exp_ts
                     return cached_obj["data"]
         except Exception:
             pass
 
-    client = get_garmin_client()
+    if db_only:
+        return {}
+
+    client = get_garmin_client(user_id=uid)
     if not client:
         return {}
 
@@ -1258,11 +1646,22 @@ def get_garmin_athlete_profile(use_cache: bool = True) -> Dict[str, Any]:
 
     if profile:
         exp = now + 21600.0  # 6 hours
-        _PROFILE_MEM_CACHE["data"] = profile
-        _PROFILE_MEM_CACHE["expires_at"] = exp
+        prof_cache["data"] = profile
+        prof_cache["expires_at"] = exp
         try:
             import database
-            database.set_setting("garmin_athlete_profile_cache", json.dumps({"expires_at": exp, "data": profile}))
+            row = database.get_device_connection_oauth(uid, "garmin")
+            meta = _parse_conn_meta(row)
+            meta["cached_profile"] = {"expires_at": exp, "data": profile}
+            database.upsert_device_connection_oauth(
+                uid,
+                "garmin",
+                status=(row.get("status") if row else "connected"),
+                account_label=profile.get("nombre") or (row.get("account_label") if row else None),
+                metadata=meta,
+            )
+            if uid == "aaron":
+                database.set_setting("garmin_athlete_profile_cache", json.dumps({"expires_at": exp, "data": profile}))
         except Exception:
             pass
 
@@ -1796,7 +2195,10 @@ def _find_scheduled_entry(
     return None
 
 
-def _get_garmin_account_id() -> str:
+def _get_garmin_account_id(user_id: Optional[str] = None) -> str:
+    uid = _resolve_garmin_user(user_id)
+    if uid != "aaron":
+        return f"user:{uid}"
     try:
         import database
         acct = database.get_setting("garmin_email")

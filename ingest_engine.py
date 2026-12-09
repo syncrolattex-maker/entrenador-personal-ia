@@ -19,6 +19,7 @@ SOURCE_PRIORITY_MAP: Dict[str, int] = {
     "wahoo": 90,
     "apple": 80,
     "tcx": 80,
+    "intervals": 70,
     "gpx": 60,
     "strava": 40,
     "manual": 20,

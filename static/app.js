@@ -620,6 +620,16 @@ async function initApp() {
   renderStrideHomeHeader();
   hideSuccessBanner();
   mostrarPantallaSeleccion();
+  try {
+    const uParams = new URLSearchParams(window.location.search || "");
+    const connProv = uParams.get("connected");
+    if (connProv) {
+      showSuccessBanner(`✅ ${connProv.toUpperCase()} conectado correctamente.`);
+      uParams.delete("connected");
+      const cleanUrl = window.location.pathname + (uParams.toString() ? `?${uParams.toString()}` : "") + window.location.hash;
+      window.history.replaceState({}, "", cleanUrl);
+    }
+  } catch (e) {}
 
   const elRecommendationBox = document.getElementById("recommendation-box");
   const elRecTipoLabel = document.getElementById("rec-tipo-label");
@@ -3349,20 +3359,15 @@ function renderMetricsTab(history, coachText) {
     if (bikeKmEl) bikeKmEl.textContent = `${bikeKm14.toFixed(1)} km`;
   }
 
-  // Fetch Garmin wellness (HRV / Body Battery) silently
+  // Render Garmin wellness (HRV / Body Battery) strictly from cached DB summary (0 background Garmin API calls)
   if (hrvEl) {
-    aaronfitAuthFetch("/api/garmin/sync")
-      .then(r => r.ok ? r.json() : null)
-      .then(g => {
-        if (!g || !g.wellness) return;
-        const hrv = g.wellness.hrv_ultima_noche;
-        const bb = g.wellness.body_battery_actual ?? g.wellness.body_battery_charged;
-        if (hrv && bb) hrvEl.textContent = `${hrv} / ${bb}%`;
-        else if (hrv) hrvEl.textContent = `${hrv} ms`;
-        else if (bb) hrvEl.textContent = `${bb}%`;
-        else hrvEl.textContent = "Sync OK";
-      })
-      .catch(() => {});
+    const wt = (state && state.wellnessToday && state.wellnessToday.wellness) || {};
+    const hrv = wt.hrv_last_night ?? wt.hrv_ultima_noche ?? wt.hrv;
+    const bb = wt.body_battery_high ?? wt.body_battery_actual ?? wt.body_battery_charged;
+    if (hrv && bb) hrvEl.textContent = `${hrv} / ${bb}%`;
+    else if (hrv) hrvEl.textContent = `${hrv} ms`;
+    else if (bb) hrvEl.textContent = `${bb}%`;
+    else hrvEl.textContent = "DB Sync";
   }
 
   if (elMetricsHistoryList && !elMetricsHistoryList.dataset.feedLoaded) {
@@ -3943,6 +3948,7 @@ async function saveGarminPersonalKey() {
     if (data.status === "connected") {
       showSuccessBanner("✅ ¡Garmin Connect conectado!");
       await checkGarminStatus();
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       await initApp();
       await loadWeeklyPlanAndRaceGoal();
     } else {
@@ -3981,10 +3987,10 @@ async function connectGarminAccount() {
       if (mfaBox) mfaBox.style.display = "flex";
       showSuccessBanner("🔐 Garmin requiere código 2FA. Introdúcelo debajo.");
     } else if (data.status === "connected") {
-      showSuccessBanner("✅ ¡Garmin Connect vinculado! Programando semana en tu calendario...");
+      showSuccessBanner("✅ ¡Garmin Connect vinculado!");
       await checkGarminStatus();
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       await initApp();
-      await syncWeeklyPlanToGarmin();
       await loadWeeklyPlanAndRaceGoal();
     } else {
       showSuccessBanner(`⚠️ ${data.message || "Error al conectar con Garmin."}`);
@@ -4011,10 +4017,10 @@ async function importGarminTokens() {
     });
     const data = await res.json();
     if (data.status === "connected") {
-      showSuccessBanner("✅ ¡Tokens OAuth de Garmin importados! Sincronizando calendario...");
+      showSuccessBanner("✅ ¡Tokens OAuth de Garmin importados!");
       await checkGarminStatus();
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       await initApp();
-      await syncWeeklyPlanToGarmin();
       await loadWeeklyPlanAndRaceGoal();
     } else {
       showSuccessBanner(`⚠️ ${data.message || "Error importando tokens."}`);
@@ -4036,10 +4042,10 @@ async function submitGarminMfa() {
     });
     const data = await res.json();
     if (data.status === "connected") {
-      showSuccessBanner("✅ ¡Garmin Connect verificado! Programando semana en tu calendario...");
+      showSuccessBanner("✅ ¡Garmin Connect verificado!");
       await checkGarminStatus();
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       await initApp();
-      await syncWeeklyPlanToGarmin();
       await loadWeeklyPlanAndRaceGoal();
     } else {
       showSuccessBanner(`⚠️ ${data.message || "Código 2FA inválido."}`);
@@ -4061,8 +4067,14 @@ async function syncGarminNow() {
     const syncStatus = String(data.sync_status || data.status || "ok");
     const newActs = Number(data.inserted_garmin || 0);
     const existingActs = Number(data.already_existing_garmin || 0);
+    if (syncStatus === "throttled") {
+      showSuccessBanner(`ℹ️ ${data.message || "Protección de cuota Garmin activa."}`);
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
+      return;
+    }
     if (["auth_error", "network_error", "parse_error"].includes(syncStatus)) {
       showSuccessBanner(`⚠️ ${data.message || "Error al sincronizar con Garmin Connect (" + syncStatus + ")."}`);
+      if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       return;
     }
     if (syncStatus === "partial") {
@@ -4077,6 +4089,7 @@ async function syncGarminNow() {
       loadDashboardSummary(true),
       loadActivitiesFeed(),
       initApp(),
+      typeof loadMultiDeviceProviders === "function" ? loadMultiDeviceProviders() : Promise.resolve(),
     ]);
     if (state.wellnessHistoryDays && _lastTabId === "tab-metrics") {
       await loadWellnessHistory(state.wellnessHistoryDays, true);
@@ -4959,8 +4972,16 @@ async function loadMultiDeviceProviders() {
       ].filter(Boolean).join(" · ");
 
       const metaParts = [caps];
-      if (p.last_sync_at) metaParts.push(`Último sync ${String(p.last_sync_at).slice(0, 10)}`);
+      if (p.account_label) metaParts.push(`Cuenta: ${p.account_label}`);
+      if (p.last_sync_at) {
+        const sIso = String(p.last_sync_at);
+        const sFmt = sIso.length >= 16 ? `${sIso.slice(0, 10)} ${sIso.slice(11, 16)}` : sIso.slice(0, 10);
+        metaParts.push(`Último sync ${sFmt}`);
+      }
       if (p.connected && p.scopes) metaParts.push(`Permisos: ${p.scopes}`);
+      if (p.cooldown_remaining_sec > 0) {
+        metaParts.push(`Cuota protegida · ${Math.ceil(p.cooldown_remaining_sec / 60)} min`);
+      }
 
       const sub = document.createElement("div");
       sub.className = "body-xs tabular-num";
@@ -4974,7 +4995,10 @@ async function loadMultiDeviceProviders() {
         errLine.className = "body-xs";
         errLine.style.color = "#BA1A1A";
         errLine.style.marginTop = "2px";
-        errLine.textContent = `Detalle: ${p.last_error}`;
+        const errSuffix = (p.status === "error" || p.status === "revoked") && p.connectable
+          ? " · Vuelve a autorizar la conexión para reanudar."
+          : "";
+        errLine.textContent = `Detalle: ${p.last_error}${errSuffix}`;
         left.appendChild(errLine);
       }
 
@@ -5001,7 +5025,7 @@ async function loadMultiDeviceProviders() {
         syncBtn.className = "strava-chip-btn";
         syncBtn.style.fontSize = "0.74rem";
         syncBtn.style.padding = "5px 9px";
-        syncBtn.textContent = "Sincronizar";
+        syncBtn.textContent = p.cooldown_remaining_sec > 0 ? "Enfriamiento" : "Sincronizar";
         syncBtn.onclick = () => p.provider === "garmin" && !p.configured ? syncGarminNow() : syncDeviceProvider(p.provider, syncBtn);
         actions.appendChild(syncBtn);
 
@@ -5015,6 +5039,24 @@ async function loadMultiDeviceProviders() {
           discBtn.onclick = () => disconnectDeviceProvider(p.provider);
           actions.appendChild(discBtn);
         }
+      } else if ((p.status === "error" || p.status === "revoked") && p.connectable) {
+        const reconnBtn = document.createElement("button");
+        reconnBtn.type = "button";
+        reconnBtn.className = "strava-chip-btn";
+        reconnBtn.style.fontSize = "0.74rem";
+        reconnBtn.style.padding = "5px 12px";
+        reconnBtn.textContent = "Reconectar";
+        reconnBtn.onclick = () => openDeviceConnectFlow(p, reconnBtn);
+        actions.appendChild(reconnBtn);
+
+        const discBtn = document.createElement("button");
+        discBtn.type = "button";
+        discBtn.className = "strava-chip-btn";
+        discBtn.style.fontSize = "0.74rem";
+        discBtn.style.padding = "5px 9px";
+        discBtn.textContent = "Desconectar";
+        discBtn.onclick = () => disconnectDeviceProvider(p.provider);
+        actions.appendChild(discBtn);
       } else if (p.connectable && (p.configured || p.provider === "garmin")) {
         const connBtn = document.createElement("button");
         connBtn.type = "button";

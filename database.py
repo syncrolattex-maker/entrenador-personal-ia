@@ -1474,12 +1474,18 @@ def upsert_activities(activities: List[Dict[str, Any]], user_id: str = "aaron") 
         fecha = a.get("fecha", "")
         dist_km = float(a.get("distancia_km") or 0)
         dur_min = float(a.get("duracion_min") or a.get("duracion_minutos") or 0)
-        elev_m = float(a.get("desnivel_m") or 0)
+        elev_m = float(a.get("desnivel_m") if a.get("desnivel_m") is not None else (a.get("elevacion_m") or 0))
         elev_loss = float(a.get("desnivel_negativo_m") or a.get("elevation_loss") or 0)
-        avg_hr = a.get("frecuencia_cardiaca_media")
+        avg_hr = a.get("frecuencia_cardiaca_media") if a.get("frecuencia_cardiaca_media") is not None else a.get("fc_media")
+        max_hr = a.get("frecuencia_cardiaca_max") if a.get("frecuencia_cardiaca_max") is not None else a.get("fc_max")
+        power_w = a.get("avg_power_w") if a.get("avg_power_w") is not None else a.get("potencia_media_w")
+        pace_str = a.get("ritmo_medio")
+        if not pace_str and sport == "Carrera" and dist_km > 0 and dur_min > 0:
+            pace_sec = int(round((dur_min * 60.0) / dist_km))
+            pace_str = f"{pace_sec // 60}:{pace_sec % 60:02d} /km"
         poly = a.get("polyline")
-        strava_id = str(a.get("strava_id") or (ext_id if "strava" in str(a.get("fuente", "")).lower() else "") or "") or None
-        incoming_source = a.get("fuente", "Garmin Connect")
+        incoming_source = a.get("fuente") or a.get("source") or "Garmin Connect"
+        strava_id = str(a.get("strava_id") or (ext_id if "strava" in str(incoming_source).lower() else "") or "") or None
         quality = validate_activity_record(a)
         raw_json = json.dumps(a.get("raw_payload") or {k: v for k, v in a.items() if k != "polyline"})
 
@@ -1499,7 +1505,7 @@ def upsert_activities(activities: List[Dict[str, Any]], user_id: str = "aaron") 
                     ("avg_cadence", a.get("cadencia_media") or a.get("avg_cadence")),
                     ("avg_temp_c", a.get("avg_temp_c")),
                     ("elevation_loss", elev_loss if elev_loss > 0 else None),
-                    ("avg_power_w", a.get("avg_power_w")),
+                    ("avg_power_w", power_w),
                     ("device_name", a.get("device_name")),
                 ]:
                     if val is not None and existing.get(col) is None:
@@ -1524,13 +1530,13 @@ def upsert_activities(activities: List[Dict[str, Any]], user_id: str = "aaron") 
             dur_min,
             sport=sport,
             avg_hr=avg_hr,
-            real_power_w=a.get("avg_power_w"),
+            real_power_w=power_w,
             ftp=ftp,
             rpe=a.get("rpe"),
         )
         rel_effort = load_info["load_score"] if load_info["load_method"] != "none" else None
         phys = compute_cycling_and_vam_metrics(
-            sport, dist_km, dur_min, elev_m, chart_series=None, ftp=ftp, existing_power_w=a.get("avg_power_w")
+            sport, dist_km, dur_min, elev_m, chart_series=None, ftp=ftp, existing_power_w=power_w
         )
 
         cur.execute(
@@ -1554,9 +1560,9 @@ def upsert_activities(activities: List[Dict[str, Any]], user_id: str = "aaron") 
                 elev_m,
                 elev_loss,
                 avg_hr,
-                a.get("frecuencia_cardiaca_max"),
+                max_hr,
                 a.get("calorias") or a.get("calorias_activas"),
-                a.get("ritmo_medio"),
+                pace_str,
                 a.get("efecto_aerobico"),
                 json.dumps(poly) if poly else None,
                 rel_effort,
@@ -2449,8 +2455,14 @@ def get_cached_hr_zones(limit: int = 150) -> List[Dict[str, Any]]:
     }
 
 
-def get_all_activities(limit: int = 50, include_polyline: bool = True) -> List[Dict[str, Any]]:
-    return get_activities_paginated(limit=limit, offset=0, include_polyline=include_polyline)["activities"]
+def get_all_activities(
+    limit: int = 50,
+    include_polyline: bool = True,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    return get_activities_paginated(
+        limit=limit, offset=0, include_polyline=include_polyline, user_id=user_id
+    )["activities"]
 
 
 def get_streamed_activity_ids() -> set:

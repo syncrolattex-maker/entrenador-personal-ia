@@ -261,31 +261,7 @@ async def get_intervals_history() -> List[dict]:
             for a in db_acts
         ]
 
-    if garmin_client.is_garmin_connected():
-        garmin_acts = garmin_client.get_garmin_history(limit=30)
-        if garmin_acts:
-            try:
-                database.upsert_activities(garmin_acts)
-            except Exception as e:
-                database.rollback_session_if_in_error()
-                print(f"[DB] Upsert fallback error: {e}")
-            return [
-                {
-                    "tipo": a["tipo"],
-                    "raw_tipo": a.get("tipo_garmin", a["tipo"]),
-                    "nombre": a["nombre"],
-                    "fecha": a["fecha"],
-                    "duracion_minutos": float(a.get("duracion_min") or 0),
-                    "frecuencia_cardiaca_media": a.get("frecuencia_cardiaca_media"),
-                    "frecuencia_cardiaca_max": a.get("frecuencia_cardiaca_max"),
-                    "calorias_activas": a.get("calorias"),
-                    "distancia_km": a.get("distancia_km"),
-                    "ritmo_medio": a.get("ritmo_medio"),
-                    "efecto_aerobico": a.get("efecto_aerobico"),
-                    "fuente": "Garmin Connect",
-                }
-                for a in garmin_acts
-            ]
+    return []
 
     api_key = os.getenv("INTERVALS_API_KEY")
     athlete_id = os.getenv("INTERVALS_ATHLETE_ID", "").strip()
@@ -1678,7 +1654,11 @@ async def get_recomendacion_hoy():
         estado_atleta = await calcular_estado_atleta()
         rec_data = await generar_analisis_plan_b(real_history, db, wko5_data=wko5_data)
         wiki_context = get_wiki_context()
-        garmin_wellness = garmin_client.get_garmin_wellness() if garmin_client.is_garmin_connected() else {}
+        garmin_wellness = database.get_daily_wellness(today_str) or {}
+        if not garmin_wellness:
+            recent_w = database.get_daily_wellness_range(limit=3)
+            if recent_w:
+                garmin_wellness = recent_w[-1]
 
         # Try Gemini AI if API key is available
         api_key = os.getenv("GEMINI_API_KEY")
@@ -2038,144 +2018,179 @@ class GarminMfaPayload(BaseModel):
 class GarminKeyPayload(BaseModel):
     api_key: str
 
-@app.post("/api/garmin/set-key", dependencies=[Depends(require_owner_session)])
-async def garmin_set_key(payload: GarminKeyPayload):
+@app.post("/api/garmin/set-key")
+async def garmin_set_key(payload: GarminKeyPayload, owner: str = Depends(require_owner_session)):
     key = payload.api_key.strip()
     if not key.startswith("GCDC_"):
         return {"status": "error", "message": "La clave debe empezar por GCDC_"}
-    garmin_client.save_personal_key(key)
-    token = garmin_client._get_personal_api_token()
+    with garmin_client.garmin_user_context(owner):
+        garmin_client.save_personal_key(key, user_id=owner)
+        token = garmin_client._get_personal_api_token()
     if not token:
         return {"status": "error", "message": "No se pudo validar la clave GCDC_ contra Garmin Connect."}
     cached_recommendation_data["date"] = None
     cached_recommendation_data["data"] = None
+    invalidate_dashboard_cache()
     return {"status": "connected", "message": "Clave GCDC_ de Garmin Connect activada correctamente."}
 
-@app.get("/api/garmin/status", dependencies=[Depends(require_owner_session)])
-async def garmin_status():
-    write_connected = garmin_client.has_garmin_write_session()
-    readonly = garmin_client.is_garmin_readonly()
-    connected = bool(garmin_client.get_saved_personal_key()) or write_connected
-    profile = garmin_client.get_garmin_athlete_profile(use_cache=True) if connected else {}
+@app.get("/api/garmin/status")
+async def garmin_status(owner: str = Depends(require_owner_session)):
+    with garmin_client.garmin_user_context(owner):
+        garmin_client.ensure_garmin_user_migrated(owner)
+        write_connected = garmin_client.has_garmin_write_session(user_id=owner)
+        readonly = garmin_client.is_garmin_readonly()
+        connected = bool(garmin_client.get_saved_personal_key(user_id=owner)) or write_connected
+        profile = garmin_client.get_garmin_athlete_profile(use_cache=True, user_id=owner, db_only=True) if connected else {}
+        budget = garmin_client.check_garmin_sync_budget(user_id=owner, manual=True, force=False)
     return {
         "connected": connected,
         "write_connected": write_connected,
         "readonly": readonly,
+        "cooldown_remaining_sec": int(budget.get("retry_after_sec") or 0) if not budget.get("allowed") else 0,
         "db_backend": "postgresql" if database.is_postgres_active() else "sqlite",
         "profile": profile,
     }
 
-@app.post("/api/garmin/login", dependencies=[Depends(require_owner_session)])
-async def garmin_login(payload: GarminLoginPayload):
-    res = garmin_client.start_garmin_login(payload.email, payload.password)
-    if isinstance(res, dict) and res.get("status") == "connected":
-        try:
-            state_data = _load_plan_state()
-            history = await get_intervals_history()
-            _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
-        except Exception as e:
-            print(f"[Garmin] Auto-sync after login warning: {e}")
+@app.post("/api/garmin/login")
+async def garmin_login(payload: GarminLoginPayload, owner: str = Depends(require_owner_session)):
+    with garmin_client.garmin_user_context(owner):
+        res = garmin_client.start_garmin_login(payload.email, payload.password, user_id=owner)
+    invalidate_dashboard_cache()
     return res
 
 class GarminTokenImportPayload(BaseModel):
     tokens: str
 
 
-@app.post("/api/garmin/import-tokens", dependencies=[Depends(require_owner_session)])
-async def garmin_import_tokens(payload: GarminTokenImportPayload):
-    res = garmin_client.import_garth_tokens(payload.tokens)
-    if isinstance(res, dict) and res.get("status") == "connected":
-        try:
-            state_data = _load_plan_state()
-            history = await get_intervals_history()
-            _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
-        except Exception as e:
-            print(f"[Garmin] Auto-sync after token import warning: {e}")
+@app.post("/api/garmin/import-tokens")
+async def garmin_import_tokens(payload: GarminTokenImportPayload, owner: str = Depends(require_owner_session)):
+    with garmin_client.garmin_user_context(owner):
+        res = garmin_client.import_garth_tokens(payload.tokens, user_id=owner)
+    invalidate_dashboard_cache()
     return res
 
 
-@app.post("/api/garmin/mfa", dependencies=[Depends(require_owner_session)])
-async def garmin_mfa(payload: GarminMfaPayload):
-    res = garmin_client.complete_garmin_mfa(payload.code)
-    if isinstance(res, dict) and res.get("status") == "connected":
-        try:
-            state_data = _load_plan_state()
-            history = await get_intervals_history()
-            _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False)
-        except Exception as e:
-            print(f"[Garmin] Auto-sync after MFA warning: {e}")
+@app.post("/api/garmin/mfa")
+async def garmin_mfa(payload: GarminMfaPayload, owner: str = Depends(require_owner_session)):
+    with garmin_client.garmin_user_context(owner):
+        res = garmin_client.complete_garmin_mfa(payload.code, user_id=owner)
+    invalidate_dashboard_cache()
     return res
 
-@app.get("/api/garmin/sync", dependencies=[Depends(require_owner_session)])
-async def garmin_sync(background_tasks: BackgroundTasks, backfill: bool = False, max_batches: int = 4):
+@app.get("/api/garmin/sync")
+async def garmin_sync(
+    background_tasks: BackgroundTasks,
+    backfill: bool = False,
+    max_batches: int = 4,
+    force: bool = False,
+    owner: str = Depends(require_owner_session),
+):
     from concurrent.futures import ThreadPoolExecutor
+    from datetime import date
 
-    if not garmin_client.is_garmin_connected():
-        raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+    with garmin_client.garmin_user_context(owner):
+        if not garmin_client.is_garmin_connected(user_id=owner):
+            raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
 
-    existing_rows = database.get_activities_paginated(limit=200, offset=0, include_polyline=False)["activities"]
-    known_ids = {str(r.get("external_id") or "") for r in existing_rows}
+        budget = garmin_client.check_garmin_sync_budget(user_id=owner, manual=True, force=force)
+        if not budget.get("allowed"):
+            cached_prof = garmin_client.get_garmin_athlete_profile(use_cache=True, user_id=owner, db_only=True)
+            cached_well = (database.get_daily_wellness(date.today().isoformat()) or {}) if owner == "aaron" else {}
+            mins = max(1, (int(budget.get("retry_after_sec") or 60) + 59) // 60)
+            reason = budget.get("reason")
+            msg = (
+                f"Garmin limitó temporalmente las peticiones OAuth (429). Enfriamiento protector activo ({mins} min restantes)."
+                if reason == "rate_limit_429"
+                else f"Protección de cuota Garmin activa: próxima sincronización disponible en {mins} min."
+            )
+            return {
+                "status": "throttled",
+                "sync_status": "throttled",
+                "throttled": True,
+                "reason": reason,
+                "retry_after_sec": int(budget.get("retry_after_sec") or 0),
+                "message": msg,
+                "activities_count": 0,
+                "inserted_garmin": 0,
+                "already_existing_garmin": 0,
+                "inserted_strava": 0,
+                "backfill": backfill,
+                "wellness": cached_well,
+                "wellness_sync": None,
+                "profile": cached_prof,
+            }
 
-    sync_diag = garmin_client.sync_garmin_incremental_with_diagnostics(
-        known_ids=known_ids,
-        batch_size=30,
-        max_batches=max(1, min(10, max_batches)),
-        backfill=backfill,
-    )
-    activities = sync_diag.get("activities") or []
-    inserted_garmin = 0
-    if activities:
-        inserted_garmin = database.upsert_activities(activities)
-        # Pre-cache GPS polylines & splits only for latest 5 missing activities (lazy-loaded on detail otherwise)
-        streamed_ids = database.get_streamed_activity_ids()
-        missing_eids = [
-            str(act.get("id"))
-            for act in activities[:5]
-            if act.get("id") and str(act.get("id")) not in streamed_ids
-        ]
-        if missing_eids:
-            def _fetch_detail(eid: str):
-                try:
-                    return eid, garmin_client.get_garmin_activity_details(eid)
-                except Exception as ex:
-                    print(f"[Garmin Sync] Parallel detail fetch failed for {eid}: {ex}")
-                    return eid, {}
+        existing_rows = database.get_activities_paginated(limit=200, offset=0, include_polyline=False, user_id=owner)["activities"]
+        known_ids = {str(r.get("external_id") or "") for r in existing_rows}
 
-            with ThreadPoolExecutor(max_workers=5) as pool:
-                results = list(pool.map(_fetch_detail, missing_eids))
+        sync_diag = garmin_client.sync_garmin_incremental_with_diagnostics(
+            known_ids=known_ids,
+            batch_size=30,
+            max_batches=max(1, min(10, max_batches)),
+            backfill=backfill,
+        )
+        activities = sync_diag.get("activities") or []
+        inserted_garmin = 0
+        if activities:
+            inserted_garmin = database.upsert_activities(activities, user_id=owner)
+            streamed_ids = database.get_streamed_activity_ids()
+            missing_eids = [
+                str(act.get("id"))
+                for act in activities[:2]
+                if act.get("id") and str(act.get("id")) not in streamed_ids
+            ]
+            if missing_eids:
+                def _fetch_detail(eid: str):
+                    try:
+                        return eid, garmin_client.get_garmin_activity_details(eid)
+                    except Exception as ex:
+                        print(f"[Garmin Sync] Parallel detail fetch failed for {eid}: {ex}")
+                        return eid, {}
 
-            for eid, det in results:
-                if det and (det.get("polyline") or det.get("splits")):
-                    database.save_activity_stream(
-                        eid,
-                        det.get("polyline"),
-                        det.get("splits", []),
-                        det.get("hr_zones", []),
-                        det.get("chart_series", {}),
-                        det.get("elevation_gain", 0),
-                    )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(_fetch_detail, missing_eids))
 
-    inserted_strava = 0
-    if strava_client.is_strava_configured():
-        strava_acts = strava_client.get_strava_activities(per_page=30, page=1)
-        if strava_acts:
-            inserted_strava = database.upsert_activities(strava_acts)
+                for eid, det in results:
+                    if det and (det.get("polyline") or det.get("splits")):
+                        database.save_activity_stream(
+                            eid,
+                            det.get("polyline"),
+                            det.get("splits", []),
+                            det.get("hr_zones", []),
+                            det.get("chart_series", {}),
+                            det.get("elevation_gain", 0),
+                        )
 
-    wellness = garmin_client.get_garmin_wellness()
-    profile = garmin_client.get_garmin_athlete_profile(use_cache=False)
-    wellness_sync = None
-    if garmin_client.is_garmin_connected():
-        try:
-            wellness_sync = wellness_engine.sync_wellness_range(days=14, force=False)
-        except Exception as w_err:
-            print(f"[Garmin Sync] Daily wellness sync note: {w_err}")
+        inserted_strava = 0
+        if owner == "aaron" and strava_client.is_strava_configured():
+            strava_acts = strava_client.get_strava_activities(per_page=30, page=1)
+            if strava_acts:
+                inserted_strava = database.upsert_activities(strava_acts, user_id=owner)
+
+        wellness = garmin_client.get_garmin_wellness() if owner == "aaron" else {}
+        profile = garmin_client.get_garmin_athlete_profile(use_cache=True, user_id=owner, db_only=False)
+        wellness_sync = None
+        if owner == "aaron" and garmin_client.is_garmin_connected(user_id=owner):
+            try:
+                wellness_sync = wellness_engine.sync_wellness_range(days=14 if backfill else 3, force=False)
+            except Exception as w_err:
+                print(f"[Garmin Sync] Daily wellness sync note: {w_err}")
+
+        err_detail_str = str(sync_diag.get("error_detail") or "")
+        hit_429 = (sync_diag.get("http_status") == 429 or sync_diag.get("garth_http_status") == 429 or "429" in err_detail_str)
+        diag_status = str(sync_diag.get("sync_status") or "ok")
+        garmin_client.record_garmin_sync_window(
+            user_id=owner,
+            hit_429=hit_429,
+            error_msg=err_detail_str if diag_status in ("auth_error", "network_error", "parse_error") else None,
+        )
 
     invalidate_dashboard_cache()
     ai_coach.invalidate_ai_cache()
 
     has_new_wellness = bool(isinstance(wellness_sync, dict) and (wellness_sync.get("days_synced") or 0) > 0)
     if (inserted_garmin or 0) > 0 or (inserted_strava or 0) > 0 or has_new_wellness:
-        background_tasks.add_task(_trigger_autonomous_coach_safe, "garmin_sync", "aaron", use_gemini=True)
+        background_tasks.add_task(_trigger_autonomous_coach_safe, "garmin_sync", owner, use_gemini=True)
 
     already_existing_garmin = max(0, len(activities) - inserted_garmin)
 
@@ -2241,18 +2256,19 @@ async def api_data_health():
     }
 
 
-@app.post("/api/garmin/send-workout", dependencies=[Depends(require_owner_session)])
-async def garmin_send_workout(workout: dict):
+@app.post("/api/garmin/send-workout")
+async def garmin_send_workout(workout: dict, owner: str = Depends(require_owner_session)):
     """
     Sends a generated workout (Fuerza or Carrera) directly to the user's Garmin watch
-    if an OAuth session is active, or prepares a native Garmin .FIT download.
+    if an OAuth session is active.
     """
     if garmin_client.is_garmin_readonly():
         return {
             "status": "readonly_blocked",
             "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
         }
-    res = garmin_client.send_workout_to_garmin_watch(workout)
+    with garmin_client.garmin_user_context(owner):
+        res = garmin_client.send_workout_to_garmin_watch(workout)
     return res
 
 
@@ -2964,7 +2980,7 @@ def _get_or_create_locked_weekly_plan(
     history: List[dict],
     carrera_obj: Optional[dict],
     force_rebuild: bool = False,
-    sync_garmin: bool = True,
+    sync_garmin: bool = False,
 ) -> dict:
     """Devuelve el plan semanal inamovible de la semana actual (L-D); solo genera uno nuevo al cambiar de semana o al editar objetivos."""
     from datetime import date, timedelta
@@ -3304,29 +3320,6 @@ async def api_list_activities(
     )
     acts = page["activities"]
 
-    if page["total_count"] == 0 and safe_offset == 0 and not sport_type and not date_from and not date_to and garmin_client.is_garmin_connected():
-        fresh = garmin_client.get_garmin_history(limit=safe_limit)
-        if fresh:
-            database.upsert_activities(fresh)
-            # Fetch polylines only for top 5 so minimaps render immediately; others load lazily on detail
-            for a in fresh[:5]:
-                eid = str(a.get("id") or "")
-                if eid:
-                    det = garmin_client.get_garmin_activity_details(eid)
-                    if det.get("polyline") or det.get("splits"):
-                        database.save_activity_stream(
-                            eid,
-                            det.get("polyline"),
-                            det.get("splits", []),
-                            det.get("hr_zones", []),
-                            det.get("chart_series", {}),
-                            det.get("elevation_gain", 0),
-                        )
-            page = database.get_activities_paginated(
-                limit=safe_limit, offset=0, include_polyline=include_polyline
-            )
-            acts = page["activities"]
-
     # Downsample polylines (1 of every 4 points) for fast feed rendering; full polyline is served by /api/activities/{id}
     for a in acts:
         poly = a.get("polyline")
@@ -3500,13 +3493,14 @@ class ActivityFileImportPayload(BaseModel):
 @app.get("/api/devices", dependencies=[Depends(require_owner_session)])
 async def api_list_devices(request: Request):
     owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    garmin_client.ensure_garmin_user_migrated(owner)
     saved = database.get_device_connections(owner)
     by_prov = {d["provider"]: d for d in saved}
     providers = [
         {
             "provider": "garmin",
             "label": "Garmin Connect",
-            "connected": garmin_client.is_garmin_connected() or by_prov.get("garmin", {}).get("status") == "connected",
+            "connected": garmin_client.is_garmin_connected(user_id=owner) and by_prov.get("garmin", {}).get("status") != "disconnected",
             "mode": "readonly" if garmin_client.is_garmin_readonly() else "read_write",
         },
         {
@@ -3569,8 +3563,24 @@ async def api_authorize_device_provider(
 
 @app.delete("/api/devices/{provider}")
 async def api_disconnect_device_provider(provider: str, owner: str = Depends(require_owner_session)):
-    changed = database.disconnect_device_connection(owner, provider)
-    return {"status": "ok", "provider": provider.lower(), "disconnected": changed}
+    import device_providers
+    pid = provider.strip().lower()
+    prov = device_providers.REGISTRY.get(pid)
+    raw = database.get_device_connection_oauth(owner, pid)
+    revoked_upstream = False
+    if raw and raw.get("access_token_enc") and prov:
+        tok = device_providers.decrypt_oauth_token(raw.get("access_token_enc"))
+        if tok:
+            try:
+                revoked_upstream = bool(prov.revoke_token(tok, raw.get("external_user_id")))
+            except Exception:
+                revoked_upstream = False
+    if pid == "garmin":
+        changed = garmin_client.disconnect_garmin_user(owner)
+    else:
+        changed = database.disconnect_device_connection(owner, pid)
+    invalidate_dashboard_cache()
+    return {"status": "ok", "provider": pid, "disconnected": changed, "revoked_upstream": revoked_upstream}
 
 
 class DeviceManualTokenPayload(BaseModel):
@@ -3642,6 +3652,7 @@ async def api_oauth_device_callback(
     cb = str(request.url_for("api_oauth_device_callback", provider=prov.provider_id))
     try:
         tok = prov.exchange_code(code, cb)
+        tok = prov.on_connected(owner, tok["access_token"], tok)
     except Exception as exc:
         safe_exc = device_providers._sanitize_provider_error(str(exc)) or "Error intercambiando código OAuth"
         database.upsert_device_connection_oauth(
@@ -3663,6 +3674,7 @@ async def api_oauth_device_callback(
         expires_at=tok.get("expires_at"),
         external_user_id=tok.get("external_user_id"),
         scopes=tok.get("scopes"),
+        metadata=tok.get("metadata"),
         last_error=None,
     )
     if format.lower() == "json":
@@ -4178,12 +4190,6 @@ async def api_summit_analytics():
     # Read precomputed daily_summaries (full history for consistent EWMA CTL) + lightweight 90d activities
     summaries = database.get_daily_summaries()
     recent_acts = database.get_activities_for_analytics(days=90)
-    if not recent_acts and garmin_client.is_garmin_connected():
-        fresh = garmin_client.get_garmin_history(limit=30)
-        if fresh:
-            database.upsert_activities(fresh)
-            summaries = database.get_daily_summaries()
-            recent_acts = database.get_activities_for_analytics(days=90)
 
     daily_load: dict = {}
     for a in recent_acts:
@@ -5354,29 +5360,31 @@ def api_save_wellness_checkin(payload: DailyCheckinPayload):
     }
 
 
-@app.get("/api/dashboard/summary", dependencies=[Depends(require_owner_session)])
-async def api_dashboard_summary(refresh: bool = False):
+@app.get("/api/dashboard/summary")
+async def api_dashboard_summary(refresh: bool = False, owner: str = Depends(require_owner_session)):
     """
     Phase 5.3: Consolidated Dashboard Summary endpoint.
     Reads strictly from DB (zero external Garmin/Gemini calls) reusing 1 single db_session() connection.
-    Short 45s in-memory TTL cache invalidated on any sync/mutation.
+    Short 45s in-memory TTL cache invalidated on any sync/mutation (scoped to owner=='aaron').
     """
     from datetime import date, datetime as dt_cls, timezone as dt_tz
 
     now_ts = time.time()
-    if not refresh and _DASHBOARD_SUMMARY_CACHE["data"] and now_ts < _DASHBOARD_SUMMARY_CACHE["expires_at"]:
+    if owner == "aaron" and not refresh and _DASHBOARD_SUMMARY_CACHE["data"] and now_ts < _DASHBOARD_SUMMARY_CACHE["expires_at"]:
         perf_monitor.mark_cache_hit(True)
         cached = dict(_DASHBOARD_SUMMARY_CACHE["data"])
         cached["cache_hit"] = True
         return cached
 
-    # 1. Garmin status (cached profile, zero external calls)
-    write_connected = garmin_client.has_garmin_write_session()
-    connected = bool(garmin_client.get_saved_personal_key()) or write_connected
-    profile = garmin_client.get_garmin_athlete_profile(use_cache=True) if connected else {}
+    # 1. Garmin status (strictly DB-only cached profile, zero external calls)
+    with garmin_client.garmin_user_context(owner):
+        garmin_client.ensure_garmin_user_migrated(owner)
+        write_connected = garmin_client.has_garmin_write_session(user_id=owner)
+        connected = bool(garmin_client.get_saved_personal_key(user_id=owner)) or write_connected
+        profile = garmin_client.get_garmin_athlete_profile(use_cache=True, user_id=owner, db_only=True) if connected else {}
 
-    # 2. Recent activities (lightweight projection, no polylines, no raw payloads)
-    db_acts = database.get_all_activities(limit=30, include_polyline=False)
+    # 2. Recent activities (lightweight projection, isolated per user_id)
+    db_acts = database.get_all_activities(limit=30, include_polyline=False, user_id=owner)
     history_items = [
         {
             "tipo": a["sport_type"],
@@ -5455,8 +5463,9 @@ async def api_dashboard_summary(refresh: bool = False):
         },
         "gear": gear_list,
     }
-    _DASHBOARD_SUMMARY_CACHE["data"] = payload
-    _DASHBOARD_SUMMARY_CACHE["expires_at"] = now_ts + 30.0
+    if owner == "aaron":
+        _DASHBOARD_SUMMARY_CACHE["data"] = payload
+        _DASHBOARD_SUMMARY_CACHE["expires_at"] = now_ts + 30.0
     return payload
 
 

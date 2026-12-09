@@ -192,7 +192,7 @@ class TestFase73IntegrationsAndGarminCalendar(unittest.TestCase):
             with patch("device_providers.requests.get", return_value=mock_iv_resp) as m_get:
                 sync_res = device_providers.sync_provider_activities("user_b", "intervals_icu")
                 self.assertEqual(sync_res["fetched"], 1)
-                self.assertEqual(m_get.call_args.kwargs["params"]["oldest"], "2026-12-01")
+                self.assertEqual(m_get.call_args_list[0].kwargs["params"]["oldest"], "2026-12-01")
 
             # User isolation: aaron must not see user_b's intervals_icu connection
             aaron_matrix = {p["provider"]: p for p in device_providers.REGISTRY.get_user_provider_matrix("aaron")}
