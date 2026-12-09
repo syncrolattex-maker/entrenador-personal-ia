@@ -38,6 +38,8 @@ PERSONAL_API_BASE = "https://personal.connectapi.garmin.com"
 # Temporary in-memory store for pending MFA login flows and Personal API token cache
 _pending_mfa: Dict[str, Any] = {}
 _personal_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0}
+_GARTH_CLIENT_LOCK = threading.Lock()
+_GARTH_CLIENT_CACHE: Dict[str, Any] = {"raw": None, "client": None}
 
 
 def get_saved_personal_key() -> str:
@@ -344,18 +346,23 @@ def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
         import database
         raw = database.get_setting("garmin_oauth_tokens_json")
         if raw:
-            client = garth.Client()
-            try:
-                # Try garth.dumps() format first
-                client.loads(raw)
-                return client
-            except Exception:
-                # Fallback: dict of {filename: content}
-                payload = json.loads(raw)
-                if isinstance(payload, dict) and payload:
-                    for fname, content in payload.items():
-                        if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
-                            (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
+            with _GARTH_CLIENT_LOCK:
+                if _GARTH_CLIENT_CACHE.get("client") is not None and _GARTH_CLIENT_CACHE.get("raw") == raw:
+                    return _GARTH_CLIENT_CACHE["client"]
+                client = garth.Client()
+                try:
+                    # Try garth.dumps() format first
+                    client.loads(raw)
+                    _GARTH_CLIENT_CACHE["raw"] = raw
+                    _GARTH_CLIENT_CACHE["client"] = client
+                    return client
+                except Exception:
+                    # Fallback: dict of {filename: content}
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict) and payload:
+                        for fname, content in payload.items():
+                            if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
+                                (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
     except Exception as e:
         print(f"[Garmin] Garth DB restore warning: {e}")
 
@@ -1490,7 +1497,30 @@ def _api_call(adapter: Dict[str, Any], path: str, method: str = "GET", json_body
             kwargs["json"] = json_body
         if params is not None:
             kwargs["params"] = params
-        return client.connectapi(path, **kwargs)
+
+        def _do_garth_call():
+            prev_tok = getattr(client, "oauth2_token", None)
+            prev_exp = getattr(prev_tok, "expires_at", None) if prev_tok is not None else None
+            res = client.connectapi(path, **kwargs)
+            new_tok = getattr(client, "oauth2_token", None)
+            new_exp = getattr(new_tok, "expires_at", None) if new_tok is not None else None
+            if new_exp is not None and new_exp != prev_exp and hasattr(client, "dumps"):
+                try:
+                    dumped = client.dumps()
+                    if dumped and isinstance(dumped, str):
+                        _GARTH_CLIENT_CACHE["raw"] = dumped
+                        _GARTH_CLIENT_CACHE["client"] = client
+                        _save_garth_dumps_to_db(dumped)
+                except Exception:
+                    pass
+            return res
+
+        tok = getattr(client, "oauth2_token", None)
+        is_expired = bool(tok is None or getattr(tok, "expired", False))
+        if is_expired:
+            with _GARTH_CLIENT_LOCK:
+                return _do_garth_call()
+        return _do_garth_call()
     # garminconnect adapter
     if method == "GET" and path.startswith("/workout-service/workouts") and hasattr(client, "get_workouts"):
         p = params or {}
@@ -1876,14 +1906,21 @@ def _sync_workout_locked(
             else:
                 library = library_cache
         except Exception as lib_err:
-            err_kind = "auth_error" if _is_auth_error(lib_err) else "fetch_error"
+            err_str = str(lib_err)
+            is_429 = "429" in err_str or "too many requests" in err_str.lower()
+            err_kind = "rate_limit" if is_429 else ("auth_error" if _is_auth_error(lib_err) else "fetch_error")
+            msg = (
+                "Garmin Connect ha limitado temporalmente las peticiones OAuth (429 Too Many Requests). Espera 2-5 minutos y vuelve a intentarlo."
+                if is_429
+                else f"Error consultando biblioteca Garmin: {lib_err}"
+            )
             database.upsert_garmin_workout_sync(
                 acct, local_session_id, fingerprint, content_hash,
                 garmin_workout_id=workout_id, garmin_schedule_id=schedule_id,
                 scheduled_date=sched_date,
                 upload_status="failed" if not workout_id else upload_status,
                 schedule_status=schedule_status,
-                last_error=str(lib_err),
+                last_error=err_str,
             )
             return {
                 "status": "error",
@@ -1891,7 +1928,7 @@ def _sync_workout_locked(
                 "upload_status": "failed" if not workout_id else upload_status,
                 "schedule_status": schedule_status,
                 "local_session_id": local_session_id,
-                "message": f"Error consultando biblioteca Garmin: {lib_err}",
+                "message": msg,
             }
 
         # Case B1: Previous POST timed out ('unknown') -> verify in library, NEVER re-POST blindly
