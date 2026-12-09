@@ -3554,6 +3554,40 @@ async def api_disconnect_device_provider(provider: str, owner: str = Depends(req
     return {"status": "ok", "provider": provider.lower(), "disconnected": changed}
 
 
+class DeviceManualTokenPayload(BaseModel):
+    access_token: str
+    refresh_token: Optional[str] = None
+    account_label: Optional[str] = None
+    external_user_id: Optional[str] = None
+
+
+@app.post("/api/devices/{provider}/connect-token")
+async def api_connect_device_manual_token(
+    provider: str,
+    payload: DeviceManualTokenPayload,
+    owner: str = Depends(require_owner_session),
+):
+    import device_providers
+    prov = device_providers.REGISTRY.get(provider)
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveedor no soportado")
+    tok = (payload.access_token or "").strip()
+    if len(tok) < 6:
+        raise HTTPException(status_code=400, detail="Token de acceso inválido")
+    res = database.upsert_device_connection_oauth(
+        owner,
+        prov.provider_id,
+        status="connected",
+        auth_type="manual_token",
+        account_label=(payload.account_label or prov.display_name).strip(),
+        access_token_enc=device_providers.encrypt_oauth_token(tok),
+        refresh_token_enc=device_providers.encrypt_oauth_token(payload.refresh_token.strip()) if payload.refresh_token else None,
+        external_user_id=(payload.external_user_id or "").strip() or None,
+        last_error=None,
+    )
+    return {"status": "ok", "provider": prov.provider_id, "connection": res}
+
+
 @app.get("/api/devices/{provider}/callback")
 async def api_oauth_device_callback(
     provider: str,

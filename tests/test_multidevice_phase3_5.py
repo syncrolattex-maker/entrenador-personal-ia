@@ -131,6 +131,26 @@ class MultiDevicePhase3And5Tests(unittest.TestCase):
             self.assertEqual(body["sync"]["user_id"], "maria")
             self.assertEqual(body["sync"]["fetched"], 1)
 
+    def test_manual_device_token_connect_and_matrix_reflection(self):
+        client = TestClient(main.app)
+        self.assertIn(
+            client.post("/api/devices/suunto/connect-token", json={"access_token": "tok-123456"}).status_code,
+            (401, 403),
+        )
+        main.app.dependency_overrides[main.require_owner_session] = lambda: "maria"
+        with patch.dict(os.environ, {"AARONFIT_TOKEN_ENCRYPTION_KEY": "p5-key"}):
+            res = client.post(
+                "/api/devices/suunto/connect-token",
+                json={"access_token": "suunto-tok-secret", "account_label": "maria_suunto"},
+            )
+            self.assertEqual(res.status_code, 200)
+            matrix = client.get("/api/devices/providers").json()["providers"]
+            suunto = next(p for p in matrix if p["provider"] == "suunto")
+            self.assertTrue(suunto["connected"])
+            self.assertEqual(suunto["account_label"], "maria_suunto")
+            raw = database.get_device_connection_oauth("maria", "suunto")
+            self.assertEqual(device_providers.decrypt_oauth_token(raw["access_token_enc"]), "suunto-tok-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

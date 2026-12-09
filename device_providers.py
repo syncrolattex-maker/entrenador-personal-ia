@@ -612,14 +612,23 @@ class ProviderRegistry:
         import database
 
         conns = {c["provider"]: c for c in database.get_device_connections(user_id=user_id)}
+        garmin_legacy_connected = False
+        if str(user_id or "aaron").strip() == "aaron":
+            try:
+                import garmin_client
+                garmin_legacy_connected = bool(garmin_client.is_garmin_connected())
+            except Exception:
+                garmin_legacy_connected = False
+
         matrix: List[Dict[str, Any]] = []
         for pid, prov in self._providers.items():
             row = conns.get(pid)
             info = prov.describe()
+            is_conn = bool(row and row.get("status") == "connected") or (pid == "garmin" and garmin_legacy_connected)
             info.update({
-                "connected": bool(row and row.get("status") == "connected"),
-                "status": row.get("status") if row else "disconnected",
-                "auth_type": row.get("auth_type") if row else None,
+                "connected": is_conn,
+                "status": "connected" if is_conn else (row.get("status") if row else "disconnected"),
+                "auth_type": row.get("auth_type") if row else ("garmin_session" if (pid == "garmin" and garmin_legacy_connected) else None),
                 "account_label": row.get("account_label") if row else None,
                 "expires_at": row.get("expires_at") if row else None,
                 "last_sync_at": row.get("last_sync_at") if row else None,

@@ -1529,6 +1529,17 @@
             </div>
             <p class="body-sm-muted" style="font-size:0.82rem; margin:6px 0 12px 0;">Conecta tu plataforma deportiva mediante OAuth2 oficial (sin contraseñas) o importa entrenamientos manuales en <code>.fit</code>, <code>.tcx</code> o <code>.gpx</code>.</p>
             <div id="multi-device-providers-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+            <div id="device-manual-connect-box" style="display:none; margin-top:12px; padding:12px; border-radius:14px; background:var(--stitch-bg, #F5F5F4); border:1px solid var(--stitch-border, #ECECEA); flex-direction:column; gap:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <strong id="device-manual-title" style="font-size:0.88rem;">Conectar dispositivo</strong>
+                <button type="button" class="strava-chip-btn" onclick="document.getElementById('device-manual-connect-box').style.display='none'" style="font-size:0.72rem; padding:3px 8px;">Cerrar</button>
+              </div>
+              <p id="device-manual-hint" class="body-xs" style="margin:0;"></p>
+              <input type="text" id="device-manual-label" class="strava-input" placeholder="Etiqueta o usuario (opcional)">
+              <input type="password" id="device-manual-access-token" class="strava-input" placeholder="Pega tu Access Token OAuth">
+              <input type="password" id="device-manual-refresh-token" class="strava-input" placeholder="Refresh Token (opcional)">
+              <button type="button" class="btn btn-primary" style="padding:8px 14px; font-size:0.84rem;" onclick="submitManualDeviceToken()">Vincular Dispositivo</button>
+            </div>
             <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
               <span class="body-xs">Importar archivo (.fit / .tcx / .gpx)</span>
               <input type="file" id="profile-import-file-input" accept=".fit,.tcx,.gpx" onchange="importActivityFileFromProfile(this)" style="font-size:0.78rem; max-width:240px;">

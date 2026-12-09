@@ -4853,6 +4853,31 @@ async function deletePrivacyZoneItem(zoneId) {
   } catch (e) {}
 }
 
+let _selectedManualProvider = "";
+
+function _getProviderLogoSvg(providerId) {
+  const pid = String(providerId || "").toLowerCase();
+  if (pid === "garmin") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#007CC3"/><polygon points="14,6 22,21 6,21" fill="#FFFFFF"/></svg>`;
+  }
+  if (pid === "strava") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#FC4C02"/><path d="M12.6 7L8.2 15.6H11.4L12.6 13.1L13.8 15.6H17L12.6 7ZM17 15.6L15.4 18.7L13.8 15.6H11.4L15.4 22.5L19.4 15.6H17Z" fill="#FFFFFF"/></svg>`;
+  }
+  if (pid === "coros") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#151415"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#E8412C" stroke-width="3"/><circle cx="14" cy="14" r="2.5" fill="#FFFFFF"/></svg>`;
+  }
+  if (pid === "suunto") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#111111"/><polygon points="14,5 21,21 14,17 7,21" fill="#E4002B"/></svg>`;
+  }
+  if (pid === "polar") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#D31145"/><path d="M7 15C10 10 14 19 18 11C19.5 8 21 13 22 15" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/></svg>`;
+  }
+  if (pid === "wahoo") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#0072CE"/><path d="M6.5 9.5L10.2 19L14 11.5L17.8 19L21.5 9.5" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#374151"/><circle cx="14" cy="14" r="5" fill="#FFFFFF"/></svg>`;
+}
+
 async function loadMultiDeviceProviders() {
   const listEl = document.getElementById("multi-device-providers-list");
   if (!listEl) return;
@@ -4869,6 +4894,15 @@ async function loadMultiDeviceProviders() {
       row.style.justifyContent = "space-between";
       row.style.alignItems = "center";
 
+      const leftWrap = document.createElement("div");
+      leftWrap.style.display = "flex";
+      leftWrap.style.alignItems = "center";
+      leftWrap.style.gap = "10px";
+
+      const logoWrap = document.createElement("div");
+      logoWrap.style.flexShrink = "0";
+      logoWrap.innerHTML = _getProviderLogoSvg(p.provider);
+
       const left = document.createElement("div");
       const title = document.createElement("strong");
       title.style.fontSize = "0.9rem";
@@ -4878,9 +4912,12 @@ async function loadMultiDeviceProviders() {
       const caps = [p.supports_read ? "Lectura" : null, p.supports_write ? "Envío" : null, p.supports_webhooks ? "Webhooks" : null].filter(Boolean).join(" · ");
       sub.textContent = p.connected
         ? `Conectado${p.last_sync_at ? " · Último sync " + String(p.last_sync_at).slice(0, 10) : ""}`
-        : `${caps}${p.configured ? "" : " · Pendiente credenciales servidor"}`;
+        : `${caps} · Listo para vincular`;
       left.appendChild(title);
       left.appendChild(sub);
+
+      leftWrap.appendChild(logoWrap);
+      leftWrap.appendChild(left);
 
       const actions = document.createElement("div");
       actions.style.display = "flex";
@@ -4894,7 +4931,7 @@ async function loadMultiDeviceProviders() {
         syncBtn.style.fontSize = "0.74rem";
         syncBtn.style.padding = "5px 9px";
         syncBtn.textContent = "Sincronizar";
-        syncBtn.onclick = () => syncDeviceProvider(p.provider);
+        syncBtn.onclick = () => p.provider === "garmin" && !p.configured ? syncGarminNow() : syncDeviceProvider(p.provider);
         actions.appendChild(syncBtn);
 
         const discBtn = document.createElement("button");
@@ -4911,21 +4948,75 @@ async function loadMultiDeviceProviders() {
         connBtn.className = "strava-chip-btn";
         connBtn.style.fontSize = "0.74rem";
         connBtn.style.padding = "5px 10px";
-        connBtn.textContent = "Conectar OAuth";
-        connBtn.disabled = !p.configured;
-        if (!p.configured) {
-          connBtn.style.opacity = "0.55";
-          connBtn.title = "Faltan credenciales OAuth del proveedor en el servidor";
-        }
-        connBtn.onclick = () => connectDeviceProvider(p.provider);
+        connBtn.textContent = "Conectar";
+        connBtn.onclick = () => openDeviceConnectFlow(p);
         actions.appendChild(connBtn);
       }
 
-      row.appendChild(left);
+      row.appendChild(leftWrap);
       row.appendChild(actions);
       listEl.appendChild(row);
     });
   } catch (e) {}
+}
+
+function openDeviceConnectFlow(p) {
+  if (p.configured) {
+    connectDeviceProvider(p.provider);
+    return;
+  }
+  if (p.provider === "garmin") {
+    const gCard = document.getElementById("garmin-connect-card");
+    if (gCard) gCard.scrollIntoView({ behavior: "smooth", block: "center" });
+    const gInput = document.getElementById("garmin-apikey-input") || document.getElementById("garmin-email-input");
+    if (gInput) gInput.focus();
+    return;
+  }
+  _selectedManualProvider = p.provider;
+  const box = document.getElementById("device-manual-connect-box");
+  const titleEl = document.getElementById("device-manual-title");
+  const hintEl = document.getElementById("device-manual-hint");
+  if (titleEl) titleEl.textContent = `Conectar ${p.display_name || p.provider}`;
+  if (hintEl) {
+    hintEl.textContent = `Pega tu token OAuth de ${p.display_name || p.provider} para sincronizar ya, o añade las credenciales de app en Vercel con callback /api/devices/${p.provider}/callback.`;
+  }
+  if (box) box.style.display = "flex";
+}
+
+async function submitManualDeviceToken() {
+  if (!_selectedManualProvider) return;
+  const tokenEl = document.getElementById("device-manual-access-token");
+  const refEl = document.getElementById("device-manual-refresh-token");
+  const labelEl = document.getElementById("device-manual-label");
+  const accessToken = (tokenEl ? tokenEl.value : "").trim();
+  if (!accessToken) {
+    showSuccessBanner("⚠️ Introduce el Access Token del dispositivo.");
+    return;
+  }
+  try {
+    const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(_selectedManualProvider)}/connect-token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        access_token: accessToken,
+        refresh_token: refEl && refEl.value ? refEl.value.trim() : null,
+        account_label: labelEl && labelEl.value ? labelEl.value.trim() : null,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      if (tokenEl) tokenEl.value = "";
+      if (refEl) refEl.value = "";
+      const box = document.getElementById("device-manual-connect-box");
+      if (box) box.style.display = "none";
+      showSuccessBanner(`✅ ${_selectedManualProvider.toUpperCase()} conectado correctamente.`);
+      await loadMultiDeviceProviders();
+      return;
+    }
+    showSuccessBanner(`⚠️ ${data.detail || "No se pudo vincular el token."}`);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error de red vinculando el dispositivo.");
+  }
 }
 
 async function connectDeviceProvider(provider) {
