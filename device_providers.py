@@ -14,6 +14,7 @@ import os
 import secrets
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
+import requests
 
 
 def _get_token_master_key() -> bytes:
@@ -183,11 +184,85 @@ class DeviceProvider(ABC):
 
 
 class _StandardOAuth2Provider(DeviceProvider):
+    def _parse_token_response(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        access_token = data.get("access_token") or (data.get("data") or {}).get("access_token")
+        if not access_token:
+            raise ValueError(f"{self.display_name} no devolvió access_token.")
+        refresh_token = data.get("refresh_token") or (data.get("data") or {}).get("refresh_token")
+        expires_in = data.get("expires_in") or (data.get("data") or {}).get("expires_in")
+        expires_at = data.get("expires_at")
+        exp_iso: Optional[str] = None
+        if expires_at is not None:
+            try:
+                exp_iso = datetime.fromtimestamp(int(expires_at), tz=timezone.utc).isoformat()
+            except Exception:
+                exp_iso = str(expires_at)
+        elif expires_in is not None:
+            try:
+                exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))).isoformat()
+            except Exception:
+                exp_iso = None
+
+        athlete = data.get("athlete") or {}
+        ext_uid = (
+            data.get("x_user_id")
+            or data.get("openId")
+            or (data.get("data") or {}).get("openId")
+            or athlete.get("id")
+            or data.get("user")
+        )
+        label = (
+            athlete.get("username")
+            or f"{athlete.get('firstname', '')} {athlete.get('lastname', '')}".strip()
+            or (str(ext_uid) if ext_uid else None)
+        )
+        return {
+            "access_token": str(access_token),
+            "refresh_token": str(refresh_token) if refresh_token else None,
+            "expires_at": exp_iso,
+            "external_user_id": str(ext_uid) if ext_uid is not None else None,
+            "account_label": label or self.display_name,
+            "scopes": str(data.get("scope") or self.default_scope),
+        }
+
     def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
-        raise NotImplementedError(f"{self.provider_id} token exchange se implementa en Fase 2")
+        cid = self.get_client_id()
+        csec = self.get_client_secret()
+        if not cid or not csec:
+            raise ValueError(f"{self.display_name} OAuth no configurado.")
+        resp = requests.post(
+            self.token_url,
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": redirect_uri,
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"{self.display_name} token exchange error: HTTP {resp.status_code}")
+        return self._parse_token_response(resp.json())
 
     def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
-        raise NotImplementedError(f"{self.provider_id} token refresh se implementa en Fase 2")
+        cid = self.get_client_id()
+        csec = self.get_client_secret()
+        if not cid or not csec:
+            raise ValueError(f"{self.display_name} OAuth no configurado.")
+        resp = requests.post(
+            self.token_url,
+            data={
+                "client_id": cid,
+                "client_secret": csec,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"{self.display_name} token refresh error: HTTP {resp.status_code}")
+        return self._parse_token_response(resp.json())
 
 
 class StravaOAuthProvider(_StandardOAuth2Provider):
@@ -201,6 +276,44 @@ class StravaOAuthProvider(_StandardOAuth2Provider):
     supports_webhooks = True
     env_client_id_var = "STRAVA_CLIENT_ID"
     env_client_secret_var = "STRAVA_CLIENT_SECRET"
+
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        import strava_client
+        params: Dict[str, Any] = {"per_page": min(100, max(1, int(limit))), "page": 1}
+        if since:
+            try:
+                dt = datetime.fromisoformat(since[:10]).replace(tzinfo=timezone.utc)
+                params["after"] = int(dt.timestamp())
+            except Exception:
+                pass
+        resp = requests.get(
+            "https://www.strava.com/api/v3/athlete/activities",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Strava API error: HTTP {resp.status_code}")
+        out: List[Dict[str, Any]] = []
+        for a in resp.json() or []:
+            enc_poly = (a.get("map") or {}).get("summary_polyline") or ""
+            poly = strava_client.decode_polyline(enc_poly) if enc_poly else []
+            out.append({
+                "id": f"strava_{a.get('id')}",
+                "fecha": a.get("start_date_local") or a.get("start_date") or "",
+                "tipo": strava_client._map_strava_sport(a.get("sport_type") or a.get("type") or ""),
+                "nombre": a.get("name") or "Strava Activity",
+                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                "duracion_min": round(float(a.get("moving_time") or a.get("elapsed_time") or 0) / 60.0, 1),
+                "elevacion_m": round(float(a.get("total_elevation_gain") or 0), 1),
+                "fc_media": int(a["average_heartrate"]) if a.get("average_heartrate") else None,
+                "fc_max": int(a["max_heartrate"]) if a.get("max_heartrate") else None,
+                "cadencia_media": int(a["average_cadence"]) if a.get("average_cadence") else None,
+                "potencia_media_w": float(a["average_watts"]) if a.get("average_watts") else None,
+                "polyline": poly,
+                "source": "Strava",
+            })
+        return out
 
 
 class GarminOfficialProvider(_StandardOAuth2Provider):
@@ -228,6 +341,36 @@ class CorosOAuthProvider(_StandardOAuth2Provider):
     env_client_id_var = "COROS_CLIENT_ID"
     env_client_secret_var = "COROS_CLIENT_SECRET"
 
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        end_d = datetime.now(timezone.utc).strftime("%Y%m%d")
+        start_d = (since[:10].replace("-", "") if since else (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y%m%d"))
+        resp = requests.get(
+            "https://open.coros.com/v2/coros/sport/list",
+            params={"token": access_token, "startDate": start_d, "endDate": end_d},
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"COROS API error: HTTP {resp.status_code}")
+        items = (resp.json() or {}).get("data") or []
+        out: List[Dict[str, Any]] = []
+        for a in items[:limit]:
+            sport_raw = str(a.get("mode") or a.get("sportType") or "").lower()
+            tipo = "Ciclismo" if ("bike" in sport_raw or "cycl" in sport_raw) else ("Fuerza" if "strength" in sport_raw else "Carrera")
+            start_ts = a.get("startTime")
+            fecha = datetime.fromtimestamp(int(start_ts), tz=timezone.utc).isoformat() if start_ts else ""
+            out.append({
+                "id": f"coros_{a.get('labelId') or a.get('id')}",
+                "fecha": fecha,
+                "tipo": tipo,
+                "nombre": a.get("name") or f"COROS {tipo}",
+                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                "duracion_min": round(float(a.get("duration") or 0) / 60.0, 1),
+                "elevacion_m": round(float(a.get("ascent") or 0), 1),
+                "fc_media": int(a["avgHr"]) if a.get("avgHr") else None,
+                "source": "COROS",
+            })
+        return out
+
 
 class SuuntoOAuthProvider(_StandardOAuth2Provider):
     provider_id = "suunto"
@@ -240,6 +383,40 @@ class SuuntoOAuthProvider(_StandardOAuth2Provider):
     supports_webhooks = True
     env_client_id_var = "SUUNTO_CLIENT_ID"
     env_client_secret_var = "SUUNTO_CLIENT_SECRET"
+
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        since_ms = 0
+        if since:
+            try:
+                since_ms = int(datetime.fromisoformat(since[:10]).replace(tzinfo=timezone.utc).timestamp() * 1000)
+            except Exception:
+                since_ms = 0
+        resp = requests.get(
+            "https://cloudapi.suunto.com/v2/workouts",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params={"since": since_ms, "limit": min(100, max(1, int(limit)))},
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Suunto API error: HTTP {resp.status_code}")
+        items = (resp.json() or {}).get("payload") or []
+        out: List[Dict[str, Any]] = []
+        for a in items[:limit]:
+            act_id = str(a.get("workoutKey") or a.get("workoutId") or "")
+            st_ms = a.get("startTime")
+            fecha = datetime.fromtimestamp(int(st_ms) / 1000.0, tz=timezone.utc).isoformat() if st_ms else ""
+            out.append({
+                "id": f"suunto_{act_id}",
+                "fecha": fecha,
+                "tipo": "Ciclismo" if str(a.get("activityId")) in ("2", "10", "11") else "Carrera",
+                "nombre": a.get("workoutName") or "Suunto Workout",
+                "distancia_km": round(float(a.get("totalDistance") or 0) / 1000.0, 2),
+                "duracion_min": round(float(a.get("totalTime") or 0) / 60.0, 1),
+                "elevacion_m": round(float(a.get("totalAscent") or 0), 1),
+                "fc_media": int((a.get("hrdata") or {}).get("avg")) if (a.get("hrdata") or {}).get("avg") else None,
+                "source": "Suunto",
+            })
+        return out
 
 
 class PolarOAuthProvider(_StandardOAuth2Provider):
@@ -266,6 +443,36 @@ class WahooOAuthProvider(_StandardOAuth2Provider):
     supports_webhooks = True
     env_client_id_var = "WAHOO_CLIENT_ID"
     env_client_secret_var = "WAHOO_CLIENT_SECRET"
+
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        resp = requests.get(
+            "https://api.wahooligan.com/v1/workouts",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params={"per_page": min(100, max(1, int(limit))), "page": 1},
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Wahoo API error: HTTP {resp.status_code}")
+        items = (resp.json() or {}).get("workouts") or []
+        out: List[Dict[str, Any]] = []
+        for a in items[:limit]:
+            summary = a.get("workout_summary") or {}
+            wt_raw = a.get("workout_type_id")
+            wt_id = str(wt_raw) if wt_raw is not None else ""
+            tipo = "Ciclismo" if wt_id in ("0", "12", "13") else "Carrera"
+            out.append({
+                "id": f"wahoo_{a.get('id')}",
+                "fecha": a.get("starts") or "",
+                "tipo": tipo,
+                "nombre": a.get("name") or f"Wahoo {tipo}",
+                "distancia_km": round(float(summary.get("distance_accum") or 0) / 1000.0, 2),
+                "duracion_min": round(float(summary.get("duration_active_accum") or a.get("minutes") or 0) / 60.0, 1),
+                "elevacion_m": round(float(summary.get("ascent_accum") or 0), 1),
+                "fc_media": int(summary["heart_rate_avg"]) if summary.get("heart_rate_avg") else None,
+                "potencia_media_w": float(summary["power_avg"]) if summary.get("power_avg") else None,
+                "source": "Wahoo",
+            })
+        return out
 
 
 class ProviderRegistry:
@@ -310,3 +517,78 @@ class ProviderRegistry:
 
 
 REGISTRY = ProviderRegistry()
+
+
+def ensure_valid_access_token(user_id: str, provider_id: str) -> str:
+    """Returns a valid decrypted OAuth2 access_token, refreshing and persisting if expired."""
+    import database
+
+    prov = REGISTRY.get(provider_id)
+    if not prov:
+        raise ValueError(f"Proveedor no soportado: {provider_id}")
+    row = database.get_device_connection_oauth(user_id, prov.provider_id)
+    if not row or row.get("status") != "connected":
+        raise ValueError(f"{prov.display_name} no está conectado para {user_id}.")
+
+    access_token = decrypt_oauth_token(row.get("access_token_enc"))
+    if not access_token:
+        raise ValueError(f"Token de acceso ausente o inválido para {prov.display_name}.")
+
+    if token_needs_refresh(row.get("expires_at")):
+        refresh_tok = decrypt_oauth_token(row.get("refresh_token_enc"))
+        if refresh_tok:
+            refreshed = prov.refresh_access_token(refresh_tok)
+            access_token = refreshed["access_token"]
+            database.upsert_device_connection_oauth(
+                user_id,
+                prov.provider_id,
+                status="connected",
+                access_token_enc=encrypt_oauth_token(access_token),
+                refresh_token_enc=encrypt_oauth_token(refreshed.get("refresh_token") or refresh_tok),
+                expires_at=refreshed.get("expires_at"),
+                external_user_id=refreshed.get("external_user_id") or row.get("external_user_id"),
+                scopes=refreshed.get("scopes") or row.get("scopes"),
+            )
+    return access_token
+
+
+def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str] = None, limit: int = 30) -> Dict[str, Any]:
+    """Fetches activities from an OAuth2 provider, persists them for user_id, and updates last_sync_at."""
+    import database
+
+    prov = REGISTRY.get(provider_id)
+    if not prov:
+        raise ValueError(f"Proveedor no soportado: {provider_id}")
+    try:
+        token = ensure_valid_access_token(user_id, prov.provider_id)
+        acts = prov.fetch_activities(token, since=since, limit=limit)
+        for a in acts:
+            a["user_id"] = str(user_id or "aaron").strip() or "aaron"
+        if acts:
+            database.upsert_activities(acts)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        database.upsert_device_connection_oauth(
+            user_id,
+            prov.provider_id,
+            status="connected",
+            last_sync_at=now_iso,
+            last_error=None,
+        )
+        return {
+            "status": "ok",
+            "provider": prov.provider_id,
+            "user_id": user_id,
+            "fetched": len(acts),
+            "last_sync_at": now_iso,
+        }
+    except Exception as exc:
+        try:
+            database.upsert_device_connection_oauth(
+                user_id,
+                prov.provider_id,
+                status="connected",
+                last_error=str(exc)[:240],
+            )
+        except Exception:
+            pass
+        raise

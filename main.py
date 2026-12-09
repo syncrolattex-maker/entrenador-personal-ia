@@ -1,5 +1,5 @@
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import Response, FileResponse, JSONResponse
+from fastapi.responses import Response, FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -3518,10 +3518,9 @@ async def api_list_devices(request: Request):
     return {"status": "ok", "user_id": owner, "devices": providers}
 
 
-@app.get("/api/devices/providers", dependencies=[Depends(require_owner_session)])
-async def api_list_device_providers(request: Request):
+@app.get("/api/devices/providers")
+async def api_list_device_providers(owner: str = Depends(require_owner_session)):
     import device_providers
-    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
     return {
         "status": "ok",
         "user_id": owner,
@@ -3529,14 +3528,18 @@ async def api_list_device_providers(request: Request):
     }
 
 
-@app.get("/api/devices/{provider}/authorize", dependencies=[Depends(require_owner_session)])
-async def api_authorize_device_provider(provider: str, request: Request, redirect_uri: str = ""):
+@app.get("/api/devices/{provider}/authorize")
+async def api_authorize_device_provider(
+    provider: str,
+    request: Request,
+    redirect_uri: str = "",
+    owner: str = Depends(require_owner_session),
+):
     import device_providers
-    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
     prov = device_providers.REGISTRY.get(provider)
     if not prov:
         raise HTTPException(status_code=404, detail="Proveedor no soportado")
-    cb = redirect_uri.strip() or str(request.url_for("api_list_device_providers")).replace("/providers", f"/{prov.provider_id}/callback")
+    cb = redirect_uri.strip() or str(request.url_for("api_oauth_device_callback", provider=prov.provider_id))
     try:
         auth_url = prov.get_authorize_url(user_id=owner, redirect_uri=cb)
     except ValueError as exc:
@@ -3544,11 +3547,74 @@ async def api_authorize_device_provider(provider: str, request: Request, redirec
     return {"status": "ok", "provider": prov.provider_id, "authorize_url": auth_url}
 
 
-@app.delete("/api/devices/{provider}", dependencies=[Depends(require_owner_session)])
-async def api_disconnect_device_provider(provider: str, request: Request):
-    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+@app.delete("/api/devices/{provider}")
+async def api_disconnect_device_provider(provider: str, owner: str = Depends(require_owner_session)):
     changed = database.disconnect_device_connection(owner, provider)
     return {"status": "ok", "provider": provider.lower(), "disconnected": changed}
+
+
+@app.get("/api/devices/{provider}/callback")
+async def api_oauth_device_callback(
+    provider: str,
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+    format: str = "",
+):
+    import device_providers
+
+    if error:
+        raise HTTPException(status_code=400, detail=f"Autorización denegada por {provider}: {error}")
+    parsed_state = device_providers.verify_oauth_state(state)
+    if not parsed_state or parsed_state.get("provider") != provider.strip().lower():
+        raise HTTPException(status_code=400, detail="Parámetro state OAuth inválido o caducado")
+    prov = device_providers.REGISTRY.get(provider)
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveedor no soportado")
+    if not code:
+        raise HTTPException(status_code=400, detail="Código OAuth ausente")
+
+    owner = parsed_state["user_id"]
+    cb = str(request.url_for("api_oauth_device_callback", provider=prov.provider_id))
+    try:
+        tok = prov.exchange_code(code, cb)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    database.upsert_device_connection_oauth(
+        owner,
+        prov.provider_id,
+        status="connected",
+        auth_type="oauth2",
+        account_label=tok.get("account_label"),
+        access_token_enc=device_providers.encrypt_oauth_token(tok.get("access_token")),
+        refresh_token_enc=device_providers.encrypt_oauth_token(tok.get("refresh_token")),
+        expires_at=tok.get("expires_at"),
+        external_user_id=tok.get("external_user_id"),
+        scopes=tok.get("scopes"),
+        last_error=None,
+    )
+    if format.lower() == "json":
+        return {"status": "ok", "provider": prov.provider_id, "user_id": owner, "connected": True}
+    return RedirectResponse(url=f"/perfil?connected={prov.provider_id}", status_code=302)
+
+
+@app.post("/api/devices/{provider}/sync")
+async def api_sync_device_provider(
+    provider: str,
+    since: Optional[str] = None,
+    limit: int = 30,
+    owner: str = Depends(require_owner_session),
+):
+    import device_providers
+
+    try:
+        return device_providers.sync_provider_activities(owner, provider, since=since, limit=min(100, max(1, limit)))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Error sincronizando {provider}: {exc}")
 
 
 class AthleteProfileUpdatePayload(BaseModel):
