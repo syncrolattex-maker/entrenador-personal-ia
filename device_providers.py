@@ -107,6 +107,22 @@ def verify_oauth_state(state_token: str, max_age_sec: int = 900) -> Optional[Dic
         return None
 
 
+def derive_oauth_pkce_verifier(state_token: str) -> str:
+    """Derives a deterministic RFC 7636 PKCE code_verifier bound to signed OAuth state."""
+    sig_bytes = hmac.new(
+        _get_token_master_key(),
+        f"pkce:{state_token}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii")
+
+
+def compute_pkce_s256_challenge(code_verifier: str) -> str:
+    """Computes RFC 7636 S256 code_challenge from code_verifier."""
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
 def token_needs_refresh(expires_at_iso: Optional[str], margin_sec: int = 300) -> bool:
     if not expires_at_iso:
         return False
@@ -199,7 +215,7 @@ class DeviceProvider(ABC):
         return f"{self.auth_url}?{urlencode(params)}"
 
     @abstractmethod
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+    def exchange_code(self, code: str, redirect_uri: str, state: Optional[str] = None) -> Dict[str, Any]:
         ...
 
     @abstractmethod
@@ -280,7 +296,7 @@ class _StandardOAuth2Provider(DeviceProvider):
             "scopes": str(data.get("scope") or self.default_scope),
         }
 
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+    def exchange_code(self, code: str, redirect_uri: str, state: Optional[str] = None) -> Dict[str, Any]:
         cid = self.get_client_id()
         csec = self.get_client_secret()
         if not cid or not csec:
@@ -444,6 +460,123 @@ class GarminOfficialProvider(_StandardOAuth2Provider):
 
     def availability(self) -> str:
         return "ready"
+
+    def get_authorize_url(self, user_id: str, redirect_uri: str, state: Optional[str] = None) -> str:
+        cid = self.get_client_id()
+        if not cid:
+            raise ValueError(f"{self.display_name} OAuth no configurado ({self.env_client_id_var}).")
+        st = state or create_oauth_state(user_id, self.provider_id)
+        verifier = derive_oauth_pkce_verifier(st)
+        challenge = compute_pkce_s256_challenge(verifier)
+        params = {
+            "client_id": cid,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": st,
+        }
+        return f"{self.auth_url}?{urlencode(params)}"
+
+    def exchange_code(self, code: str, redirect_uri: str, state: Optional[str] = None) -> Dict[str, Any]:
+        cid = self.get_client_id()
+        csec = self.get_client_secret()
+        if not cid or not csec:
+            raise ValueError(f"{self.display_name} OAuth no configurado ({self.env_client_id_var}).")
+        payload = {
+            "grant_type": "authorization_code",
+            "client_id": cid,
+            "client_secret": csec,
+            "code": code,
+            "redirect_uri": redirect_uri,
+        }
+        if state:
+            payload["code_verifier"] = derive_oauth_pkce_verifier(state)
+        resp = requests.post(self.token_url, data=payload, timeout=15)
+        if not resp.ok:
+            raise RuntimeError(f"{self.display_name} token exchange error: HTTP {resp.status_code}")
+        return self._parse_token_response(resp.json())
+
+    def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
+        headers = {"Authorization": f"Bearer {access_token}"}
+        try:
+            id_resp = requests.get("https://apis.garmin.com/wellness-api/rest/user/id", headers=headers, timeout=10)
+            if id_resp.ok:
+                uid = (id_resp.json() or {}).get("userId")
+                if uid:
+                    token_data["external_user_id"] = str(uid)
+                    if not token_data.get("account_label") or token_data.get("account_label") == self.display_name:
+                        token_data["account_label"] = f"Garmin ({str(uid)[:8]})"
+        except Exception:
+            pass
+        try:
+            perm_resp = requests.get("https://apis.garmin.com/wellness-api/rest/user/permissions", headers=headers, timeout=10)
+            if perm_resp.ok:
+                perms = perm_resp.json()
+                if isinstance(perms, list) and perms:
+                    token_data["scopes"] = " ".join(str(p) for p in perms if p)
+        except Exception:
+            pass
+        return token_data
+
+    def revoke_token(self, access_token: str, external_user_id: Optional[str] = None) -> bool:
+        try:
+            resp = requests.delete(
+                "https://apis.garmin.com/wellness-api/rest/user/registration",
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=10,
+            )
+            return resp.status_code in (200, 204)
+        except Exception:
+            return False
+
+    def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
+        end_ts = int(datetime.now(timezone.utc).timestamp())
+        start_ts = end_ts - 86400
+        if since:
+            try:
+                parsed = datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                cand = int(parsed.timestamp())
+                # Garmin Health/Wellness pull endpoints limit query ranges to <= 24h
+                start_ts = max(end_ts - 86400, min(cand, end_ts - 60))
+            except Exception:
+                pass
+        resp = requests.get(
+            "https://apis.garmin.com/wellness-api/rest/activities",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params={"uploadStartTimeInSeconds": start_ts, "uploadEndTimeInSeconds": end_ts},
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Garmin Wellness API error: HTTP {resp.status_code}")
+        raw_items = resp.json() if resp.content else []
+        if not isinstance(raw_items, list):
+            raw_items = []
+        out: List[Dict[str, Any]] = []
+        for a in raw_items[:limit]:
+            aid = a.get("activityId") or a.get("summaryId")
+            st_sec = a.get("startTimeInSeconds")
+            fecha_iso = (
+                datetime.fromtimestamp(int(st_sec), tz=timezone.utc).isoformat()
+                if st_sec is not None
+                else ""
+            )
+            act_type = str(a.get("activityType") or "RUNNING").upper()
+            tipo = "Ciclismo" if any(k in act_type for k in ("CYCL", "BIK")) else "Carrera"
+            out.append({
+                "id": f"garmin_{aid}",
+                "fecha": fecha_iso,
+                "tipo": tipo,
+                "nombre": a.get("activityName") or f"Garmin {tipo}",
+                "distancia_km": round(float(a.get("distanceInMeters") or 0) / 1000.0, 2),
+                "duracion_min": round(float(a.get("durationInSeconds") or 0) / 60.0, 1),
+                "elevacion_m": round(float(a.get("totalElevationGainInMeters") or 0), 1),
+                "fc_media": int(a["averageHeartRateInBeatsPerMinute"]) if a.get("averageHeartRateInBeatsPerMinute") else None,
+                "source": "Garmin Connect",
+            })
+        return out
 
     def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         items = payload.get("activities") or payload.get("activityDetails") or []
@@ -632,7 +765,7 @@ class PolarOAuthProvider(_StandardOAuth2Provider):
         raw = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
         return f"Basic {raw}"
 
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+    def exchange_code(self, code: str, redirect_uri: str, state: Optional[str] = None) -> Dict[str, Any]:
         resp = requests.post(
             self.token_url,
             headers={
@@ -938,7 +1071,7 @@ class AppleHealthCatalogProvider(DeviceProvider):
     def availability(self) -> str:
         return "future"
 
-    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+    def exchange_code(self, code: str, redirect_uri: str, state: Optional[str] = None) -> Dict[str, Any]:
         raise ValueError("Apple Health estará disponible próximamente mediante app iOS y HealthKit.")
 
     def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:

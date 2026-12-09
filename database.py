@@ -1788,20 +1788,25 @@ def get_device_connection_oauth(user_id: str, provider: str) -> Optional[Dict[st
         conn.close()
 
 
-def find_user_by_external_provider_id(provider: str, external_user_id: str) -> Optional[str]:
+def find_user_by_external_provider_id(
+    provider: str,
+    external_user_id: str,
+    include_inactive: bool = False,
+) -> Optional[str]:
     """Resolves AaronFit user_id from a provider's external athlete/user ID."""
     init_db()
     prov = str(provider or "").strip().lower()
     ext_id = str(external_user_id or "").strip()
     if not prov or not ext_id:
         return None
+    status_clause = "status != 'disconnected'" if include_inactive else "status = 'connected'"
     conn = _get_conn()
     try:
         cur = conn.cursor()
         p = _ph(conn)
         cur.execute(
             f"""SELECT user_id FROM device_connections
-                WHERE provider = {p} AND external_user_id = {p} AND status = 'connected'
+                WHERE provider = {p} AND external_user_id = {p} AND {status_clause}
                 ORDER BY updated_at DESC LIMIT 1""",
             (prov, ext_id),
         )

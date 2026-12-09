@@ -526,8 +526,10 @@ def is_garmin_readonly() -> bool:
 
 
 def has_garmin_write_session(user_id: Optional[str] = None) -> bool:
-    """True when OAuth tokens (or env credentials for legacy single-user) exist for uploading workouts."""
+    """True when Official OAuth2, session tokens, or env credentials exist for uploading workouts."""
     uid = _resolve_garmin_user(user_id)
+    if _get_official_oauth2_token(user_id=uid):
+        return True
     if _restore_tokens_from_db(user_id=uid):
         return True
     if uid == "aaron":
@@ -1993,7 +1995,32 @@ def _is_timeout_or_ambiguous_error(exc: Exception) -> bool:
     )
 
 
-def _get_active_write_adapter() -> Optional[Dict[str, Any]]:
+GARMIN_OFFICIAL_API_BASE = "https://apis.garmin.com"
+
+
+def _get_official_oauth2_token(user_id: Optional[str] = None) -> Optional[str]:
+    """Returns a valid decrypted Garmin Official OAuth2 Bearer access token if connected."""
+    uid = _resolve_garmin_user(user_id)
+    try:
+        import database
+        import device_providers
+        row = database.get_device_connection_oauth(uid, "garmin")
+        if not row or str(row.get("auth_type") or "").lower() != "oauth2":
+            return None
+        if str(row.get("status") or "").lower() in ("disconnected", "revoked", "pending_authorization"):
+            return None
+        tok = device_providers.ensure_valid_access_token(uid, "garmin")
+        return str(tok) if tok else None
+    except Exception as e:
+        print(f"[Garmin] Official OAuth2 token check warning: {e}")
+        return None
+
+
+def _get_active_write_adapter(user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    uid = _resolve_garmin_user(user_id)
+    oauth2_tok = _get_official_oauth2_token(user_id=uid)
+    if oauth2_tok:
+        return {"kind": "official_oauth2", "token": oauth2_tok, "client": None, "user_id": uid}
     g_client = _get_garth_client()
     if g_client:
         return {"kind": "garth", "client": g_client}
@@ -2003,9 +2030,66 @@ def _get_active_write_adapter() -> Optional[Dict[str, Any]]:
     return None
 
 
+def _official_oauth2_request(
+    adapter: Dict[str, Any],
+    path: str,
+    method: str = "GET",
+    json_body: Optional[dict] = None,
+    params: Optional[dict] = None,
+) -> Any:
+    import requests as _req
+
+    m = str(method or "GET").strip().upper()
+    url_path = path
+    body = json_body
+    qparams = params
+
+    if path == "/workout-service/workout" and m == "POST":
+        url_path = "/training-api/workout/v2/workout"
+    elif path.startswith("/workout-service/workout/"):
+        wid = path.rsplit("/", 1)[-1]
+        url_path = f"/training-api/workout/v2/workout/{wid}"
+    elif path == "/workout-service/workouts" and m == "GET":
+        url_path = "/training-api/workout/v2/workouts"
+    elif path.startswith("/workout-service/schedule/") and m == "POST":
+        wid = path.rsplit("/", 1)[-1]
+        url_path = "/training-api/schedule/"
+        wid_val: Any = int(wid) if str(wid).isdigit() else str(wid)
+        body = {"workoutId": wid_val, "date": str((json_body or {}).get("date") or "")[:10]}
+    elif not path.startswith("/training-api/") and not path.startswith("/wellness-api/"):
+        url_path = f"/training-api{path}" if path.startswith("/") else f"/training-api/{path}"
+
+    full_url = f"{GARMIN_OFFICIAL_API_BASE}{url_path}"
+    token = adapter.get("token") or _get_official_oauth2_token(user_id=adapter.get("user_id"))
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+
+    resp = _req.request(
+        m,
+        full_url,
+        headers=headers,
+        json=body,
+        params=qparams,
+        timeout=GARMIN_HTTP_TIMEOUT_SEC,
+    )
+    if resp.status_code == 404 and url_path == "/training-api/workout/v2/workouts" and m == "GET":
+        return []
+    if not resp.ok:
+        raise RuntimeError(f"Garmin Training API error: HTTP {resp.status_code}")
+    if not resp.content:
+        return {}
+    return resp.json()
+
+
 def _api_call(adapter: Dict[str, Any], path: str, method: str = "GET", json_body: Optional[dict] = None, params: Optional[dict] = None) -> Any:
     if is_garmin_readonly() and str(method or "GET").strip().upper() in ("POST", "PUT", "PATCH", "DELETE"):
         raise RuntimeError("Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.")
+    if adapter.get("kind") == "official_oauth2":
+        return _official_oauth2_request(adapter, path, method=method, json_body=json_body, params=params)
     client = adapter["client"]
     if adapter["kind"] == "garth":
         kwargs: Dict[str, Any] = {"method": method}
@@ -2124,6 +2208,34 @@ def get_garmin_scheduled_workouts(
     d1 = datetime.strptime(str(end_date)[:10], "%Y-%m-%d").date()
     if d1 < d0:
         d0, d1 = d1, d0
+
+    if adapter.get("kind") == "official_oauth2":
+        try:
+            raw = _api_call(
+                adapter,
+                "/training-api/schedule/",
+                method="GET",
+                params={"startDate": d0.isoformat(), "endDate": d1.isoformat()},
+            )
+        except Exception as e:
+            if "HTTP 404" in str(e):
+                return []
+            raise
+        items = raw.get("workoutSchedules", raw) if isinstance(raw, dict) else raw
+        out: List[Dict[str, Any]] = []
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                wid = it.get("workoutId")
+                dt_str = str(it.get("date") or it.get("calendarDate") or "")[:10]
+                if wid and dt_str and d0.isoformat() <= dt_str <= d1.isoformat():
+                    out.append({
+                        "workout_id": str(wid),
+                        "schedule_id": str(it.get("scheduleId") or it.get("id") or "") or None,
+                        "date": dt_str,
+                    })
+        return out
 
     client = adapter.get("client")
     if adapter.get("kind") == "garminconnect" and hasattr(client, "get_scheduled_workouts"):
@@ -2790,7 +2902,7 @@ def _sync_workout_locked(
                 json_body={"date": sched_date},
             )
             if isinstance(sched_resp, dict):
-                schedule_id = str(sched_resp.get("workoutScheduleId") or sched_resp.get("id") or "") or schedule_id
+                schedule_id = str(sched_resp.get("workoutScheduleId") or sched_resp.get("scheduleId") or sched_resp.get("id") or "") or schedule_id
             schedule_status = "scheduled"
             if calendar_cache is not None:
                 calendar_cache.append({"workout_id": workout_id, "schedule_id": schedule_id, "date": sched_date})

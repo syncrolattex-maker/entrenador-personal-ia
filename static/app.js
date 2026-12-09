@@ -5026,10 +5026,21 @@ async function loadMultiDeviceProviders() {
         syncBtn.style.fontSize = "0.74rem";
         syncBtn.style.padding = "5px 9px";
         syncBtn.textContent = p.cooldown_remaining_sec > 0 ? "Enfriamiento" : "Sincronizar";
-        syncBtn.onclick = () => p.provider === "garmin" && !p.configured ? syncGarminNow() : syncDeviceProvider(p.provider, syncBtn);
+        syncBtn.onclick = () => p.provider === "garmin" && p.auth_type !== "oauth2" ? syncGarminNow() : syncDeviceProvider(p.provider, syncBtn);
         actions.appendChild(syncBtn);
 
-        if (p.provider !== "garmin" || p.configured) {
+        if (p.provider === "garmin" && p.configured && p.auth_type !== "oauth2") {
+          const upgradeBtn = document.createElement("button");
+          upgradeBtn.type = "button";
+          upgradeBtn.className = "strava-chip-btn";
+          upgradeBtn.style.fontSize = "0.74rem";
+          upgradeBtn.style.padding = "5px 9px";
+          upgradeBtn.textContent = "Activar OAuth Oficial";
+          upgradeBtn.onclick = () => openDeviceConnectFlow(p, upgradeBtn);
+          actions.appendChild(upgradeBtn);
+        }
+
+        if (p.provider !== "garmin" || p.configured || p.auth_type === "oauth2") {
           const discBtn = document.createElement("button");
           discBtn.type = "button";
           discBtn.className = "strava-chip-btn";

@@ -3651,7 +3651,7 @@ async def api_oauth_device_callback(
     owner = parsed_state["user_id"]
     cb = str(request.url_for("api_oauth_device_callback", provider=prov.provider_id))
     try:
-        tok = prov.exchange_code(code, cb)
+        tok = prov.exchange_code(code, cb, state=state)
         tok = prov.on_connected(owner, tok["access_token"], tok)
     except Exception as exc:
         safe_exc = device_providers._sanitize_provider_error(str(exc)) or "Error intercambiando código OAuth"
@@ -3710,6 +3710,93 @@ async def api_strava_webhook_verify(request: Request):
     if mode != "subscribe" or not expected or not hmac.compare_digest(token, expected):
         raise HTTPException(status_code=403, detail="Verificación webhook Strava inválida")
     return {"hub.challenge": challenge}
+
+
+@app.post("/api/webhooks/garmin/deregistration")
+async def api_garmin_deregistration_webhook(request: Request):
+    secret_cfg = os.getenv("AARONFIT_WEBHOOK_SECRET", "").strip()
+    if secret_cfg:
+        hdr = request.headers.get("X-Webhook-Secret", "")
+        if not hmac.compare_digest(hdr, secret_cfg):
+            raise HTTPException(status_code=403, detail="Webhook secret inválido")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    items = payload.get("deregistrations") if isinstance(payload, dict) else []
+    if not isinstance(items, list):
+        items = []
+    processed = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ext_uid = item.get("userId")
+        if not ext_uid:
+            continue
+        local_uid = database.find_user_by_external_provider_id("garmin", str(ext_uid), include_inactive=True)
+        if local_uid:
+            database.disconnect_device_connection(local_uid, "garmin")
+            processed += 1
+    return {"status": "ok", "event": "deregistration", "processed": processed}
+
+
+@app.post("/api/webhooks/garmin/permissions")
+async def api_garmin_permissions_webhook(request: Request):
+    secret_cfg = os.getenv("AARONFIT_WEBHOOK_SECRET", "").strip()
+    if secret_cfg:
+        hdr = request.headers.get("X-Webhook-Secret", "")
+        if not hmac.compare_digest(hdr, secret_cfg):
+            raise HTTPException(status_code=403, detail="Webhook secret inválido")
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    items = []
+    if isinstance(payload, dict):
+        items = payload.get("userPermissionsChange") or payload.get("permissionsChanges") or []
+    if not isinstance(items, list):
+        items = []
+    processed = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ext_uid = item.get("userId")
+        if not ext_uid:
+            continue
+        local_uid = database.find_user_by_external_provider_id("garmin", str(ext_uid), include_inactive=True)
+        if not local_uid:
+            continue
+        existing = database.get_device_connection_oauth(local_uid, "garmin") or {}
+        try:
+            meta = json.loads(existing.get("metadata_json") or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        perms = item.get("permissions") or []
+        perm_str = " ".join(str(p) for p in perms if p) if isinstance(perms, list) else str(perms or "")
+        if not perm_str.strip():
+            database.upsert_device_connection_oauth(
+                local_uid,
+                "garmin",
+                status="revoked",
+                auth_type=str(existing.get("auth_type") or "oauth2"),
+                scopes="",
+                last_error="Permisos revocados en Garmin Connect",
+                metadata=meta,
+            )
+        else:
+            database.upsert_device_connection_oauth(
+                local_uid,
+                "garmin",
+                status="connected",
+                auth_type=str(existing.get("auth_type") or "oauth2"),
+                scopes=perm_str,
+                last_error=None,
+                metadata=meta,
+            )
+        processed += 1
+    return {"status": "ok", "event": "permissions", "processed": processed}
 
 
 @app.post("/api/webhooks/{provider}")
@@ -5471,6 +5558,12 @@ async def api_dashboard_summary(refresh: bool = False, owner: str = Depends(requ
 
 # Create static folder if it doesn't exist
 os.makedirs("static", exist_ok=True)
+
+
+@app.get("/privacy")
+@app.get("/privacidad")
+async def serve_privacy_policy():
+    return FileResponse(os.path.join("static", "privacy.html"))
 
 
 @app.get("/inicio")
