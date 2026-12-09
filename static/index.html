@@ -1433,43 +1433,66 @@
             </div>
           </div>
 
-          <!-- Garmin Connect Direct Integration Card -->
-          <div class="glass-card" id="garmin-connect-card">
-            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
-              <h3 class="headline-sm" style="margin:0;">Sincronización Garmin Connect</h3>
-              <span id="garmin-status-badge" class="label-caps" style="padding:4px 10px; border-radius:999px; background:var(--surface-dim); border:1px solid var(--border-glass); color:var(--text-secondary);">Desconectado</span>
-            </div>
-
-            <div id="garmin-connected-panel" style="display:none; flex-direction:column; gap:10px; margin-bottom:10px;">
-              <p id="garmin-summary-text" class="body-sm-muted">Lectura Garmin Connect activa. Tus sesiones y métricas se analizan automáticamente.</p>
-              <button type="button" class="btn btn-ghost" style="border:1px solid var(--secondary); color: var(--secondary);" onclick="syncGarminNow()">
-                Sincronizar Garmin Ahora
-              </button>
-            </div>
-
-            <div id="garmin-login-form" style="display:flex; flex-direction:column; gap:10px; padding-top:8px; border-top:1px solid var(--border-glass);">
-              <span id="garmin-write-status" class="label-caps" style="color: var(--primary-text); font-size:0.75rem;">CONEXIÓN GARMIN CONNECT (CLAVE PERSONAL O CUENTA)</span>
-              <input type="text" id="garmin-apikey-input" class="strava-input" placeholder="Clave Personal Garmin (GCDC_...)">
-              <button type="button" class="btn btn-ghost" onclick="saveGarminPersonalKey()">
-                Guardar Clave GCDC_ (Lectura Garmin)
-              </button>
-              <input type="email" id="garmin-email-input" class="strava-input" placeholder="Email de Garmin Connect (para enviar al reloj)">
-              <input type="password" id="garmin-password-input" class="strava-input" placeholder="Contraseña de Garmin Connect">
-              <div id="garmin-mfa-box" style="display:none; flex-direction:column; gap:8px;">
-                <input type="text" id="garmin-mfa-input" class="strava-input" placeholder="Código 2FA / MFA de Garmin">
-                <button type="button" class="btn btn-primary" onclick="submitGarminMfa()">Verificar Código 2FA</button>
+          <!-- Centro Común: Conexiones deportivas -->
+          <div class="glass-card" id="sports-connections-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+              <div>
+                <span class="label-caps" style="color:var(--accent-orange);">ECOSISTEMA MULTI-DISPOSITIVO</span>
+                <h3 class="headline-sm" style="margin:2px 0 0 0;">Conexiones deportivas</h3>
               </div>
-              <button type="button" id="btn-garmin-login" class="btn btn-primary" onclick="connectGarminAccount()">
-                Activar Envío al Reloj Garmin
-              </button>
-              <details style="margin-top:4px; font-size:0.78rem; color:var(--text-secondary);">
-                <summary style="cursor:pointer; font-weight:600;">¿Error 401 desde Vercel? Importar token OAuth local</summary>
-                <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
-                  <code style="font-size:0.7rem; background:var(--surface-dim); padding:6px 8px; border-radius:8px; word-break:break-all;">python -c "import garth; garth.login('EMAIL','PASS'); print(garth.client.dumps())"</code>
-                  <textarea id="garmin-token-import-input" class="strava-input" rows="2" placeholder="Pega aquí la salida de garth.client.dumps()..."></textarea>
-                  <button type="button" class="btn btn-ghost" onclick="importGarminTokens()">Importar Token OAuth</button>
+              <button type="button" class="strava-chip-btn" onclick="loadMultiDeviceProviders()" style="font-size:0.74rem; padding:5px 10px;">Actualizar</button>
+            </div>
+            <p class="body-sm-muted" style="font-size:0.82rem; margin:0 0 12px 0;">Gestiona tus plataformas deportivas desde un único centro. Garmin Connect es tu fuente principal; las integraciones OAuth se habilitan según disponibilidad y autorización.</p>
+
+            <div id="multi-device-providers-list" style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;"></div>
+
+            <!-- Panel Garmin Connect integrado dentro de Conexiones deportivas -->
+            <div id="garmin-connect-card" style="padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-direction:column; gap:10px;">
+              <div style="display:flex; align-items:center; justify-content:space-between;">
+                <span class="label-caps" style="color:var(--text-secondary);">GARMIN CONNECT (FUENTE PRINCIPAL)</span>
+                <span id="garmin-status-badge" class="label-caps" style="padding:4px 10px; border-radius:999px; background:var(--surface-dim); border:1px solid var(--border-glass); color:var(--text-secondary);">Desconectado</span>
+              </div>
+
+              <div id="garmin-connected-panel" style="display:none; flex-direction:column; gap:10px;">
+                <p id="garmin-summary-text" class="body-sm-muted">Lectura Garmin Connect activa. Tus sesiones y métricas se analizan automáticamente.</p>
+                <button type="button" class="btn btn-ghost" style="border:1px solid var(--secondary); color: var(--secondary);" onclick="syncGarminNow()">
+                  Sincronizar Garmin Ahora
+                </button>
+              </div>
+
+              <div id="garmin-login-form" style="display:flex; flex-direction:column; gap:10px;">
+                <span id="garmin-write-status" class="label-caps" style="color: var(--primary-text); font-size:0.75rem;">CONEXIÓN GARMIN CONNECT (CLAVE PERSONAL O CUENTA)</span>
+                <input type="text" id="garmin-apikey-input" class="strava-input" placeholder="Clave Personal Garmin (GCDC_...)">
+                <button type="button" class="btn btn-ghost" onclick="saveGarminPersonalKey()">
+                  Guardar Clave GCDC_ (Lectura Garmin)
+                </button>
+                <input type="email" id="garmin-email-input" class="strava-input" placeholder="Email de Garmin Connect (para enviar al reloj)">
+                <input type="password" id="garmin-password-input" class="strava-input" placeholder="Contraseña de Garmin Connect">
+                <div id="garmin-mfa-box" style="display:none; flex-direction:column; gap:8px;">
+                  <input type="text" id="garmin-mfa-input" class="strava-input" placeholder="Código 2FA / MFA de Garmin">
+                  <button type="button" class="btn btn-primary" onclick="submitGarminMfa()">Verificar Código 2FA</button>
                 </div>
-              </details>
+                <button type="button" id="btn-garmin-login" class="btn btn-primary" onclick="connectGarminAccount()">
+                  Activar Envío al Reloj Garmin
+                </button>
+                <details style="margin-top:4px; font-size:0.78rem; color:var(--text-secondary);">
+                  <summary style="cursor:pointer; font-weight:600;">¿Error 401 desde Vercel? Importar token OAuth local</summary>
+                  <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+                    <code style="font-size:0.7rem; background:var(--surface-dim); padding:6px 8px; border-radius:8px; word-break:break-all;">python -c "import garth; garth.login('EMAIL','PASS'); print(garth.client.dumps())"</code>
+                    <textarea id="garmin-token-import-input" class="strava-input" rows="2" placeholder="Pega aquí la salida de garth.client.dumps()..."></textarea>
+                    <button type="button" class="btn btn-ghost" onclick="importGarminTokens()">Importar Token OAuth</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <!-- Importación manual FIT / TCX / GPX -->
+            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+              <div>
+                <div style="font-size:0.84rem; font-weight:600;">Importación manual (.fit / .tcx / .gpx)</div>
+                <span class="body-xs">Sube archivos exportados desde cualquier reloj</span>
+              </div>
+              <input type="file" id="profile-import-file-input" accept=".fit,.tcx,.gpx" onchange="importActivityFileFromProfile(this)" style="font-size:0.78rem; max-width:240px;">
             </div>
           </div>
 
@@ -1515,23 +1538,6 @@
             <div style="display:flex; gap:8px; align-items:center;">
               <input type="text" id="profile-threshold-pace-input" class="strava-input tabular-num" value="4:45" placeholder="Ej: 4:45" style="max-width:140px;">
               <button type="button" class="btn btn-primary" style="padding:9px 16px; font-size:0.85rem;" onclick="saveThresholdPace()">Guardar Umbral</button>
-            </div>
-          </div>
-
-          <!-- Conectividad Multi-Dispositivo OAuth2 & Importador Universal -->
-          <div class="glass-card" id="multi-device-providers-card">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-              <div>
-                <span class="label-caps" style="color:var(--accent-orange);">ECOSISTEMA MULTI-DISPOSITIVO</span>
-                <h3 class="headline-sm" style="margin:2px 0 0 0;">Conexiones y Relojes Compatibles</h3>
-              </div>
-              <button type="button" class="strava-chip-btn" onclick="loadMultiDeviceProviders()" style="font-size:0.74rem; padding:5px 10px;">Actualizar</button>
-            </div>
-            <p class="body-sm-muted" style="font-size:0.82rem; margin:6px 0 12px 0;">Conecta tu reloj o plataforma deportiva en un clic con autorización oficial OAuth2, o importa archivos <code>.fit</code>, <code>.tcx</code> o <code>.gpx</code>.</p>
-            <div id="multi-device-providers-list" style="display:flex; flex-direction:column; gap:8px;"></div>
-            <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
-              <span class="body-xs">Importar archivo (.fit / .tcx / .gpx)</span>
-              <input type="file" id="profile-import-file-input" accept=".fit,.tcx,.gpx" onchange="importActivityFileFromProfile(this)" style="font-size:0.78rem; max-width:240px;">
             </div>
           </div>
         </div>
@@ -2385,6 +2391,6 @@
   <!-- App Logic script -->
   <script src="/shadcn-charts.js?v=139"></script>
   <script src="/chart-animations.js?v=139"></script>
-  <script src="/app.js?v=139"></script>
+  <script src="/app.js?v=140"></script>
 </body>
 </html>

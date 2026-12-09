@@ -4875,7 +4875,25 @@ function _getProviderLogoSvg(providerId) {
   if (pid === "wahoo") {
     return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#0072CE"/><path d="M6.5 9.5L10.2 19L14 11.5L17.8 19L21.5 9.5" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   }
+  if (pid === "intervals_icu" || pid === "intervals") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#1E293B"/><path d="M6 19L11 11L15 15L22 8" fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+  if (pid === "apple_health") {
+    return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#FFFFFF" stroke="#ECECEA"/><path d="M14 20.5C14 20.5 8.5 16.9 8.5 12.6C8.5 10.6 10.1 9 12 9C13.1 9 14 9.6 14 9.6C14 9.6 14.9 9 16 9C17.9 9 19.5 10.6 19.5 12.6C19.5 16.9 14 20.5 14 20.5Z" fill="#FF2D55"/></svg>`;
+  }
   return `<svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#374151"/><circle cx="14" cy="14" r="5" fill="#FFFFFF"/></svg>`;
+}
+
+function _formatProviderState(p) {
+  const st = String((p && p.status) || (p && p.connected ? "connected" : "disconnected")).toLowerCase();
+  if (st === "connected") return { label: "Conectado", bg: "rgba(21, 128, 61, 0.12)", color: "#15803D" };
+  if (st === "syncing") return { label: "Sincronizando", bg: "rgba(0, 102, 179, 0.12)", color: "#0066B3" };
+  if (st === "connecting") return { label: "Conectando", bg: "rgba(0, 102, 179, 0.12)", color: "#0066B3" };
+  if (st === "pending_authorization") return { label: "Pendiente de autorización", bg: "rgba(180, 83, 9, 0.12)", color: "#B45309" };
+  if (st === "error") return { label: "Error", bg: "rgba(186, 26, 26, 0.12)", color: "#BA1A1A" };
+  if (st === "revoked") return { label: "Autorización revocada", bg: "rgba(186, 26, 26, 0.12)", color: "#BA1A1A" };
+  if (st === "future") return { label: "Próximamente", bg: "var(--surface-dim, #F5F5F4)", color: "var(--text-secondary)" };
+  return { label: "No conectado", bg: "var(--surface-dim, #F5F5F4)", color: "var(--text-secondary)" };
 }
 
 async function loadMultiDeviceProviders() {
@@ -4893,28 +4911,72 @@ async function loadMultiDeviceProviders() {
       row.style.flexDirection = "row";
       row.style.justifyContent = "space-between";
       row.style.alignItems = "center";
+      row.style.gap = "10px";
+      row.style.flexWrap = "wrap";
 
       const leftWrap = document.createElement("div");
       leftWrap.style.display = "flex";
       leftWrap.style.alignItems = "center";
       leftWrap.style.gap = "10px";
+      leftWrap.style.minWidth = "0";
+      leftWrap.style.flex = "1 1 220px";
 
       const logoWrap = document.createElement("div");
       logoWrap.style.flexShrink = "0";
       logoWrap.innerHTML = _getProviderLogoSvg(p.provider);
 
       const left = document.createElement("div");
+      left.style.minWidth = "0";
+
+      const titleRow = document.createElement("div");
+      titleRow.style.display = "flex";
+      titleRow.style.alignItems = "center";
+      titleRow.style.gap = "6px";
+      titleRow.style.flexWrap = "wrap";
+
       const title = document.createElement("strong");
       title.style.fontSize = "0.9rem";
       title.textContent = p.display_name || p.provider;
+
+      const stateInfo = _formatProviderState(p);
+      const stateBadge = document.createElement("span");
+      stateBadge.className = "label-caps";
+      stateBadge.style.fontSize = "0.66rem";
+      stateBadge.style.padding = "2px 8px";
+      stateBadge.style.borderRadius = "999px";
+      stateBadge.style.background = stateInfo.bg;
+      stateBadge.style.color = stateInfo.color;
+      stateBadge.textContent = stateInfo.label;
+
+      titleRow.appendChild(title);
+      titleRow.appendChild(stateBadge);
+
+      const caps = [
+        p.supports_read ? "Lectura" : null,
+        p.supports_write ? "Envío" : null,
+        p.supports_webhooks ? "Webhooks" : null,
+        p.supports_wellness ? "Bienestar" : null,
+      ].filter(Boolean).join(" · ");
+
+      const metaParts = [caps];
+      if (p.last_sync_at) metaParts.push(`Último sync ${String(p.last_sync_at).slice(0, 10)}`);
+      if (p.connected && p.scopes) metaParts.push(`Permisos: ${p.scopes}`);
+
       const sub = document.createElement("div");
       sub.className = "body-xs tabular-num";
-      const caps = [p.supports_read ? "Lectura" : null, p.supports_write ? "Envío" : null, p.supports_webhooks ? "Webhooks" : null].filter(Boolean).join(" · ");
-      sub.textContent = p.connected
-        ? `Conectado${p.last_sync_at ? " · Último sync " + String(p.last_sync_at).slice(0, 10) : ""}`
-        : `${caps}`;
-      left.appendChild(title);
+      sub.textContent = metaParts.filter(Boolean).join(" · ");
+
+      left.appendChild(titleRow);
       left.appendChild(sub);
+
+      if (p.last_error) {
+        const errLine = document.createElement("div");
+        errLine.className = "body-xs";
+        errLine.style.color = "#BA1A1A";
+        errLine.style.marginTop = "2px";
+        errLine.textContent = `Detalle: ${p.last_error}`;
+        left.appendChild(errLine);
+      }
 
       leftWrap.appendChild(logoWrap);
       leftWrap.appendChild(left);
@@ -4923,34 +4985,53 @@ async function loadMultiDeviceProviders() {
       actions.style.display = "flex";
       actions.style.gap = "6px";
       actions.style.alignItems = "center";
+      actions.style.flexShrink = "0";
 
-      if (p.connected) {
+      if (p.availability === "future") {
+        const futSpan = document.createElement("span");
+        futSpan.className = "body-xs";
+        futSpan.style.padding = "4px 10px";
+        futSpan.style.borderRadius = "999px";
+        futSpan.style.background = "var(--surface-dim, #F5F5F4)";
+        futSpan.textContent = "App iOS futura";
+        actions.appendChild(futSpan);
+      } else if (p.connected) {
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
         syncBtn.className = "strava-chip-btn";
         syncBtn.style.fontSize = "0.74rem";
         syncBtn.style.padding = "5px 9px";
         syncBtn.textContent = "Sincronizar";
-        syncBtn.onclick = () => p.provider === "garmin" && !p.configured ? syncGarminNow() : syncDeviceProvider(p.provider);
+        syncBtn.onclick = () => p.provider === "garmin" && !p.configured ? syncGarminNow() : syncDeviceProvider(p.provider, syncBtn);
         actions.appendChild(syncBtn);
 
-        const discBtn = document.createElement("button");
-        discBtn.type = "button";
-        discBtn.className = "strava-chip-btn";
-        discBtn.style.fontSize = "0.74rem";
-        discBtn.style.padding = "5px 9px";
-        discBtn.textContent = "Desconectar";
-        discBtn.onclick = () => disconnectDeviceProvider(p.provider);
-        actions.appendChild(discBtn);
-      } else {
+        if (p.provider !== "garmin" || p.configured) {
+          const discBtn = document.createElement("button");
+          discBtn.type = "button";
+          discBtn.className = "strava-chip-btn";
+          discBtn.style.fontSize = "0.74rem";
+          discBtn.style.padding = "5px 9px";
+          discBtn.textContent = "Desconectar";
+          discBtn.onclick = () => disconnectDeviceProvider(p.provider);
+          actions.appendChild(discBtn);
+        }
+      } else if (p.connectable && (p.configured || p.provider === "garmin")) {
         const connBtn = document.createElement("button");
         connBtn.type = "button";
         connBtn.className = "strava-chip-btn";
         connBtn.style.fontSize = "0.74rem";
         connBtn.style.padding = "5px 12px";
         connBtn.textContent = "Conectar";
-        connBtn.onclick = () => openDeviceConnectFlow(p);
+        connBtn.onclick = () => openDeviceConnectFlow(p, connBtn);
         actions.appendChild(connBtn);
+      } else {
+        const pendSpan = document.createElement("span");
+        pendSpan.className = "body-xs";
+        pendSpan.style.padding = "4px 10px";
+        pendSpan.style.borderRadius = "999px";
+        pendSpan.style.background = "var(--surface-dim, #F5F5F4)";
+        pendSpan.textContent = "Credenciales pendientes";
+        actions.appendChild(pendSpan);
       }
 
       row.appendChild(leftWrap);
@@ -4960,22 +5041,26 @@ async function loadMultiDeviceProviders() {
   } catch (e) {}
 }
 
-function openDeviceConnectFlow(p) {
+function openDeviceConnectFlow(p, btnEl) {
   if (p.configured) {
-    connectDeviceProvider(p.provider);
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "Conectando...";
+    }
+    connectDeviceProvider(p.provider, btnEl);
     return;
   }
   if (p.provider === "garmin") {
     const gCard = document.getElementById("garmin-connect-card");
     if (gCard) gCard.scrollIntoView({ behavior: "smooth", block: "center" });
-    const gInput = document.getElementById("garmin-email-input") || document.getElementById("garmin-apikey-input");
+    const gInput = document.getElementById("garmin-apikey-input") || document.getElementById("garmin-email-input");
     if (gInput) gInput.focus();
     return;
   }
-  connectDeviceProvider(p.provider);
+  showSuccessBanner(`ℹ️ ${p.display_name || p.provider} requiere credenciales OAuth del fabricante.`);
 }
 
-async function connectDeviceProvider(provider) {
+async function connectDeviceProvider(provider, btnEl) {
   try {
     const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(provider)}/authorize`);
     const data = await res.json().catch(() => ({}));
@@ -4983,13 +5068,25 @@ async function connectDeviceProvider(provider) {
       window.location.href = data.authorize_url;
       return;
     }
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Conectar";
+    }
     showSuccessBanner(`⚠️ ${data.detail || "No se pudo iniciar la conexión OAuth."}`);
   } catch (e) {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Conectar";
+    }
     showSuccessBanner("⚠️ Error conectando con el proveedor.");
   }
 }
 
-async function syncDeviceProvider(provider) {
+async function syncDeviceProvider(provider, btnEl) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Sincronizando...";
+  }
   try {
     const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(provider)}/sync`, { method: "POST" });
     const data = await res.json().catch(() => ({}));
@@ -5001,6 +5098,11 @@ async function syncDeviceProvider(provider) {
     showSuccessBanner(`⚠️ ${data.detail || "Error sincronizando proveedor."}`);
   } catch (e) {
     showSuccessBanner("⚠️ Error de red sincronizando proveedor.");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "Sincronizar";
+    }
   }
 }
 

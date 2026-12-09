@@ -133,7 +133,7 @@ class MultiDevicePhase1Tests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         providers = res.json()["providers"]
         ids = [p["provider"] for p in providers]
-        self.assertEqual(ids, ["garmin", "strava", "coros", "suunto", "polar", "wahoo"])
+        self.assertEqual(ids, ["garmin", "strava", "intervals_icu", "polar", "coros", "suunto", "apple_health", "wahoo"])
 
         # Missing env vars -> 400 clear message
         with patch.dict(os.environ, {"COROS_CLIENT_ID": "", "COROS_CLIENT_SECRET": ""}):

@@ -151,6 +151,51 @@ class MultiDevicePhase3And5Tests(unittest.TestCase):
             raw = database.get_device_connection_oauth("maria", "suunto")
             self.assertEqual(device_providers.decrypt_oauth_token(raw["access_token_enc"]), "suunto-tok-secret")
 
+    def test_fase72_unified_connections_security_and_states(self):
+        client = TestClient(main.app)
+        main.app.dependency_overrides[main.require_owner_session] = lambda: "maria"
+
+        # Unconfigured OAuth providers & future catalog providers cannot be authorized or marked connected
+        with patch.dict(os.environ, {"STRAVA_CLIENT_ID": "", "STRAVA_CLIENT_SECRET": ""}, clear=False):
+            matrix = client.get("/api/devices/providers").json()["providers"]
+            by_id = {p["provider"]: p for p in matrix}
+            self.assertIn("intervals_icu", by_id)
+            self.assertIn("apple_health", by_id)
+            self.assertFalse(by_id["strava"]["connected"])
+            self.assertFalse(by_id["strava"]["connectable"])
+            self.assertEqual(by_id["apple_health"]["status"], "future")
+            self.assertFalse(by_id["apple_health"]["connectable"])
+            self.assertEqual(client.get("/api/devices/strava/authorize").status_code, 400)
+            self.assertEqual(client.get("/api/devices/apple_health/authorize").status_code, 400)
+            self.assertEqual(client.get("/api/devices/intervals_icu/authorize").status_code, 400)
+
+        # Error sanitization strips secrets
+        sanitized = device_providers._sanitize_provider_error(
+            "HTTP 401 Bearer secret-abc access_token=tok123 GCDC_mysecretkey"
+        )
+        self.assertNotIn("secret-abc", sanitized)
+        self.assertNotIn("tok123", sanitized)
+        self.assertNotIn("GCDC_mysecretkey", sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+
+        # OAuth callback access_denied records 'revoked' status cleanly
+        with patch.dict(os.environ, {"AARONFIT_TOKEN_ENCRYPTION_KEY": "p5-key"}):
+            st = device_providers.create_oauth_state("maria", "strava")
+            cb_res = client.get(f"/api/devices/strava/callback?error=access_denied&state={st}")
+            self.assertEqual(cb_res.status_code, 400)
+            matrix_after = client.get("/api/devices/providers").json()["providers"]
+            strava_after = next(p for p in matrix_after if p["provider"] == "strava")
+            self.assertEqual(strava_after["status"], "revoked")
+            self.assertFalse(strava_after["connected"])
+
+        # Unified UI card in static/index.html
+        with open("static/index.html", "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="sports-connections-card"', html)
+        self.assertIn("Conexiones deportivas", html)
+        self.assertIn('id="garmin-connect-card"', html)
+        self.assertNotIn('id="multi-device-providers-card"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

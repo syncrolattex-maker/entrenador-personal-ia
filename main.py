@@ -3498,7 +3498,7 @@ async def api_list_devices(request: Request):
         {
             "provider": "strava",
             "label": "Strava",
-            "connected": strava_client.is_strava_configured() or by_prov.get("strava", {}).get("status") == "connected",
+            "connected": by_prov.get("strava", {}).get("status") == "connected",
             "mode": "read",
         },
         {
@@ -3540,11 +3540,16 @@ async def api_authorize_device_provider(
     prov = device_providers.REGISTRY.get(provider)
     if not prov:
         raise HTTPException(status_code=404, detail="Proveedor no soportado")
+    if not prov.is_connectable() or not prov.is_configured():
+        raise HTTPException(
+            status_code=400,
+            detail=f"{prov.display_name} pendiente de credenciales OAuth o aprobación del fabricante.",
+        )
     cb = redirect_uri.strip() or str(request.url_for("api_oauth_device_callback", provider=prov.provider_id))
     try:
         auth_url = prov.get_authorize_url(user_id=owner, redirect_uri=cb)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=device_providers._sanitize_provider_error(str(exc)) or "Error OAuth")
     return {"status": "ok", "provider": prov.provider_id, "authorize_url": auth_url}
 
 
@@ -3600,7 +3605,16 @@ async def api_oauth_device_callback(
     import device_providers
 
     if error:
-        raise HTTPException(status_code=400, detail=f"Autorización denegada por {provider}: {error}")
+        parsed_err_state = device_providers.verify_oauth_state(state) if state else None
+        safe_err = device_providers._sanitize_provider_error(error) or "access_denied"
+        if parsed_err_state and parsed_err_state.get("provider") == provider.strip().lower():
+            database.upsert_device_connection_oauth(
+                parsed_err_state["user_id"],
+                provider.strip().lower(),
+                status="revoked" if "denied" in safe_err.lower() else "error",
+                last_error=f"Autorización denegada: {safe_err}",
+            )
+        raise HTTPException(status_code=400, detail=f"Autorización denegada por {provider}: {safe_err}")
     parsed_state = device_providers.verify_oauth_state(state)
     if not parsed_state or parsed_state.get("provider") != provider.strip().lower():
         raise HTTPException(status_code=400, detail="Parámetro state OAuth inválido o caducado")
@@ -3615,7 +3629,14 @@ async def api_oauth_device_callback(
     try:
         tok = prov.exchange_code(code, cb)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        safe_exc = device_providers._sanitize_provider_error(str(exc)) or "Error intercambiando código OAuth"
+        database.upsert_device_connection_oauth(
+            owner,
+            prov.provider_id,
+            status="error",
+            last_error=safe_exc,
+        )
+        raise HTTPException(status_code=400, detail=safe_exc)
 
     database.upsert_device_connection_oauth(
         owner,
@@ -3649,7 +3670,8 @@ async def api_sync_device_provider(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Error sincronizando {provider}: {exc}")
+        safe_exc = device_providers._sanitize_provider_error(str(exc)) or "Error de sincronización"
+        raise HTTPException(status_code=502, detail=f"Error sincronizando {provider}: {safe_exc}")
 
 
 @app.get("/api/webhooks/strava")

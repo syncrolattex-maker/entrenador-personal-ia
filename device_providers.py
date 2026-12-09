@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
@@ -118,6 +119,22 @@ def token_needs_refresh(expires_at_iso: Optional[str], margin_sec: int = 300) ->
         return True
 
 
+def _sanitize_provider_error(msg: Optional[str]) -> Optional[str]:
+    """Strips tokens, secrets, and query credentials before storing or returning provider errors."""
+    if not msg:
+        return None
+    text = str(msg).strip()
+    text = re.sub(r"Bearer\s+[A-Za-z0-9\-._~+/=]+", "Bearer [REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"GCDC_[A-Za-z0-9\-._~+/=]+", "GCDC_[REDACTED]", text)
+    text = re.sub(
+        r"((?:access_token|refresh_token|client_secret|code|token|key)=)[^&\s]+",
+        r"\1[REDACTED]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text[:240]
+
+
 class DeviceProvider(ABC):
     """Unified OAuth2 & workout/activity contract for multi-device integrations."""
 
@@ -129,6 +146,7 @@ class DeviceProvider(ABC):
     supports_read: bool = True
     supports_write: bool = False
     supports_webhooks: bool = False
+    supports_wellness: bool = False
     env_client_id_var: str = ""
     env_client_secret_var: str = ""
 
@@ -140,6 +158,12 @@ class DeviceProvider(ABC):
 
     def is_configured(self) -> bool:
         return bool(self.get_client_id() and self.get_client_secret())
+
+    def is_connectable(self) -> bool:
+        return self.is_configured()
+
+    def availability(self) -> str:
+        return "ready" if self.is_connectable() else "pending_credentials"
 
     def get_authorize_url(self, user_id: str, redirect_uri: str, state: Optional[str] = None) -> str:
         cid = self.get_client_id()
@@ -177,9 +201,12 @@ class DeviceProvider(ABC):
             "provider": self.provider_id,
             "display_name": self.display_name,
             "configured": self.is_configured(),
+            "connectable": self.is_connectable(),
+            "availability": self.availability(),
             "supports_read": self.supports_read,
             "supports_write": self.supports_write,
             "supports_webhooks": self.supports_webhooks,
+            "supports_wellness": self.supports_wellness,
         }
 
 
@@ -337,8 +364,15 @@ class GarminOfficialProvider(_StandardOAuth2Provider):
     supports_read = True
     supports_write = True
     supports_webhooks = True
+    supports_wellness = True
     env_client_id_var = "GARMIN_CLIENT_ID"
     env_client_secret_var = "GARMIN_CLIENT_SECRET"
+
+    def is_connectable(self) -> bool:
+        return True
+
+    def availability(self) -> str:
+        return "ready"
 
     def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         items = payload.get("activities") or payload.get("activityDetails") or []
@@ -588,6 +622,69 @@ class WahooOAuthProvider(_StandardOAuth2Provider):
         return {"status": "sent", "provider": "wahoo", "external_workout_id": str(data.get("id") or "")}
 
 
+class IntervalsIcuCatalogProvider(DeviceProvider):
+    provider_id = "intervals_icu"
+    display_name = "Intervals.icu"
+    default_scope = "ACTIVITY:READ WELLNESS:READ"
+    supports_read = True
+    supports_write = False
+    supports_webhooks = True
+    supports_wellness = True
+    env_client_id_var = "INTERVALS_ICU_CLIENT_ID"
+    env_client_secret_var = "INTERVALS_ICU_CLIENT_SECRET"
+
+    def is_configured(self) -> bool:
+        return False
+
+    def is_connectable(self) -> bool:
+        return False
+
+    def availability(self) -> str:
+        return "pending_credentials"
+
+    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        raise ValueError("Intervals.icu aún pendiente de integración.")
+
+    def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
+        raise ValueError("Intervals.icu aún pendiente de integración.")
+
+
+class AppleHealthCatalogProvider(DeviceProvider):
+    provider_id = "apple_health"
+    display_name = "Apple Health"
+    default_scope = "healthkit:read"
+    supports_read = True
+    supports_write = False
+    supports_webhooks = False
+    supports_wellness = True
+
+    def is_configured(self) -> bool:
+        return False
+
+    def is_connectable(self) -> bool:
+        return False
+
+    def availability(self) -> str:
+        return "future"
+
+    def exchange_code(self, code: str, redirect_uri: str) -> Dict[str, Any]:
+        raise ValueError("Apple Health estará disponible próximamente mediante app iOS y HealthKit.")
+
+    def refresh_access_token(self, refresh_token: str) -> Dict[str, Any]:
+        raise ValueError("Apple Health estará disponible próximamente mediante app iOS y HealthKit.")
+
+
+_VALID_CONNECTION_STATES = {
+    "disconnected",
+    "pending_authorization",
+    "connecting",
+    "connected",
+    "syncing",
+    "error",
+    "revoked",
+}
+
+
 class ProviderRegistry:
     def __init__(self) -> None:
         self._providers: Dict[str, DeviceProvider] = {
@@ -595,9 +692,11 @@ class ProviderRegistry:
             for p in (
                 GarminOfficialProvider(),
                 StravaOAuthProvider(),
+                IntervalsIcuCatalogProvider(),
+                PolarOAuthProvider(),
                 CorosOAuthProvider(),
                 SuuntoOAuthProvider(),
-                PolarOAuthProvider(),
+                AppleHealthCatalogProvider(),
                 WahooOAuthProvider(),
             )
         }
@@ -613,10 +712,12 @@ class ProviderRegistry:
 
         conns = {c["provider"]: c for c in database.get_device_connections(user_id=user_id)}
         garmin_legacy_connected = False
+        garmin_readonly = False
         if str(user_id or "aaron").strip() == "aaron":
             try:
                 import garmin_client
                 garmin_legacy_connected = bool(garmin_client.is_garmin_connected())
+                garmin_readonly = bool(garmin_client.is_garmin_readonly())
             except Exception:
                 garmin_legacy_connected = False
 
@@ -624,15 +725,35 @@ class ProviderRegistry:
         for pid, prov in self._providers.items():
             row = conns.get(pid)
             info = prov.describe()
-            is_conn = bool(row and row.get("status") == "connected") or (pid == "garmin" and garmin_legacy_connected)
+            raw_status = str(row.get("status") or "").strip().lower() if row else "disconnected"
+            if raw_status not in _VALID_CONNECTION_STATES:
+                raw_status = "disconnected"
+
+            is_conn = (raw_status == "connected") or (pid == "garmin" and garmin_legacy_connected)
+            if pid == "garmin" and garmin_legacy_connected:
+                status = "connected"
+            elif info["availability"] == "future":
+                is_conn = False
+                status = "future"
+            else:
+                status = "connected" if is_conn else raw_status
+
+            scopes = row.get("scopes") if row else None
+            if pid == "garmin":
+                if garmin_readonly:
+                    info["supports_write"] = False
+                if is_conn and not scopes:
+                    scopes = "Lectura Garmin (Solo lectura)" if garmin_readonly else "Lectura y envío Garmin"
+
             info.update({
                 "connected": is_conn,
-                "status": "connected" if is_conn else (row.get("status") if row else "disconnected"),
+                "status": status,
                 "auth_type": row.get("auth_type") if row else ("garmin_session" if (pid == "garmin" and garmin_legacy_connected) else None),
                 "account_label": row.get("account_label") if row else None,
+                "scopes": scopes,
                 "expires_at": row.get("expires_at") if row else None,
                 "last_sync_at": row.get("last_sync_at") if row else None,
-                "last_error": row.get("last_error") if row else None,
+                "last_error": _sanitize_provider_error(row.get("last_error") if row else None),
             })
             matrix.append(info)
         return matrix
@@ -724,8 +845,8 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
             database.upsert_device_connection_oauth(
                 uid,
                 prov.provider_id,
-                status="connected",
-                last_error=str(exc)[:240],
+                status="error",
+                last_error=_sanitize_provider_error(str(exc)),
             )
         except Exception:
             pass
