@@ -3151,27 +3151,29 @@ async function sendPlannedDayToGarmin(dayIdx) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(workout)
     });
+    const sendData = await sendRes.json().catch(() => ({}));
     if (sendRes.ok) {
-      const sendData = await sendRes.json();
       if (sendData.status === "readonly_blocked") {
         window._garminReadonlyMode = true;
         syncGarminReadonlyButtons();
         showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
         return;
       }
-      if (sendData.status === "sent") {
+      if (sendData.status === "sent" || sendData.status === "already_scheduled") {
         showSuccessBanner(`⌚ ${sendData.message || `Sesión "${d.titulo}" enviada a tu reloj Garmin.`}`);
         return;
       }
+      if (sendData.status === "needs_garmin_login") {
+        showSuccessBanner(`🔐 ${sendData.message || "Inicia sesión en Garmin Connect en Perfil para enviar entrenamientos."}`);
+        switchTab("tab-profile");
+        return;
+      }
+      showSuccessBanner(`⚠️ ${sendData.message || `No se pudo enviar "${d.titulo}" a Garmin Connect (${sendData.status || "error"}).`}`);
+      return;
     }
-    // Fallback to native .FIT download only when OAuth watch-push is not active (never in read-only mode)
-    await exportWorkoutFitFile(
-      workout,
-      `aaronfit_${(d.tipo || "sesion").toLowerCase()}_${d.fecha || "hoy"}.fit`,
-      `Archivo .FIT generado para "${d.titulo}". Activa tu login Garmin en Perfil para envío directo sin cables.`
-    );
+    showSuccessBanner(`⚠️ ${sendData.detail || sendData.message || `Error HTTP ${sendRes.status} enviando a Garmin Connect.`}`);
   } catch (e) {
-    showSuccessBanner("No se pudo exportar la sesión a Garmin.");
+    showSuccessBanner("⚠️ Error de red enviando la sesión a Garmin Connect.");
   }
 }
 
