@@ -38,7 +38,7 @@ PERSONAL_API_BASE = "https://personal.connectapi.garmin.com"
 # Temporary in-memory store for pending MFA login flows and Personal API token cache
 _pending_mfa: Dict[str, Any] = {}
 _personal_token_cache: Dict[str, Any] = {"token": None, "expires_at": 0.0}
-_GARTH_CLIENT_LOCK = threading.Lock()
+_GARTH_CLIENT_LOCK = threading.RLock()
 _GARTH_CLIENT_CACHE: Dict[str, Any] = {"raw": None, "client": None}
 
 
@@ -441,26 +441,29 @@ def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
         import database
         raw = database.get_setting("garmin_oauth_tokens_json")
         if raw:
+            cached_c = None
             with _GARTH_CLIENT_LOCK:
                 if _GARTH_CLIENT_CACHE.get("client") is not None and _GARTH_CLIENT_CACHE.get("raw") == raw:
                     cached_c = _GARTH_CLIENT_CACHE["client"]
-                    _ensure_garth_oauth2_fresh_and_persisted(cached_c, force_refresh=False)
-                    return cached_c
-                client = garth.Client()
-                try:
-                    # Try garth.dumps() format first
-                    client.loads(raw)
+            if cached_c is not None:
+                _ensure_garth_oauth2_fresh_and_persisted(cached_c, force_refresh=False)
+                return cached_c
+            client = garth.Client()
+            try:
+                # Try garth.dumps() format first
+                client.loads(raw)
+                with _GARTH_CLIENT_LOCK:
                     _GARTH_CLIENT_CACHE["raw"] = raw
                     _GARTH_CLIENT_CACHE["client"] = client
-                    _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=False)
-                    return client
-                except Exception:
-                    # Fallback: dict of {filename: content}
-                    payload = json.loads(raw)
-                    if isinstance(payload, dict) and payload:
-                        for fname, content in payload.items():
-                            if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
-                                (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
+                _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=False)
+                return client
+            except Exception:
+                # Fallback: dict of {filename: content}
+                payload = json.loads(raw)
+                if isinstance(payload, dict) and payload:
+                    for fname, content in payload.items():
+                        if isinstance(fname, str) and fname.endswith(".json") and isinstance(content, str):
+                            (TOKEN_DIR / Path(fname).name).write_text(content, encoding="utf-8")
     except Exception as e:
         print(f"[Garmin] Garth DB restore warning: {e}")
 

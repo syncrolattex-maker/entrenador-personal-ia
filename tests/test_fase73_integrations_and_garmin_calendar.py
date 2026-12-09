@@ -261,6 +261,21 @@ class TestFase73IntegrationsAndGarminCalendar(unittest.TestCase):
         self.assertFalse(ok_cool)
         self.assertEqual(fake_client_429.refresh_oauth2.call_count, 1)
 
+        # Regression test: _get_garth_client() must not deadlock when oauth2_token is expired
+        database.set_setting("garmin_oauth_429_until", "")
+        garmin_client._GARTH_CLIENT_CACHE["raw"] = None
+        garmin_client._GARTH_CLIENT_CACHE["client"] = None
+        fake_loaded = MagicMock()
+        fake_loaded.oauth2_token = MagicMock(expired=True)
+        fake_loaded.oauth1_token = object()
+        fake_loaded.dumps.return_value = '{"oauth2_token": "reloaded"}'
+        fake_loaded.refresh_oauth2.side_effect = lambda: setattr(fake_loaded, "oauth2_token", MagicMock(expired=False))
+        with patch.object(garmin_client, "HAS_GARTH", True), \
+             patch("garmin_client.garth.Client", return_value=fake_loaded):
+            c = garmin_client._get_garth_client(allow_login=False)
+        self.assertIs(c, fake_loaded)
+        self.assertEqual(fake_loaded.refresh_oauth2.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
