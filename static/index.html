@@ -1446,6 +1446,25 @@
 
             <div id="multi-device-providers-list" style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;"></div>
 
+            <!-- Panel API Key Personal Intervals.icu (Puente Calendario Garmin) -->
+            <div id="intervals-apikey-card" style="display:none; padding:14px; margin-bottom:14px; border-radius:18px; background:var(--surface-dim, #F5F5F4); border:1px solid var(--stitch-border, #ECECEA); flex-direction:column; gap:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <div>
+                  <span class="label-caps" style="color:var(--stitch-accent, #EE5A2B);">PUENTE CALENDARIO GARMIN (USO PERSONAL)</span>
+                  <div style="font-size:0.9rem; font-weight:700; margin-top:2px;">Conectar API Key personal de Intervals.icu</div>
+                </div>
+                <button type="button" class="strava-chip-btn" onclick="toggleIntervalsApiKeyCard(false)" style="font-size:0.72rem; padding:4px 9px;">Cerrar</button>
+              </div>
+              <ol class="body-xs" style="margin:0; padding-left:18px; display:flex; flex-direction:column; gap:4px; color:var(--text-secondary);">
+                <li>Entra en <strong>Intervals.icu → Settings → Developer Settings</strong> y copia tu <strong>API Key</strong> personal.</li>
+                <li>En el recuadro de <strong>Garmin</strong> dentro de Intervals.icu, marca <strong>Upload planned workouts</strong> para que tus sesiones aparezcan solas en tu reloj.</li>
+              </ol>
+              <input type="password" id="intervals-apikey-input" class="strava-input" placeholder="Pega aquí tu API Key de Intervals.icu...">
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" id="btn-save-intervals-apikey" class="btn btn-primary" style="flex:1;" onclick="saveIntervalsPersonalApiKey()">Guardar y Activar Puente Intervals.icu</button>
+              </div>
+            </div>
+
             <!-- Panel Garmin Connect integrado dentro de Conexiones deportivas -->
             <div id="garmin-connect-card" style="padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-direction:column; gap:10px;">
               <div style="display:flex; align-items:center; justify-content:space-between;">
@@ -2395,6 +2414,6 @@
   <!-- App Logic script -->
   <script src="/shadcn-charts.js?v=139"></script>
   <script src="/chart-animations.js?v=139"></script>
-  <script src="/app.js?v=142"></script>
+  <script src="/app.js?v=143"></script>
 </body>
 </html>

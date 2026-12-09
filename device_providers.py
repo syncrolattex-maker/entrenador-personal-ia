@@ -160,6 +160,8 @@ def _sanitize_provider_error(msg: Optional[str]) -> Optional[str]:
         return None
     text = str(msg).strip()
     text = re.sub(r"Bearer\s+[A-Za-z0-9\-._~+/=]+", "Bearer [REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"Basic\s+[A-Za-z0-9+/=]+", "Basic [REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"apikey:[^\s\"'&]+", "apikey:[REDACTED]", text, flags=re.IGNORECASE)
     text = re.sub(r"GCDC_[A-Za-z0-9\-._~+/=]+", "GCDC_[REDACTED]", text)
     text = re.sub(
         r"((?:access_token|refresh_token|client_secret|code|token|key)=)[^&\s]+",
@@ -972,26 +974,43 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
     token_url = "https://intervals.icu/api/oauth/token"
     default_scope = "ACTIVITY:READ,WELLNESS:READ"
     supports_read = True
-    supports_write = False
+    supports_write = True
     supports_webhooks = True
     supports_wellness = True
     env_client_id_var = "INTERVALS_ICU_CLIENT_ID"
     env_client_secret_var = "INTERVALS_ICU_CLIENT_SECRET"
 
+    def is_connectable(self) -> bool:
+        return True
+
+    def availability(self) -> str:
+        return "ready"
+
+    def _auth_headers(self, access_token: str) -> Dict[str, str]:
+        tok = str(access_token or "").strip()
+        if tok.startswith("apikey:"):
+            raw_key = tok[len("apikey:"):].strip()
+            b64 = base64.b64encode(f"API_KEY:{raw_key}".encode("utf-8")).decode("ascii")
+            return {"Authorization": f"Basic {b64}"}
+        return {"Authorization": f"Bearer {tok}"}
+
     def on_connected(self, user_id: str, access_token: str, token_data: Dict[str, Any]) -> Dict[str, Any]:
         resp = requests.get(
             "https://intervals.icu/api/v1/athlete/0",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers=self._auth_headers(access_token),
             timeout=15,
         )
-        if resp.status_code in (401, 403):
-            raise RuntimeError(f"Intervals.icu verificación fallida: HTTP {resp.status_code}")
-        if resp.ok:
-            data = resp.json() or {}
-            if data.get("id"):
-                token_data["external_user_id"] = str(data["id"])
-            if data.get("name") or data.get("email") or data.get("id"):
-                token_data["account_label"] = str(data.get("name") or data.get("email") or data.get("id"))
+        if resp.status_code in (401, 403) or not resp.ok:
+            raise ValueError(
+                f"Intervals.icu rechazó la clave (HTTP {resp.status_code}). Revisa tu API Key en Settings → Developer Settings."
+            )
+        data = resp.json() or {}
+        if data.get("id"):
+            token_data["external_user_id"] = str(data["id"])
+        if data.get("name") or data.get("email") or data.get("id"):
+            token_data["account_label"] = str(data.get("name") or data.get("email") or data.get("id"))
+        if str(access_token or "").strip().startswith("apikey:"):
+            token_data["scopes"] = "ACTIVITY:READ WELLNESS:READ CALENDAR:WRITE"
         return token_data
 
     def fetch_activities(self, access_token: str, since: Optional[str] = None, limit: int = 30) -> List[Dict[str, Any]]:
@@ -1000,7 +1019,7 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
             params["oldest"] = str(since)[:10]
         resp = requests.get(
             "https://intervals.icu/api/v1/athlete/0/activities",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers=self._auth_headers(access_token),
             params=params,
             timeout=15,
         )
@@ -1042,7 +1061,7 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
             params["newest"] = str(newest)[:10]
         resp = requests.get(
             "https://intervals.icu/api/v1/athlete/0/wellness",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers=self._auth_headers(access_token),
             params=params,
             timeout=15,
         )
@@ -1051,6 +1070,162 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
         if not resp.ok:
             raise RuntimeError(f"Intervals.icu Wellness API error: HTTP {resp.status_code}")
         return resp.json() or []
+
+    @staticmethod
+    def _format_step_duration(seconds: int) -> str:
+        total_sec = max(15, int(round(seconds)))
+        mins = total_sec // 60
+        secs = total_sec % 60
+        if secs == 0:
+            return f"{mins}m"
+        if mins > 0:
+            return f"{mins}m{secs}s"
+        return f"{secs}s"
+
+    def _build_intervals_event_payload(self, workout: Dict[str, Any]) -> Dict[str, Any]:
+        sport_raw = str(workout.get("tipo_sesion") or workout.get("tipo") or "Carrera").strip().lower()
+        if "bici" in sport_raw or "cicl" in sport_raw or "cycl" in sport_raw or "ride" in sport_raw:
+            ev_type = "Ride"
+        elif "fuerza" in sport_raw or "strength" in sport_raw:
+            ev_type = "WeightTraining"
+        else:
+            ev_type = "Run"
+
+        day_str = str(workout.get("fecha") or datetime.now(timezone.utc).date().isoformat())[:10]
+        title = str(workout.get("titulo") or workout.get("nombre") or f"AaronFit {ev_type}")[:100]
+        raw_id = str(workout.get("local_session_id") or workout.get("id") or f"{day_str}:{ev_type}")
+        external_id = raw_id if raw_id.startswith("aaronfit:") else f"aaronfit:{raw_id}"
+
+        desc_lines: List[str] = []
+        if ev_type == "WeightTraining":
+            ejercicios = workout.get("ejercicios") or []
+            if isinstance(ejercicios, list) and ejercicios:
+                desc_lines.append("Rutina de Fuerza AaronFit:")
+                for ex in ejercicios:
+                    if not isinstance(ex, dict):
+                        continue
+                    ex_name = str(ex.get("nombre") or "Ejercicio").strip()
+                    series = ex.get("series") or 3
+                    reps = ex.get("repeticiones") or 12
+                    desc_lines.append(f"• {ex_name}: {series}x{reps}")
+                desc_lines.append("")
+            dur_min = max(15, int(round(float(workout.get("duracion_min") or workout.get("duracion_estimada_min") or 30.0))))
+            desc_lines.append("Main Set")
+            desc_lines.append(f"- {dur_min}m 55-70% HR")
+        else:
+            phases = workout.get("phases") or workout.get("bloques") or []
+            valid_phases = [p for p in phases if isinstance(p, dict)] if isinstance(phases, list) else []
+            if valid_phases:
+                # Never mix pace/power targets with HR targets in the same workout (Garmin limitation)
+                pace_matches = []
+                watt_matches = []
+                for p in valid_phases:
+                    tp = str(p.get("target_pace") or p.get("objetivo") or "")
+                    pace_matches.append(re.search(r"(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})", tp))
+                    watt_matches.append(re.search(r"(\d+)\s*[-–]\s*(\d+)\s*W", tp, re.IGNORECASE))
+
+                use_pace = ev_type == "Run" and all(m is not None for m in pace_matches)
+                use_power = ev_type == "Ride" and all(m is not None for m in watt_matches)
+
+                warmup_lines: List[str] = []
+                main_lines: List[str] = []
+                cooldown_lines: List[str] = []
+
+                for idx, p in enumerate(valid_phases):
+                    raw_name = str(p.get("name") or p.get("titulo") or p.get("nombre") or f"Bloque {idx + 1}")
+                    clean_name = re.sub(r"\s+", " ", raw_name.replace("-", " ").replace("–", " ")).strip()
+                    sec_val = float(p.get("duration_seconds") or 0)
+                    if sec_val <= 0:
+                        sec_val = float(p.get("duracion_min") or p.get("duration_min") or 10) * 60.0
+                    dur_str = self._format_step_duration(int(round(sec_val)))
+                    ptype = str(p.get("type") or p.get("tipo") or "WORK").strip().upper()
+                    zone_raw = str(p.get("zone") or p.get("zona") or "").lower()
+
+                    if use_pace and pace_matches[idx] is not None:
+                        m = pace_matches[idx]
+                        target_str = f"{m.group(1)}-{m.group(2)}/km Pace"
+                    elif use_power and watt_matches[idx] is not None:
+                        m = watt_matches[idx]
+                        target_str = f"{m.group(1)}-{m.group(2)}W"
+                    else:
+                        is_intense = any(
+                            k in clean_name.lower() or k in zone_raw
+                            for k in ("interval", "rapid", "rápid", "tempo", "fartlek", "serie", "cuesta", "umbral", "z4", "z5")
+                        )
+                        if ptype == "WARMUP":
+                            target_str = "55-68% HR" if ev_type == "Run" else "55-65% HR"
+                        elif ptype in ("COOLDOWN", "REST", "RECOVERY"):
+                            target_str = "50-62% HR" if ev_type == "Run" else "50-60% HR"
+                        elif is_intense:
+                            target_str = "80-88% HR"
+                        else:
+                            target_str = "68-78% HR"
+
+                    line = f"- {clean_name} {dur_str} {target_str}".strip()
+                    if ptype == "WARMUP":
+                        warmup_lines.append(line)
+                    elif ptype == "COOLDOWN":
+                        cooldown_lines.append(line)
+                    else:
+                        main_lines.append(line)
+
+                if warmup_lines:
+                    desc_lines.append("Warmup")
+                    desc_lines.extend(warmup_lines)
+                    desc_lines.append("")
+                if main_lines:
+                    desc_lines.append("Main Set")
+                    desc_lines.extend(main_lines)
+                    desc_lines.append("")
+                if cooldown_lines:
+                    desc_lines.append("Cooldown")
+                    desc_lines.extend(cooldown_lines)
+            else:
+                dur_min = max(15, int(round(float(workout.get("duracion_min") or workout.get("duracion_estimada_min") or 40.0))))
+                desc_lines.append("Main Set")
+                desc_lines.append(f"- {dur_min}m 68-78% HR")
+
+        return {
+            "category": "WORKOUT",
+            "type": ev_type,
+            "name": title,
+            "start_date_local": f"{day_str}T08:00:00",
+            "description": "\n".join(desc_lines).strip(),
+            "external_id": external_id,
+        }
+
+    def push_workouts_bulk(self, access_token: str, workouts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        payloads = [self._build_intervals_event_payload(w) for w in workouts]
+        resp = requests.post(
+            "https://intervals.icu/api/v1/athlete/0/events/bulk?upsert=true",
+            headers={**self._auth_headers(access_token), "Content-Type": "application/json"},
+            json=payloads,
+            timeout=15,
+        )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Intervals.icu autorización inválida o revocada (HTTP {resp.status_code}).")
+        if not resp.ok:
+            raise RuntimeError(f"Intervals.icu Calendar API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else []
+        return data if isinstance(data, list) else []
+
+    def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+        created = self.push_workouts_bulk(access_token, [workout])
+        ev = created[0] if created and isinstance(created[0], dict) else {}
+        day_str = str(workout.get("fecha") or datetime.now(timezone.utc).date().isoformat())[:10]
+        ev_id = str(ev.get("id") or workout.get("local_session_id") or "")
+        return {
+            "status": "sent",
+            "provider": "intervals_icu",
+            "method": "intervals_icu_bridge",
+            "workout_id": ev_id,
+            "schedule_id": ev_id,
+            "external_workout_id": ev_id,
+            "scheduled_date": day_str,
+            "upload_status": "uploaded",
+            "schedule_status": "scheduled",
+            "message": f"¡Entrenamiento programado vía Intervals.icu ({day_str}) → sincronizado con tu reloj Garmin!",
+        }
 
 
 class AppleHealthCatalogProvider(DeviceProvider):
@@ -1192,6 +1367,9 @@ def ensure_valid_access_token(user_id: str, provider_id: str) -> str:
     access_token = decrypt_oauth_token(row.get("access_token_enc"))
     if not access_token:
         raise ValueError(f"Token de acceso ausente o inválido para {prov.display_name}.")
+
+    if access_token.startswith("apikey:") or str(row.get("auth_type") or "").strip().lower() == "api_key":
+        return access_token
 
     if token_needs_refresh(row.get("expires_at")):
         refresh_tok = decrypt_oauth_token(row.get("refresh_token_enc"))
@@ -1383,6 +1561,102 @@ def _build_universal_workout_steps(workout: Dict[str, Any]) -> List[Dict[str, An
             "target_zone": str(workout.get("zona_objetivo") or ""),
         })
     return steps
+
+
+def has_intervals_write_bridge(user_id: str) -> bool:
+    """True when the authenticated user has a connected Intervals.icu account (API Key or OAuth)."""
+    import database
+    uid = str(user_id or "aaron").strip() or "aaron"
+    row = database.get_device_connection_oauth(uid, "intervals_icu")
+    return bool(row and row.get("status") == "connected" and row.get("access_token_enc"))
+
+
+def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Idempotently pushes all pending non-rest days of plan via Intervals.icu bulk upsert."""
+    import database
+    uid = str(user_id or "aaron").strip() or "aaron"
+    summary: Dict[str, Any] = {
+        "checked_count": 0,
+        "already_exists_count": 0,
+        "uploaded_count": 0,
+        "updated_count": 0,
+        "already_scheduled_count": 0,
+        "scheduled_new_count": 0,
+        "needs_review_count": 0,
+        "errors_count": 0,
+        "errors": [],
+        "sessions": [],
+    }
+    dias = plan.get("dias") or []
+    pending_days = [
+        d for d in dias
+        if isinstance(d, dict) and d.get("tipo") != "Descanso" and not d.get("cancelado") and not d.get("completado")
+    ]
+    plan["garmin_readonly"] = False
+    plan["garmin_write_ready"] = True
+    if not pending_days:
+        return {"plan": plan, "summary": summary}
+
+    prov = REGISTRY.get("intervals_icu")
+    if not isinstance(prov, IntervalsIcuOAuthProvider):
+        raise ValueError("Proveedor Intervals.icu no disponible")
+    token = ensure_valid_access_token(uid, "intervals_icu")
+
+    payloads: List[Dict[str, Any]] = []
+    ext_ids: List[str] = []
+    for d in pending_days:
+        f_str = str(d.get("fecha") or "")[:10]
+        local_sid = str(d.get("local_session_id") or f"weekly:{f_str}:{d.get('tipo')}")
+        ext_id = local_sid if local_sid.startswith("aaronfit:") else f"aaronfit:{local_sid}"
+        ext_ids.append(ext_id)
+        payloads.append({
+            "local_session_id": local_sid,
+            "tipo_sesion": d.get("tipo"),
+            "fecha": f_str,
+            "titulo": d.get("titulo"),
+            "detalle": d.get("detalle"),
+            "duracion_min": d.get("duracion_min"),
+            "phases": d.get("phases", []),
+            "ejercicios": d.get("ejercicios", []),
+        })
+
+    try:
+        created = prov.push_workouts_bulk(token, payloads)
+    except Exception as exc:
+        summary["errors_count"] = 1
+        summary["errors"].append(f"Intervals.icu: {_sanitize_provider_error(str(exc)) or 'Error sincronizando semana'}")
+        return {"plan": plan, "summary": summary}
+
+    by_ext = {str(ev.get("external_id")): ev for ev in created if isinstance(ev, dict) and ev.get("external_id")}
+    for idx, d in enumerate(pending_days):
+        summary["checked_count"] += 1
+        f_str = str(d.get("fecha") or "")[:10]
+        ev = by_ext.get(ext_ids[idx]) or (created[idx] if idx < len(created) and isinstance(created[idx], dict) else {})
+        ev_id = str(ev.get("id") or ext_ids[idx])
+        d["garmin_workout_id"] = ev_id
+        d["garmin_schedule_id"] = f"icu:{ev_id}"
+        d["garmin_upload_status"] = "uploaded"
+        d["garmin_schedule_status"] = "scheduled"
+        d["garmin_scheduled"] = True
+        summary["uploaded_count"] += 1
+        summary["scheduled_new_count"] += 1
+        summary["sessions"].append({
+            "fecha": f_str,
+            "dia": d.get("dia"),
+            "titulo": d.get("titulo"),
+            "status": "sent",
+            "upload_status": "uploaded",
+            "schedule_status": "scheduled",
+            "workout_id": ev_id,
+            "schedule_id": d["garmin_schedule_id"],
+        })
+
+    if uid == "aaron":
+        try:
+            database.set_setting("locked_weekly_plan", json.dumps(plan, ensure_ascii=False))
+        except Exception:
+            pass
+    return {"plan": plan, "summary": summary}
 
 
 def publish_workout_to_provider(user_id: str, provider_id: str, workout: Dict[str, Any]) -> Dict[str, Any]:

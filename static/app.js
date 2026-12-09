@@ -2707,7 +2707,7 @@ function renderTrainingTab(plan) {
        </div>`
     : plan.garmin_write_ready === false
     ? `<div style="padding:10px 12px; border-radius:12px; background:#FFF2EB; border:1px solid rgba(255,85,0,0.28); display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-         <span class="body-xs" style="color:var(--on-surface);"><strong>Garmin Calendario:</strong> Tu conexión actual (<code>GCDC_</code>) es solo lectura. Vincula tu email y contraseña de Garmin Connect para que las sesiones se envíen solas al calendario y al reloj.</span>
+         <span class="body-xs" style="color:var(--on-surface);"><strong>Envío al Reloj:</strong> Tu clave <code>GCDC_</code> de Garmin es solo lectura. Conecta tu <strong>API Key personal de Intervals.icu</strong> en Perfil (1 clic) para enviar tus sesiones al calendario y al reloj.</span>
          <a href="/perfil" class="btn btn-primary" style="padding:6px 12px; font-size:0.76rem; text-decoration:none;" onclick="navigateTo(event, '/perfil', 'tab-profile')">Vincular en Perfil</a>
        </div>`
     : "";
@@ -4972,6 +4972,9 @@ async function loadMultiDeviceProviders() {
       ].filter(Boolean).join(" · ");
 
       const metaParts = [caps];
+      if (p.provider === "intervals_icu" && p.connected && p.auth_type === "api_key") {
+        metaParts.push("Puente calendario Garmin activo");
+      }
       if (p.account_label) metaParts.push(`Cuenta: ${p.account_label}`);
       if (p.last_sync_at) {
         const sIso = String(p.last_sync_at);
@@ -5068,7 +5071,7 @@ async function loadMultiDeviceProviders() {
         discBtn.textContent = "Desconectar";
         discBtn.onclick = () => disconnectDeviceProvider(p.provider);
         actions.appendChild(discBtn);
-      } else if (p.connectable && (p.configured || p.provider === "garmin")) {
+      } else if (p.connectable && (p.configured || p.provider === "garmin" || p.provider === "intervals_icu")) {
         const connBtn = document.createElement("button");
         connBtn.type = "button";
         connBtn.className = "strava-chip-btn";
@@ -5094,6 +5097,60 @@ async function loadMultiDeviceProviders() {
   } catch (e) {}
 }
 
+function toggleIntervalsApiKeyCard(show) {
+  const card = document.getElementById("intervals-apikey-card");
+  if (!card) return;
+  const visible = typeof show === "boolean" ? show : card.style.display === "none";
+  card.style.display = visible ? "flex" : "none";
+  if (visible) {
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    const inp = document.getElementById("intervals-apikey-input");
+    if (inp) inp.focus();
+  }
+}
+
+async function saveIntervalsPersonalApiKey() {
+  const inp = document.getElementById("intervals-apikey-input");
+  const btn = document.getElementById("btn-save-intervals-apikey");
+  const rawKey = (inp && inp.value ? inp.value : "").trim();
+  if (rawKey.length < 6) {
+    showSuccessBanner("⚠️ Pega tu API Key personal de Intervals.icu (mínimo 6 caracteres).");
+    if (inp) inp.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Validando clave...";
+  }
+  try {
+    const res = await aaronfitAuthFetch("/api/devices/intervals_icu/connect-token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ access_token: rawKey }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.status === "ok") {
+      if (inp) inp.value = "";
+      toggleIntervalsApiKeyCard(false);
+      const acct = (data.connection && data.connection.account_label) ? ` (${data.connection.account_label})` : "";
+      showSuccessBanner(`✅ Intervals.icu conectado${acct}: tus envíos al reloj Garmin ya usan el puente en la nube.`);
+      await loadMultiDeviceProviders();
+      if (typeof loadWeeklyPlanAndRaceGoal === "function") {
+        await loadWeeklyPlanAndRaceGoal();
+      }
+      return;
+    }
+    showSuccessBanner(`⚠️ ${data.detail || "No se pudo validar tu API Key de Intervals.icu."}`);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error de red conectando con Intervals.icu.");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Guardar y Activar Puente Intervals.icu";
+    }
+  }
+}
+
 function openDeviceConnectFlow(p, btnEl) {
   if (p.configured) {
     if (btnEl) {
@@ -5101,6 +5158,10 @@ function openDeviceConnectFlow(p, btnEl) {
       btnEl.textContent = "Conectando...";
     }
     connectDeviceProvider(p.provider, btnEl);
+    return;
+  }
+  if (p.provider === "intervals_icu") {
+    toggleIntervalsApiKeyCard(true);
     return;
   }
   if (p.provider === "garmin") {

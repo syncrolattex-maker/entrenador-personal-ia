@@ -2260,13 +2260,25 @@ async def api_data_health():
 async def garmin_send_workout(workout: dict, owner: str = Depends(require_owner_session)):
     """
     Sends a generated workout (Fuerza or Carrera) directly to the user's Garmin watch
-    if an OAuth session is active.
+    (via Official Garmin OAuth2, Personal Intervals.icu Bridge, or Garmin session).
     """
     if garmin_client.is_garmin_readonly():
         return {
             "status": "readonly_blocked",
             "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
         }
+    import device_providers
+    if not garmin_client._get_official_oauth2_token(user_id=owner) and device_providers.has_intervals_write_bridge(owner):
+        try:
+            return device_providers.publish_workout_to_provider(owner, "intervals_icu", workout)
+        except Exception as exc:
+            return {
+                "status": "error",
+                "provider": "intervals_icu",
+                "upload_status": "failed",
+                "schedule_status": "failed",
+                "message": device_providers._sanitize_provider_error(str(exc)) or "Error enviando sesión vía Intervals.icu.",
+            }
     with garmin_client.garmin_user_context(owner):
         res = garmin_client.send_workout_to_garmin_watch(workout)
     return res
@@ -2996,9 +3008,13 @@ def _get_or_create_locked_weekly_plan(
                     refreshed = _refresh_locked_plan_progress(locked_plan, history)
                     if sync_garmin:
                         return _sync_weekly_plan_to_garmin_calendar(refreshed)
+                    import device_providers
                     readonly = garmin_client.is_garmin_readonly()
                     refreshed["garmin_readonly"] = readonly
-                    refreshed["garmin_write_ready"] = bool(garmin_client.has_garmin_write_session() and not readonly)
+                    refreshed["garmin_write_ready"] = bool(
+                        (garmin_client.has_garmin_write_session() or device_providers.has_intervals_write_bridge("aaron"))
+                        and not readonly
+                    )
                     return refreshed
             except Exception:
                 pass
@@ -3024,9 +3040,13 @@ def _get_or_create_locked_weekly_plan(
         pass
     if sync_garmin:
         return _sync_weekly_plan_to_garmin_calendar(plan)
+    import device_providers
     readonly = garmin_client.is_garmin_readonly()
     plan["garmin_readonly"] = readonly
-    plan["garmin_write_ready"] = bool(garmin_client.has_garmin_write_session() and not readonly)
+    plan["garmin_write_ready"] = bool(
+        (garmin_client.has_garmin_write_session() or device_providers.has_intervals_write_bridge("aaron"))
+        and not readonly
+    )
     return plan
 
 
@@ -3175,8 +3195,10 @@ async def get_plan_semanal():
     return plan
 
 
-@app.post("/api/training/sync-garmin-calendar", dependencies=[Depends(require_owner_session)])
-async def post_sync_weekly_to_garmin():
+@app.post("/api/training/sync-garmin-calendar")
+async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)):
+    import device_providers
+
     if garmin_client.is_garmin_readonly():
         return {
             "status": "readonly_blocked",
@@ -3193,10 +3215,11 @@ async def post_sync_weekly_to_garmin():
                 "errors_count": 0,
             },
         }
-    if not garmin_client.has_garmin_write_session():
+    use_intervals_bridge = (not bool(garmin_client._get_official_oauth2_token(user_id=owner))) and device_providers.has_intervals_write_bridge(owner)
+    if not use_intervals_bridge and not garmin_client.has_garmin_write_session(user_id=owner):
         return {
             "status": "needs_garmin_login",
-            "message": "Para programar automáticamente en el calendario de Garmin Connect, vincula tu email y contraseña en Perfil → Garmin Connect (la clave GCDC_ es solo lectura).",
+            "message": "Para programar automáticamente en el calendario de Garmin Connect, conecta tu API Key personal de Intervals.icu o vincula Garmin en Perfil.",
             "scheduled_count": 0,
             "sync_summary": {
                 "checked_count": 0,
@@ -3244,7 +3267,10 @@ async def post_sync_weekly_to_garmin():
         except Exception:
             plan = built_plan
 
-    result = _sync_weekly_plan_sessions(plan)
+    if use_intervals_bridge:
+        result = device_providers.sync_weekly_plan_via_intervals(owner, plan)
+    else:
+        result = _sync_weekly_plan_sessions(plan)
     plan = result["plan"]
     sm = result["summary"]
     errors = sm["errors"]
@@ -3603,6 +3629,35 @@ async def api_connect_device_manual_token(
     tok = (payload.access_token or "").strip()
     if len(tok) < 6:
         raise HTTPException(status_code=400, detail="Token de acceso inválido")
+    if prov.provider_id == "intervals_icu":
+        clean_tok = tok if tok.startswith("apikey:") else f"apikey:{tok}"
+        try:
+            verified = prov.on_connected(
+                owner,
+                clean_tok,
+                {
+                    "access_token": clean_tok,
+                    "account_label": payload.account_label,
+                    "external_user_id": payload.external_user_id,
+                },
+            )
+        except Exception as exc:
+            safe_err = device_providers._sanitize_provider_error(str(exc)) or "API Key de Intervals.icu inválida"
+            raise HTTPException(status_code=400, detail=safe_err)
+        res = database.upsert_device_connection_oauth(
+            owner,
+            prov.provider_id,
+            status="connected",
+            auth_type="api_key",
+            account_label=verified.get("account_label") or prov.display_name,
+            access_token_enc=device_providers.encrypt_oauth_token(clean_tok),
+            refresh_token_enc=None,
+            external_user_id=verified.get("external_user_id"),
+            scopes=verified.get("scopes") or "ACTIVITY:READ WELLNESS:READ CALENDAR:WRITE",
+            last_error=None,
+        )
+        invalidate_dashboard_cache()
+        return {"status": "ok", "provider": prov.provider_id, "connection": res}
     res = database.upsert_device_connection_oauth(
         owner,
         prov.provider_id,
