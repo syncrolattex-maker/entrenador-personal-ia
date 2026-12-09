@@ -4912,7 +4912,7 @@ async function loadMultiDeviceProviders() {
       const caps = [p.supports_read ? "Lectura" : null, p.supports_write ? "Envío" : null, p.supports_webhooks ? "Webhooks" : null].filter(Boolean).join(" · ");
       sub.textContent = p.connected
         ? `Conectado${p.last_sync_at ? " · Último sync " + String(p.last_sync_at).slice(0, 10) : ""}`
-        : `${caps}${p.configured || p.provider === "garmin" ? "" : " · Próximamente"}`;
+        : `${caps}`;
       left.appendChild(title);
       left.appendChild(sub);
 
@@ -4942,7 +4942,7 @@ async function loadMultiDeviceProviders() {
         discBtn.textContent = "Desconectar";
         discBtn.onclick = () => disconnectDeviceProvider(p.provider);
         actions.appendChild(discBtn);
-      } else if (p.configured || p.provider === "garmin") {
+      } else {
         const connBtn = document.createElement("button");
         connBtn.type = "button";
         connBtn.className = "strava-chip-btn";
@@ -4951,13 +4951,6 @@ async function loadMultiDeviceProviders() {
         connBtn.textContent = "Conectar";
         connBtn.onclick = () => openDeviceConnectFlow(p);
         actions.appendChild(connBtn);
-      } else {
-        const badge = document.createElement("span");
-        badge.className = "pill-tag";
-        badge.style.fontSize = "0.72rem";
-        badge.style.opacity = "0.72";
-        badge.textContent = "OAuth pendiente";
-        actions.appendChild(badge);
       }
 
       row.appendChild(leftWrap);
@@ -4977,7 +4970,9 @@ function openDeviceConnectFlow(p) {
     if (gCard) gCard.scrollIntoView({ behavior: "smooth", block: "center" });
     const gInput = document.getElementById("garmin-email-input") || document.getElementById("garmin-apikey-input");
     if (gInput) gInput.focus();
+    return;
   }
+  connectDeviceProvider(p.provider);
 }
 
 async function connectDeviceProvider(provider) {
