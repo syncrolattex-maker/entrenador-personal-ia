@@ -525,6 +525,62 @@ def _ensure_multidevice_tables(cur, is_pg: bool, id_col: str) -> None:
                 cur.execute(f"ALTER TABLE segments ADD COLUMN {col_name} {col_type}")
 
     _ensure_phase6_tables(cur, id_col)
+    _ensure_user_isolation_and_oauth_v5(cur, is_pg)
+    _ensure_user_isolation_and_oauth_v5(cur, is_pg)
+
+
+def _add_cols_if_table_exists(cur, is_pg: bool, table_name: str, cols: List[Tuple[str, str]]) -> None:
+    if not _table_exists(cur, is_pg, table_name):
+        return
+    if is_pg:
+        for col_name, col_type in cols:
+            cur.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+    else:
+        cur.execute(f"PRAGMA table_info({table_name})")
+        existing = {r[1] for r in cur.fetchall()}
+        for col_name, col_type in cols:
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+
+
+def _ensure_user_isolation_and_oauth_v5(cur, is_pg: bool) -> None:
+    """Idempotent v5 migration: OAuth2 columns on device_connections + user_id isolation across user tables."""
+    oauth_cols = [
+        ("auth_type", "TEXT DEFAULT 'oauth2'"),
+        ("access_token_enc", "TEXT"),
+        ("refresh_token_enc", "TEXT"),
+        ("expires_at", "TEXT"),
+        ("external_user_id", "TEXT"),
+        ("scopes", "TEXT"),
+        ("last_sync_at", "TEXT"),
+        ("last_error", "TEXT"),
+    ]
+    _add_cols_if_table_exists(cur, is_pg, "device_connections", oauth_cols)
+
+    for tbl in (
+        "routes",
+        "privacy_zones",
+        "training_goals",
+        "gear",
+        "personal_records",
+        "daily_summaries",
+        "daily_wellness",
+        "daily_checkins",
+        "activity_streams",
+        "segment_efforts",
+    ):
+        _add_cols_if_table_exists(cur, is_pg, tbl, [("user_id", "TEXT DEFAULT 'aaron'")])
+
+    _exec_ddl_savepoint(
+        cur,
+        is_pg,
+        "sp_idx_dev_conn_v5",
+        lambda: cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_device_connections_user_provider "
+            "ON device_connections(user_id, provider)"
+        ),
+        "Device connections index",
+    )
 
 
 def init_db() -> None:
@@ -574,7 +630,7 @@ def init_db() -> None:
                 coach_v1_ok = ver_map.get("schema_version_coach_v1") == "1"
                 adaptive_v1_ok = ver_map.get("schema_version_adaptive_v1") == "2"
                 autonomous_v1_ok = ver_map.get("schema_version_autonomous_coach_v1") == "1"
-                multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "4"
+                multidevice_v1_ok = ver_map.get("schema_version_multidevice_v1") == "5"
             except Exception:
                 try:
                     conn.rollback()
@@ -597,7 +653,7 @@ def init_db() -> None:
                         versions_to_record.append(("schema_version_autonomous_coach_v1", "1"))
                     if not multidevice_v1_ok:
                         _ensure_multidevice_tables(cur, is_pg, id_col)
-                        versions_to_record.append(("schema_version_multidevice_v1", "4"))
+                        versions_to_record.append(("schema_version_multidevice_v1", "5"))
 
                     for v_key, v_val in versions_to_record:
                         cur.execute(
@@ -868,6 +924,7 @@ def _init_db_full_schema(cur, conn, is_pg: bool, id_col: str, ph: str) -> None:
     _exec_ddl_savepoint(cur, is_pg, "sp_gear_mig", _migrate_gear_cols, "Gear migration")
 
     _ensure_phase6_tables(cur, id_col)
+    _ensure_user_isolation_and_oauth_v5(cur, is_pg)
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (
@@ -1043,7 +1100,7 @@ def _init_db_full_schema(cur, conn, is_pg: bool, id_col: str, ph: str) -> None:
         "schema_version_autonomous_coach_v1",
         "schema_version_multidevice_v1",
     ):
-        ver_val = "4" if ver_key == "schema_version_multidevice_v1" else ("2" if ver_key == "schema_version_adaptive_v1" else "1")
+        ver_val = "5" if ver_key == "schema_version_multidevice_v1" else ("2" if ver_key == "schema_version_adaptive_v1" else "1")
         cur.execute(
             f"INSERT INTO app_settings (key, value) VALUES ({ph}, {ph}) "
             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -1592,7 +1649,12 @@ def get_device_connections(user_id: str = "aaron") -> List[Dict[str, Any]]:
         p = _ph(conn)
         uid = str(user_id or "aaron").strip() or "aaron"
         cur.execute(
-            f"SELECT user_id, provider, status, account_label, metadata_json, created_at, updated_at FROM device_connections WHERE user_id = {p} ORDER BY updated_at DESC",
+            f"""SELECT user_id, provider, status, account_label, auth_type, expires_at,
+                       external_user_id, scopes, last_sync_at, last_error, metadata_json,
+                       created_at, updated_at
+                FROM device_connections
+                WHERE user_id = {p}
+                ORDER BY updated_at DESC""",
             (uid,),
         )
         rows = _rows_to_dicts(cur, cur.fetchall())
@@ -1608,12 +1670,116 @@ def get_device_connections(user_id: str = "aaron") -> List[Dict[str, Any]]:
             "user_id": r["user_id"],
             "provider": r["provider"],
             "status": r["status"],
+            "auth_type": r.get("auth_type") or "oauth2",
             "account_label": r.get("account_label"),
+            "expires_at": r.get("expires_at"),
+            "external_user_id": r.get("external_user_id"),
+            "scopes": r.get("scopes"),
+            "last_sync_at": r.get("last_sync_at"),
+            "last_error": r.get("last_error"),
             "metadata": meta,
             "created_at": r.get("created_at"),
             "updated_at": r.get("updated_at"),
         })
     return out
+
+
+def upsert_device_connection_oauth(
+    user_id: str,
+    provider: str,
+    *,
+    status: str = "connected",
+    auth_type: str = "oauth2",
+    account_label: Optional[str] = None,
+    access_token_enc: Optional[str] = None,
+    refresh_token_enc: Optional[str] = None,
+    expires_at: Optional[str] = None,
+    external_user_id: Optional[str] = None,
+    scopes: Optional[str] = None,
+    last_sync_at: Optional[str] = None,
+    last_error: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Stores or updates encrypted OAuth2 credentials and connection metadata per (user_id, provider)."""
+    from datetime import datetime, timezone
+    init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
+    prov = str(provider or "").strip().lower()
+    if not prov:
+        raise ValueError("provider es obligatorio")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    meta_json = json.dumps(metadata or {})
+
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"""
+            INSERT INTO device_connections (
+                user_id, provider, status, auth_type, account_label,
+                access_token_enc, refresh_token_enc, expires_at,
+                external_user_id, scopes, last_sync_at, last_error,
+                metadata_json, created_at, updated_at
+            )
+            VALUES ({','.join([p]*15)})
+            ON CONFLICT(user_id, provider) DO UPDATE SET
+                status = EXCLUDED.status,
+                auth_type = EXCLUDED.auth_type,
+                account_label = COALESCE(EXCLUDED.account_label, device_connections.account_label),
+                access_token_enc = COALESCE(EXCLUDED.access_token_enc, device_connections.access_token_enc),
+                refresh_token_enc = COALESCE(EXCLUDED.refresh_token_enc, device_connections.refresh_token_enc),
+                expires_at = COALESCE(EXCLUDED.expires_at, device_connections.expires_at),
+                external_user_id = COALESCE(EXCLUDED.external_user_id, device_connections.external_user_id),
+                scopes = COALESCE(EXCLUDED.scopes, device_connections.scopes),
+                last_sync_at = COALESCE(EXCLUDED.last_sync_at, device_connections.last_sync_at),
+                last_error = EXCLUDED.last_error,
+                metadata_json = EXCLUDED.metadata_json,
+                updated_at = EXCLUDED.updated_at
+            """,
+            (
+                uid, prov, status, auth_type, account_label,
+                access_token_enc, refresh_token_enc, expires_at,
+                external_user_id, scopes, last_sync_at, last_error,
+                meta_json, now_iso, now_iso,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "user_id": uid,
+        "provider": prov,
+        "status": status,
+        "auth_type": auth_type,
+        "account_label": account_label,
+        "expires_at": expires_at,
+        "external_user_id": external_user_id,
+        "scopes": scopes,
+        "last_sync_at": last_sync_at,
+        "last_error": last_error,
+        "updated_at": now_iso,
+    }
+
+
+def get_device_connection_oauth(user_id: str, provider: str) -> Optional[Dict[str, Any]]:
+    """Fetches a single user's provider row including encrypted token fields (for server-side use only)."""
+    init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
+    prov = str(provider or "").strip().lower()
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"SELECT * FROM device_connections WHERE user_id = {p} AND provider = {p}",
+            (uid, prov),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return rows[0] if rows else None
+    finally:
+        conn.close()
 
 
 def disconnect_device_connection(user_id: str, provider: str) -> bool:
@@ -2011,33 +2177,39 @@ def get_activities_paginated(
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     include_polyline: bool = True,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Optimized paginated query with optional sport/date filters; never loads activity_streams."""
+    """Optimized paginated query with optional sport/date/user_id filters; never loads activity_streams."""
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
 
-    clauses = []
-    params: List[Any] = []
-    if sport_type and sport_type not in ("Todo", "all", ""):
-        clauses.append(f"sport_type = {p}")
-        params.append(sport_type)
-    if date_from:
-        clauses.append(f"start_date >= {p}")
-        params.append(date_from[:10])
-    if date_to:
-        clauses.append(f"start_date <= {p}")
-        params.append(f"{date_to[:10]}Z")
+        clauses = []
+        params: List[Any] = []
+        if user_id:
+            clauses.append(f"user_id = {p}")
+            params.append(str(user_id).strip())
+        if sport_type and sport_type not in ("Todo", "all", ""):
+            clauses.append(f"sport_type = {p}")
+            params.append(sport_type)
+        if date_from:
+            clauses.append(f"start_date >= {p}")
+            params.append(date_from[:10])
+        if date_to:
+            clauses.append(f"start_date <= {p}")
+            params.append(f"{date_to[:10]}Z")
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    cols = f"{_ACT_COLS_NO_POLY}, polyline_json" if include_polyline else _ACT_COLS_NO_POLY
-    cur.execute(
-        f"SELECT {cols}, COUNT(*) OVER() AS _total_count FROM activities {where_sql} ORDER BY start_date DESC LIMIT {p} OFFSET {p}",
-        tuple(params + [limit, offset]),
-    )
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cols = f"{_ACT_COLS_NO_POLY}, polyline_json" if include_polyline else _ACT_COLS_NO_POLY
+        cur.execute(
+            f"SELECT {cols}, COUNT(*) OVER() AS _total_count FROM activities {where_sql} ORDER BY start_date DESC LIMIT {p} OFFSET {p}",
+            tuple(params + [limit, offset]),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
     total_count = int(rows[0]["_total_count"]) if rows else 0
     for r in rows:
@@ -2098,23 +2270,32 @@ def get_daily_summaries(date_from: Optional[str] = None, date_to: Optional[str] 
     return rows
 
 
-def get_activities_for_analytics(days: int = 730) -> List[Dict[str, Any]]:
+def get_activities_for_analytics(days: int = 730, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Lightweight projection (no polylines or raw payloads) for analytics_engine."""
     from datetime import timedelta
     init_db()
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(
-        f"SELECT external_id, source, sport_type, name, start_date, distance_km, duration_min, "
-        f"elevation_gain, elevation_loss, avg_hr, max_hr, relative_effort, avg_cadence, avg_power_w "
-        f"FROM activities WHERE start_date >= {p} ORDER BY start_date DESC",
-        (cutoff,),
-    )
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(
+                f"SELECT external_id, source, sport_type, name, start_date, distance_km, duration_min, "
+                f"elevation_gain, elevation_loss, avg_hr, max_hr, relative_effort, avg_cadence, avg_power_w "
+                f"FROM activities WHERE user_id = {p} AND start_date >= {p} ORDER BY start_date DESC",
+                (str(user_id).strip(), cutoff),
+            )
+        else:
+            cur.execute(
+                f"SELECT external_id, source, sport_type, name, start_date, distance_km, duration_min, "
+                f"elevation_gain, elevation_loss, avg_hr, max_hr, relative_effort, avg_cadence, avg_power_w "
+                f"FROM activities WHERE start_date >= {p} ORDER BY start_date DESC",
+                (cutoff,),
+            )
+        return _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
 
 def get_cached_hr_zones(limit: int = 150) -> List[Dict[str, Any]]:
@@ -2179,12 +2360,18 @@ def get_streamed_activity_ids() -> set:
     return ids
 
 
-def get_activity_detail(external_id: str) -> Optional[Dict[str, Any]]:
+def get_activity_detail(external_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     init_db()
     conn = _get_conn()
     cur = conn.cursor()
     p = _ph(conn)
-    cur.execute(f"SELECT * FROM activities WHERE external_id = {p}", (str(external_id),))
+    if user_id:
+        cur.execute(
+            f"SELECT * FROM activities WHERE external_id = {p} AND user_id = {p}",
+            (str(external_id), str(user_id).strip()),
+        )
+    else:
+        cur.execute(f"SELECT * FROM activities WHERE external_id = {p}", (str(external_id),))
     act_rows = _rows_to_dicts(cur, cur.fetchall())
     if not act_rows:
         conn.close()
@@ -2801,34 +2988,37 @@ def get_personal_heatmap_data(
     sport_type: Optional[str] = None,
     days: Optional[int] = None,
     ref_date: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Loads stored GPS polylines and builds the personal heatmap payload."""
     import analytics_engine
 
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
 
-    sport_filter = (sport_type or "").strip().lower()
-    if sport_filter and sport_filter not in ("all", "todos", "todo"):
+        clauses = ["polyline_json IS NOT NULL"]
+        params: List[Any] = []
+        if user_id:
+            clauses.append(f"user_id = {p}")
+            params.append(str(user_id).strip())
+        sport_filter = (sport_type or "").strip().lower()
+        if sport_filter and sport_filter not in ("all", "todos", "todo"):
+            clauses.append(f"LOWER(sport_type) = {p}")
+            params.append(sport_filter)
+
         cur.execute(
             f"""SELECT external_id, name, sport_type, distance_km, start_date, polyline_json
                 FROM activities
-                WHERE polyline_json IS NOT NULL AND LOWER(sport_type) = {p}
+                WHERE {' AND '.join(clauses)}
                 ORDER BY start_date DESC""",
-            (sport_filter,),
+            tuple(params),
         )
-    else:
-        cur.execute(
-            """SELECT external_id, name, sport_type, distance_km, start_date, polyline_json
-               FROM activities
-               WHERE polyline_json IS NOT NULL
-               ORDER BY start_date DESC"""
-        )
-
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
     parsed_acts: List[Dict[str, Any]] = []
     for r in rows:
@@ -2854,49 +3044,63 @@ def get_personal_heatmap_data(
     )
 
 
-def save_privacy_zone(label: str, lat: float, lon: float, radius_m: float = 250.0) -> Dict[str, Any]:
+def save_privacy_zone(label: str, lat: float, lon: float, radius_m: float = 250.0, user_id: str = "aaron") -> Dict[str, Any]:
+    init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        now_str = datetime.now().isoformat()
+        cur.execute(
+            f"INSERT INTO privacy_zones (label, lat, lon, radius_m, enabled, created_at, user_id) VALUES ({','.join([p]*7)})",
+            ((label or "Casa").strip(), float(lat), float(lon), max(50.0, float(radius_m or 250.0)), 1, now_str, uid),
+        )
+        cur.execute("SELECT MAX(id) FROM privacy_zones")
+        row = cur.fetchone()
+        zone_id = int(row[0]) if row and row[0] is not None else None
+        conn.commit()
+        return {"status": "ok", "id": zone_id, "label": (label or "Casa").strip()}
+    finally:
+        conn.close()
+
+
+def get_privacy_zones(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    now_str = datetime.now().isoformat()
-    cur.execute(
-        f"INSERT INTO privacy_zones (label, lat, lon, radius_m, enabled, created_at) VALUES ({','.join([p]*6)})",
-        ((label or "Casa").strip(), float(lat), float(lon), max(50.0, float(radius_m or 250.0)), 1, now_str),
-    )
-    cur.execute("SELECT MAX(id) FROM privacy_zones")
-    row = cur.fetchone()
-    zone_id = int(row[0]) if row and row[0] is not None else None
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "id": zone_id, "label": (label or "Casa").strip()}
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(f"SELECT * FROM privacy_zones WHERE user_id = {p} ORDER BY id DESC", (str(user_id).strip(),))
+        else:
+            cur.execute("SELECT * FROM privacy_zones ORDER BY id DESC")
+        return _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
 
-def get_privacy_zones() -> List[Dict[str, Any]]:
+def delete_privacy_zone(zone_id: int, user_id: Optional[str] = None) -> Dict[str, Any]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM privacy_zones ORDER BY id DESC")
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(f"DELETE FROM privacy_zones WHERE id = {p} AND user_id = {p}", (int(zone_id), str(user_id).strip()))
+        else:
+            cur.execute(f"DELETE FROM privacy_zones WHERE id = {p}", (int(zone_id),))
+        conn.commit()
+        return {"status": "ok", "deleted_id": int(zone_id)}
+    finally:
+        conn.close()
 
 
-def delete_privacy_zone(zone_id: int) -> Dict[str, Any]:
-    init_db()
-    conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(f"DELETE FROM privacy_zones WHERE id = {p}", (int(zone_id),))
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "deleted_id": int(zone_id)}
-
-
-def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool = True) -> Dict[str, Any]:
+def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool = True, user_id: str = "aaron") -> Dict[str, Any]:
     import analytics_engine
 
-    act = get_activity_detail(str(activity_id))
+    uid = str(user_id or "aaron").strip() or "aaron"
+    act = get_activity_detail(str(activity_id), user_id=uid if user_id else None)
     if not act:
         raise ValueError("Actividad no encontrada")
     poly = act.get("polyline") or []
@@ -2908,7 +3112,7 @@ def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool 
         elevs = None
 
     if apply_privacy:
-        zones = get_privacy_zones()
+        zones = get_privacy_zones(user_id=uid)
         poly, elevs = analytics_engine.trim_polyline_privacy(poly, elevs, zones)
 
     profile = analytics_engine.compute_route_profile(poly, elevs)
@@ -2917,29 +3121,32 @@ def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool 
 
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(
-        f"""INSERT INTO routes
-            (name, sport_type, distance_m, elevation_gain, elevation_loss, polyline_json, elevations_json, source_activity_id, created_at)
-            VALUES ({','.join([p]*9)})""",
-        (
-            name.strip(),
-            sport,
-            profile["distance_m"],
-            profile["elevation_gain"],
-            profile["elevation_loss"],
-            json.dumps(poly),
-            json.dumps(elevs) if elevs else None,
-            str(activity_id),
-            now_str,
-        ),
-    )
-    cur.execute("SELECT MAX(id) FROM routes")
-    row = cur.fetchone()
-    route_id = int(row[0]) if row and row[0] is not None else None
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"""INSERT INTO routes
+                (name, sport_type, distance_m, elevation_gain, elevation_loss, polyline_json, elevations_json, source_activity_id, created_at, user_id)
+                VALUES ({','.join([p]*10)})""",
+            (
+                name.strip(),
+                sport,
+                profile["distance_m"],
+                profile["elevation_gain"],
+                profile["elevation_loss"],
+                json.dumps(poly),
+                json.dumps(elevs) if elevs else None,
+                str(activity_id),
+                now_str,
+                uid,
+            ),
+        )
+        cur.execute("SELECT MAX(id) FROM routes")
+        row = cur.fetchone()
+        route_id = int(row[0]) if row and row[0] is not None else None
+        conn.commit()
+    finally:
+        conn.close()
 
     return {
         "status": "ok",
@@ -2950,15 +3157,21 @@ def create_route_from_activity(name: str, activity_id: str, apply_privacy: bool 
     }
 
 
-def get_routes() -> List[Dict[str, Any]]:
+def get_routes(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     import analytics_engine
 
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM routes ORDER BY id DESC")
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(f"SELECT * FROM routes WHERE user_id = {p} ORDER BY id DESC", (str(user_id).strip(),))
+        else:
+            cur.execute("SELECT * FROM routes ORDER BY id DESC")
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
     for r in rows:
         try:
@@ -2974,16 +3187,21 @@ def get_routes() -> List[Dict[str, Any]]:
     return rows
 
 
-def get_route_gpx(route_id: int, apply_privacy: bool = True) -> Optional[Tuple[str, str]]:
+def get_route_gpx(route_id: int, apply_privacy: bool = True, user_id: Optional[str] = None) -> Optional[Tuple[str, str]]:
     import analytics_engine
 
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(f"SELECT * FROM routes WHERE id = {p}", (int(route_id),))
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(f"SELECT * FROM routes WHERE id = {p} AND user_id = {p}", (int(route_id), str(user_id).strip()))
+        else:
+            cur.execute(f"SELECT * FROM routes WHERE id = {p}", (int(route_id),))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
     if not rows:
         return None
     r = rows[0]
@@ -2997,7 +3215,7 @@ def get_route_gpx(route_id: int, apply_privacy: bool = True) -> Optional[Tuple[s
         elevs = None
 
     if apply_privacy:
-        zones = get_privacy_zones()
+        zones = get_privacy_zones(user_id=r.get("user_id") or user_id)
         poly, elevs = analytics_engine.trim_polyline_privacy(poly, elevs, zones)
 
     gpx_xml = analytics_engine.build_gpx_xml(r.get("name") or "Ruta", r.get("sport_type") or "running", poly, elevs)
@@ -3011,56 +3229,77 @@ def save_training_goal(
     target_km: float = 0.0,
     target_sessions: int = 0,
     label: str = "",
+    user_id: str = "aaron",
 ) -> Dict[str, Any]:
     init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    now_str = datetime.now().isoformat()
-    clean_period = "monthly" if str(period or "").lower() == "monthly" else "weekly"
-    clean_sport = (sport_type or "all").strip().lower()
-    clean_label = (label or f"Objetivo {clean_period} ({clean_sport})").strip()
-    cur.execute(
-        f"""INSERT INTO training_goals (period, sport_type, target_km, target_sessions, label, active, created_at)
-            VALUES ({','.join([p]*7)})""",
-        (clean_period, clean_sport, float(target_km or 0.0), int(target_sessions or 0), clean_label, 1, now_str),
-    )
-    cur.execute("SELECT MAX(id) FROM training_goals")
-    row = cur.fetchone()
-    goal_id = int(row[0]) if row and row[0] is not None else None
-    conn.commit()
-    conn.close()
-    return {"status": "ok", "id": goal_id, "label": clean_label}
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        now_str = datetime.now().isoformat()
+        clean_period = "monthly" if str(period or "").lower() == "monthly" else "weekly"
+        clean_sport = (sport_type or "all").strip().lower()
+        clean_label = (label or f"Objetivo {clean_period} ({clean_sport})").strip()
+        cur.execute(
+            f"""INSERT INTO training_goals (period, sport_type, target_km, target_sessions, label, active, created_at, user_id)
+                VALUES ({','.join([p]*8)})""",
+            (clean_period, clean_sport, float(target_km or 0.0), int(target_sessions or 0), clean_label, 1, now_str, uid),
+        )
+        cur.execute("SELECT MAX(id) FROM training_goals")
+        row = cur.fetchone()
+        goal_id = int(row[0]) if row and row[0] is not None else None
+        conn.commit()
+        return {"status": "ok", "id": goal_id, "label": clean_label}
+    finally:
+        conn.close()
 
 
-def get_training_goals() -> List[Dict[str, Any]]:
+def get_training_goals(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM training_goals WHERE active = 1 ORDER BY id DESC")
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(
+                f"SELECT * FROM training_goals WHERE active = 1 AND user_id = {p} ORDER BY id DESC",
+                (str(user_id).strip(),),
+            )
+        else:
+            cur.execute("SELECT * FROM training_goals WHERE active = 1 ORDER BY id DESC")
+        return _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
 
-def get_upward_trend_report(ref_date: Optional[str] = None) -> Dict[str, Any]:
+def get_upward_trend_report(ref_date: Optional[str] = None, user_id: Optional[str] = None) -> Dict[str, Any]:
     import analytics_engine
 
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT external_id, sport_type, distance_km, duration_min, start_date FROM activities ORDER BY start_date DESC LIMIT 400")
-    acts = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(
+                f"SELECT external_id, sport_type, distance_km, duration_min, start_date FROM activities WHERE user_id = {p} ORDER BY start_date DESC LIMIT 400",
+                (str(user_id).strip(),),
+            )
+        else:
+            cur.execute("SELECT external_id, sport_type, distance_km, duration_min, start_date FROM activities ORDER BY start_date DESC LIMIT 400")
+        acts = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
 
-    goals = get_training_goals()
+    goals = get_training_goals(user_id=user_id)
     return analytics_engine.evaluate_upward_trend_and_goals(acts, goals=goals, ref_date=ref_date)
 
 
-def get_gear_wear_alerts() -> List[Dict[str, Any]]:
+def get_gear_wear_alerts(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     import analytics_engine
 
-    gear = get_gear_list()
+    gear = get_gear_list(user_id=user_id)
     return analytics_engine.evaluate_gear_wear_alerts(gear)
 
 
@@ -3074,33 +3313,42 @@ def get_personal_records() -> List[Dict[str, Any]]:
     return rows
 
 
-def get_gear_list() -> List[Dict[str, Any]]:
+def get_gear_list(user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM gear ORDER BY id ASC")
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        if user_id:
+            cur.execute(f"SELECT * FROM gear WHERE user_id = {p} ORDER BY id ASC", (str(user_id).strip(),))
+        else:
+            cur.execute("SELECT * FROM gear ORDER BY id ASC")
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
     for r in rows:
         r["total_km"] = round(float(r.get("initial_km") or 0) + float(r.get("logged_km") or 0), 1)
     return rows
 
 
-def add_or_update_gear(name: str, gear_type: str, brand: str, initial_km: float, alert_km: float) -> List[Dict[str, Any]]:
+def add_or_update_gear(name: str, gear_type: str, brand: str, initial_km: float, alert_km: float, user_id: str = "aaron") -> List[Dict[str, Any]]:
     init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    today_str = date.today().isoformat()
-    cur.execute(
-        f"INSERT INTO gear (name, gear_type, brand, initial_km, logged_km, alert_km, active, created_at) VALUES ({','.join([p]*8)})",
-        (name, gear_type, brand, float(initial_km), 0.0, float(alert_km), 1, today_str),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        today_str = date.today().isoformat()
+        cur.execute(
+            f"INSERT INTO gear (name, gear_type, brand, initial_km, logged_km, alert_km, active, created_at, user_id) VALUES ({','.join([p]*9)})",
+            (name, gear_type, brand, float(initial_km), 0.0, float(alert_km), 1, today_str, uid),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     recalculate_gear_and_prs()
-    return get_gear_list()
+    return get_gear_list(user_id=uid if user_id else None)
 
 
 def get_setting(key: str) -> Optional[str]:

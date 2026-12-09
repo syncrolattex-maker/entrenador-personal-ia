@@ -118,6 +118,7 @@ async def require_owner_session(
             raise
         except Exception:
             pass
+    request.state.auth_user = auth_athlete
     return auth_athlete
 
 from datetime import datetime, timedelta
@@ -3515,6 +3516,39 @@ async def api_list_devices(request: Request):
                 "mode": "import",
             })
     return {"status": "ok", "user_id": owner, "devices": providers}
+
+
+@app.get("/api/devices/providers", dependencies=[Depends(require_owner_session)])
+async def api_list_device_providers(request: Request):
+    import device_providers
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    return {
+        "status": "ok",
+        "user_id": owner,
+        "providers": device_providers.REGISTRY.get_user_provider_matrix(owner),
+    }
+
+
+@app.get("/api/devices/{provider}/authorize", dependencies=[Depends(require_owner_session)])
+async def api_authorize_device_provider(provider: str, request: Request, redirect_uri: str = ""):
+    import device_providers
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    prov = device_providers.REGISTRY.get(provider)
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveedor no soportado")
+    cb = redirect_uri.strip() or str(request.url_for("api_list_device_providers")).replace("/providers", f"/{prov.provider_id}/callback")
+    try:
+        auth_url = prov.get_authorize_url(user_id=owner, redirect_uri=cb)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"status": "ok", "provider": prov.provider_id, "authorize_url": auth_url}
+
+
+@app.delete("/api/devices/{provider}", dependencies=[Depends(require_owner_session)])
+async def api_disconnect_device_provider(provider: str, request: Request):
+    owner = getattr(request.state, "auth_user", "aaron") or "aaron"
+    changed = database.disconnect_device_connection(owner, provider)
+    return {"status": "ok", "provider": provider.lower(), "disconnected": changed}
 
 
 class AthleteProfileUpdatePayload(BaseModel):

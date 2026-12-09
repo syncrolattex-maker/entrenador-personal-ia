@@ -122,10 +122,10 @@ class PostgresMigrationsStabilizationTests(unittest.TestCase):
 
         for tbl in ("activities", "device_connections", "athlete_profiles", "segments", "routes", "privacy_zones", "training_goals"):
             self.assertIn(tbl, tables)
-        self.assertEqual(ver, "4")
+        self.assertEqual(ver, "5")
 
     def test_incremental_migrations_from_v1_v2_v3_and_preserve_data(self):
-        for old_ver in ("1", "2", "3"):
+        for old_ver in ("1", "2", "3", "4"):
             with self.subTest(old_ver=old_ver):
                 if database.LOCAL_DB_PATH.exists():
                     database.LOCAL_DB_PATH.unlink()
@@ -156,7 +156,7 @@ class PostgresMigrationsStabilizationTests(unittest.TestCase):
                 self.assertIn("privacy_zones", tables)
                 self.assertIn("training_goals", tables)
                 self.assertEqual(act_row[0], "Tirada Guardada")
-                self.assertEqual(new_ver, "4")
+                self.assertEqual(new_ver, "5")
 
     def test_legacy_without_activities_table_migrates_cleanly(self):
         self._seed_legacy_sqlite({"schema_version_garmin_sync_v3": "1"}, with_activities=False)
@@ -201,7 +201,7 @@ class PostgresMigrationsStabilizationTests(unittest.TestCase):
             "closed": 0,
             "tx_status": 0,
             "versions": {},
-            "fail_on": "ALTER TABLE gear ADD COLUMN",
+            "fail_on": "ALTER TABLE gear ADD COLUMN IF NOT EXISTS created_at",
         }
         fake_conn = _FakePgConn(state_sp)
         with patch.object(database, "_use_postgres", return_value=True), \
@@ -211,7 +211,7 @@ class PostgresMigrationsStabilizationTests(unittest.TestCase):
         self.assertEqual(state_sp["advisory_unlocks"], 1)
         self.assertEqual(state_sp["closed"], 1)
         self.assertIn("sp_gear_mig", state_sp["savepoint_rollbacks"])
-        self.assertEqual(state_sp["written_versions"].get("schema_version_multidevice_v1"), "4")
+        self.assertEqual(state_sp["written_versions"].get("schema_version_multidevice_v1"), "5")
 
         # 2. Fatal CREATE TABLE failure in incremental migration does NOT mark version and unlocks advisory lock
         database._DB_INITIALIZED = False
