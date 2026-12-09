@@ -4912,7 +4912,7 @@ async function loadMultiDeviceProviders() {
       const caps = [p.supports_read ? "Lectura" : null, p.supports_write ? "Envío" : null, p.supports_webhooks ? "Webhooks" : null].filter(Boolean).join(" · ");
       sub.textContent = p.connected
         ? `Conectado${p.last_sync_at ? " · Último sync " + String(p.last_sync_at).slice(0, 10) : ""}`
-        : `${caps} · Listo para vincular`;
+        : `${caps}${p.configured || p.provider === "garmin" ? "" : " · Próximamente"}`;
       left.appendChild(title);
       left.appendChild(sub);
 
@@ -4942,15 +4942,22 @@ async function loadMultiDeviceProviders() {
         discBtn.textContent = "Desconectar";
         discBtn.onclick = () => disconnectDeviceProvider(p.provider);
         actions.appendChild(discBtn);
-      } else {
+      } else if (p.configured || p.provider === "garmin") {
         const connBtn = document.createElement("button");
         connBtn.type = "button";
         connBtn.className = "strava-chip-btn";
         connBtn.style.fontSize = "0.74rem";
-        connBtn.style.padding = "5px 10px";
+        connBtn.style.padding = "5px 12px";
         connBtn.textContent = "Conectar";
         connBtn.onclick = () => openDeviceConnectFlow(p);
         actions.appendChild(connBtn);
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "pill-tag";
+        badge.style.fontSize = "0.72rem";
+        badge.style.opacity = "0.72";
+        badge.textContent = "OAuth pendiente";
+        actions.appendChild(badge);
       }
 
       row.appendChild(leftWrap);
@@ -4968,54 +4975,8 @@ function openDeviceConnectFlow(p) {
   if (p.provider === "garmin") {
     const gCard = document.getElementById("garmin-connect-card");
     if (gCard) gCard.scrollIntoView({ behavior: "smooth", block: "center" });
-    const gInput = document.getElementById("garmin-apikey-input") || document.getElementById("garmin-email-input");
+    const gInput = document.getElementById("garmin-email-input") || document.getElementById("garmin-apikey-input");
     if (gInput) gInput.focus();
-    return;
-  }
-  _selectedManualProvider = p.provider;
-  const box = document.getElementById("device-manual-connect-box");
-  const titleEl = document.getElementById("device-manual-title");
-  const hintEl = document.getElementById("device-manual-hint");
-  if (titleEl) titleEl.textContent = `Conectar ${p.display_name || p.provider}`;
-  if (hintEl) {
-    hintEl.textContent = `Pega tu token OAuth de ${p.display_name || p.provider} para sincronizar ya, o añade las credenciales de app en Vercel con callback /api/devices/${p.provider}/callback.`;
-  }
-  if (box) box.style.display = "flex";
-}
-
-async function submitManualDeviceToken() {
-  if (!_selectedManualProvider) return;
-  const tokenEl = document.getElementById("device-manual-access-token");
-  const refEl = document.getElementById("device-manual-refresh-token");
-  const labelEl = document.getElementById("device-manual-label");
-  const accessToken = (tokenEl ? tokenEl.value : "").trim();
-  if (!accessToken) {
-    showSuccessBanner("⚠️ Introduce el Access Token del dispositivo.");
-    return;
-  }
-  try {
-    const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(_selectedManualProvider)}/connect-token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        access_token: accessToken,
-        refresh_token: refEl && refEl.value ? refEl.value.trim() : null,
-        account_label: labelEl && labelEl.value ? labelEl.value.trim() : null,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      if (tokenEl) tokenEl.value = "";
-      if (refEl) refEl.value = "";
-      const box = document.getElementById("device-manual-connect-box");
-      if (box) box.style.display = "none";
-      showSuccessBanner(`✅ ${_selectedManualProvider.toUpperCase()} conectado correctamente.`);
-      await loadMultiDeviceProviders();
-      return;
-    }
-    showSuccessBanner(`⚠️ ${data.detail || "No se pudo vincular el token."}`);
-  } catch (e) {
-    showSuccessBanner("⚠️ Error de red vinculando el dispositivo.");
   }
 }
 
