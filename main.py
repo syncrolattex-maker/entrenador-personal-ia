@@ -3655,6 +3655,37 @@ async def api_provider_webhook_event(provider: str, request: Request):
         raise HTTPException(status_code=502, detail=f"Error procesando webhook {provider}: {exc}")
 
 
+@app.post("/api/devices/{provider}/push-workout")
+async def api_push_workout_to_provider(
+    provider: str,
+    workout: dict,
+    owner: str = Depends(require_owner_session),
+):
+    import device_providers
+
+    try:
+        return device_providers.publish_workout_to_provider(owner, provider, workout)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Error enviando entrenamiento a {provider}: {exc}")
+
+
+@app.post("/api/workouts/export-ics")
+async def api_export_workout_ics(
+    workout: dict,
+    owner: str = Depends(require_owner_session),
+):
+    import device_providers
+
+    ics_text = device_providers.export_workout_ics(workout)
+    return Response(
+        content=ics_text,
+        media_type="text/calendar",
+        headers={"Content-Disposition": 'attachment; filename="aaronfit_workout.ics"'},
+    )
+
+
 class AthleteProfileUpdatePayload(BaseModel):
     age: Optional[int] = None
     weight_kg: Optional[float] = None

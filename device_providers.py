@@ -349,6 +349,27 @@ class GarminOfficialProvider(_StandardOAuth2Provider):
                 return {"external_user_id": str(uid), "activity_id": str(aid or ""), "aspect": "create"}
         return None
 
+    def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+        import garmin_client
+        if garmin_client.is_garmin_readonly():
+            return {"status": "readonly_blocked", "message": "Modo solo lectura activo: escritura en Garmin bloqueada."}
+        steps = _build_universal_workout_steps(workout)
+        payload = {
+            "workoutName": str(workout.get("titulo") or workout.get("nombre") or "AaronFit Session")[:80],
+            "sport": _map_provider_sport(workout.get("tipo_sesion") or workout.get("tipo") or "Carrera"),
+            "steps": steps,
+        }
+        resp = requests.post(
+            "https://apis.garmin.com/training-api/workout/v2/workout",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Garmin Training API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        return {"status": "sent", "provider": "garmin", "external_workout_id": str(data.get("workoutId") or "")}
+
 
 class CorosOAuthProvider(_StandardOAuth2Provider):
     provider_id = "coros"
@@ -400,6 +421,25 @@ class CorosOAuthProvider(_StandardOAuth2Provider):
         aid = items[0].get("labelId") if isinstance(items, list) and items else ""
         return {"external_user_id": str(open_id), "activity_id": str(aid or ""), "aspect": "create"}
 
+    def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+        steps = _build_universal_workout_steps(workout)
+        payload = {
+            "name": str(workout.get("titulo") or workout.get("nombre") or "AaronFit Session")[:80],
+            "sportType": _map_provider_sport(workout.get("tipo_sesion") or workout.get("tipo") or "Carrera"),
+            "planDate": str(workout.get("fecha") or datetime.now(timezone.utc).date().isoformat())[:10],
+            "steps": steps,
+        }
+        resp = requests.post(
+            "https://open.coros.com/v2/coros/workout/add",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"COROS Workout API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        return {"status": "sent", "provider": "coros", "external_workout_id": str((data.get("data") or {}).get("id") or "")}
+
 
 class SuuntoOAuthProvider(_StandardOAuth2Provider):
     provider_id = "suunto"
@@ -446,6 +486,24 @@ class SuuntoOAuthProvider(_StandardOAuth2Provider):
                 "source": "Suunto",
             })
         return out
+
+    def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+        steps = _build_universal_workout_steps(workout)
+        payload = {
+            "name": str(workout.get("titulo") or workout.get("nombre") or "AaronFit Session")[:80],
+            "sport": _map_provider_sport(workout.get("tipo_sesion") or workout.get("tipo") or "Carrera"),
+            "steps": steps,
+        }
+        resp = requests.post(
+            "https://cloudapi.suunto.com/v2/workout",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Suunto Workout API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        return {"status": "sent", "provider": "suunto", "external_workout_id": str(data.get("id") or "")}
 
 
 class PolarOAuthProvider(_StandardOAuth2Provider):
@@ -510,6 +568,24 @@ class WahooOAuthProvider(_StandardOAuth2Provider):
             return None
         ws = payload.get("workout_summary") or {}
         return {"external_user_id": str(uid), "activity_id": str(ws.get("id") or ""), "aspect": "create"}
+
+    def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+        steps = _build_universal_workout_steps(workout)
+        payload = {
+            "name": str(workout.get("titulo") or workout.get("nombre") or "AaronFit Session")[:80],
+            "sport": _map_provider_sport(workout.get("tipo_sesion") or workout.get("tipo") or "Carrera"),
+            "steps": steps,
+        }
+        resp = requests.post(
+            "https://api.wahooligan.com/v1/workouts",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=15,
+        )
+        if not resp.ok:
+            raise RuntimeError(f"Wahoo Workout API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        return {"status": "sent", "provider": "wahoo", "external_workout_id": str(data.get("id") or "")}
 
 
 class ProviderRegistry:
@@ -664,3 +740,79 @@ def handle_provider_webhook(provider_id: str, payload: Dict[str, Any]) -> Dict[s
 
     sync_res = sync_provider_activities(user_id, prov.provider_id, limit=10)
     return {"status": "processed", "event": event, "sync": sync_res}
+
+
+def _map_provider_sport(tipo: str) -> str:
+    s = str(tipo or "").strip().lower()
+    if "bici" in s or "cycl" in s or "ride" in s:
+        return "CYCLING"
+    if "fuerza" in s or "strength" in s:
+        return "STRENGTH"
+    return "RUNNING"
+
+
+def _build_universal_workout_steps(workout: Dict[str, Any]) -> List[Dict[str, Any]]:
+    phases = workout.get("phases") or workout.get("bloques") or []
+    steps: List[Dict[str, Any]] = []
+    if isinstance(phases, list) and phases:
+        for idx, ph in enumerate(phases):
+            if not isinstance(ph, dict):
+                continue
+            dur_min = float(ph.get("duracion_min") or ph.get("duration_min") or 0.0)
+            steps.append({
+                "order": idx + 1,
+                "step_type": str(ph.get("tipo") or ph.get("fase") or "interval").lower(),
+                "name": str(ph.get("titulo") or ph.get("nombre") or f"Bloque {idx + 1}"),
+                "duration_sec": max(60, int(round(dur_min * 60.0))) if dur_min > 0 else 600,
+                "target_zone": str(ph.get("zona") or ph.get("objetivo") or ""),
+            })
+    if not steps:
+        total_min = float(workout.get("duracion_min") or workout.get("duracion_estimada_min") or 40.0)
+        steps.append({
+            "order": 1,
+            "step_type": "active",
+            "name": str(workout.get("titulo") or workout.get("nombre") or "Sesión Principal"),
+            "duration_sec": max(300, int(round(total_min * 60.0))),
+            "target_zone": str(workout.get("zona_objetivo") or ""),
+        })
+    return steps
+
+
+def publish_workout_to_provider(user_id: str, provider_id: str, workout: Dict[str, Any]) -> Dict[str, Any]:
+    """Publishes a structured AaronFit workout to any OAuth2 write-capable provider."""
+    prov = REGISTRY.get(provider_id)
+    if not prov:
+        raise ValueError(f"Proveedor no soportado: {provider_id}")
+    if not prov.supports_write:
+        raise ValueError(f"{prov.display_name} no soporta envío directo de entrenamientos.")
+    token = ensure_valid_access_token(user_id, prov.provider_id)
+    res = prov.push_workout(token, workout)
+    if res.get("status") == "sent":
+        res.setdefault("message", f"Sesión enviada correctamente a {prov.display_name}.")
+    return res
+
+
+def export_workout_ics(workout: Dict[str, Any]) -> str:
+    """Exports an AaronFit workout as a standard RFC-5545 .ics calendar event."""
+    title = str(workout.get("titulo") or workout.get("nombre") or "Entrenamiento AaronFit").replace("\n", " ").strip()
+    desc = str(workout.get("detalle") or workout.get("descripcion") or "Sesión planificada por AaronFit").replace("\n", "\\n").strip()
+    day_str = str(workout.get("fecha") or datetime.now(timezone.utc).date().isoformat())[:10].replace("-", "")
+    dur_min = max(15, int(round(float(workout.get("duracion_min") or workout.get("duracion_estimada_min") or 45))))
+    start_dt = datetime.strptime(day_str + "080000", "%Y%m%d%H%M%S")
+    end_dt = start_dt + timedelta(minutes=dur_min)
+    uid = hashlib.sha256(f"{day_str}:{title}".encode("utf-8")).hexdigest()[:16] + "@aaronfit"
+    return "\r\n".join([
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//AaronFit//Workout Export//ES",
+        "BEGIN:VEVENT",
+        f"UID:{uid}",
+        f"DTSTAMP:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}",
+        f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}",
+        f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
+        f"SUMMARY:{title}",
+        f"DESCRIPTION:{desc}",
+        "END:VEVENT",
+        "END:VCALENDAR",
+        "",
+    ])
