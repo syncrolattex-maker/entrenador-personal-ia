@@ -226,6 +226,41 @@ class TestFase73IntegrationsAndGarminCalendar(unittest.TestCase):
                 self.assertEqual(po_acts[0]["duracion_min"], 42.5)
                 self.assertEqual(po_acts[0]["distancia_km"], 8.2)
 
+    def test_garth_oauth2_distributed_refresh_persists_and_sets_429_cooldown(self):
+        database.set_setting("garmin_oauth_tokens_json", '{"oauth1_token": {}}')
+
+        fake_tok_expired = MagicMock(expired=True)
+        fake_client = MagicMock()
+        fake_client.oauth2_token = fake_tok_expired
+        fake_client.oauth1_token = object()
+        fake_client.dumps.return_value = '{"oauth2_token": "fresh_tok"}'
+
+        def do_refresh():
+            fake_client.oauth2_token = MagicMock(expired=False)
+
+        fake_client.refresh_oauth2.side_effect = do_refresh
+
+        with patch.object(garmin_client, "HAS_GARTH", True):
+            ok = garmin_client._ensure_garth_oauth2_fresh_and_persisted(fake_client, force_refresh=False)
+        self.assertTrue(ok)
+        self.assertEqual(fake_client.refresh_oauth2.call_count, 1)
+        self.assertEqual(database.get_setting("garmin_oauth_tokens_json"), '{"oauth2_token": "fresh_tok"}')
+
+        # 429 cooldown behavior
+        fake_client_429 = MagicMock()
+        fake_client_429.oauth2_token = MagicMock(expired=True)
+        fake_client_429.oauth1_token = object()
+        fake_client_429.refresh_oauth2.side_effect = RuntimeError("429 Too Many Requests")
+        with patch.object(garmin_client, "HAS_GARTH", True):
+            ok_429 = garmin_client._ensure_garth_oauth2_fresh_and_persisted(fake_client_429, force_refresh=False)
+        self.assertFalse(ok_429)
+        self.assertTrue(float(database.get_setting("garmin_oauth_429_until")) > 0)
+        # Subsequent background check respects cooldown and does not call refresh_oauth2 again
+        with patch.object(garmin_client, "HAS_GARTH", True):
+            ok_cool = garmin_client._ensure_garth_oauth2_fresh_and_persisted(fake_client_429, force_refresh=False)
+        self.assertFalse(ok_cool)
+        self.assertEqual(fake_client_429.refresh_oauth2.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -332,8 +332,103 @@ def _save_garth_dumps_to_db(dumps_str: str) -> None:
         import database
         if dumps_str:
             database.set_setting("garmin_oauth_tokens_json", dumps_str)
+            database.set_setting("garmin_oauth_429_until", "")
     except Exception as e:
         print(f"[Garmin] Save garth dumps to DB warning: {e}")
+
+
+def _ensure_garth_oauth2_fresh_and_persisted(client: Any, force_refresh: bool = False) -> bool:
+    """
+    Ensures garth's oauth2_token is valid and persisted to DB using a distributed lock
+    so concurrent Vercel serverless instances do not trigger a 429 OAuth exchange storm.
+    """
+    if not HAS_GARTH or client is None:
+        return False
+    tok = getattr(client, "oauth2_token", None)
+    if tok is not None and not getattr(tok, "expired", False) and not force_refresh:
+        return True
+    if getattr(client, "oauth1_token", None) is None or not hasattr(client, "refresh_oauth2"):
+        return False
+
+    try:
+        import database
+        if not force_refresh:
+            cooldown_raw = database.get_setting("garmin_oauth_429_until") or ""
+            if cooldown_raw:
+                try:
+                    until_ts = float(cooldown_raw)
+                    if time.time() < until_ts:
+                        return False
+                except Exception:
+                    pass
+
+        import uuid
+        owner = uuid.uuid4().hex
+        chk = database.acquire_garmin_sync_checking(
+            "default", "__garth_oauth_refresh__", "oauth2", "oauth2",
+            owner_id=owner, lock_ttl_sec=15.0,
+        )
+        if not chk.get("acquired"):
+            # Another instance is currently refreshing; wait briefly and reload from DB
+            time.sleep(0.5)
+            fresh_raw = database.get_setting("garmin_oauth_tokens_json")
+            if fresh_raw and hasattr(client, "loads"):
+                try:
+                    client.loads(fresh_raw)
+                    _GARTH_CLIENT_CACHE["raw"] = fresh_raw
+                    _GARTH_CLIENT_CACHE["client"] = client
+                    ftok = getattr(client, "oauth2_token", None)
+                    return bool(ftok is not None and not getattr(ftok, "expired", False))
+                except Exception:
+                    pass
+            return False
+
+        fence = int(chk.get("fence_token") or 0)
+        try:
+            # Re-check DB inside lock in case another instance just finished refreshing
+            fresh_raw = database.get_setting("garmin_oauth_tokens_json")
+            if fresh_raw and hasattr(client, "loads"):
+                try:
+                    probe = garth.Client()
+                    probe.loads(fresh_raw)
+                    ptok = getattr(probe, "oauth2_token", None)
+                    if ptok is not None and not getattr(ptok, "expired", False) and not force_refresh:
+                        client.loads(fresh_raw)
+                        _GARTH_CLIENT_CACHE["raw"] = fresh_raw
+                        _GARTH_CLIENT_CACHE["client"] = client
+                        return True
+                except Exception:
+                    pass
+
+            with _GARTH_CLIENT_LOCK:
+                client.refresh_oauth2()
+                if hasattr(client, "dumps"):
+                    dumped = client.dumps()
+                    if dumped and isinstance(dumped, str):
+                        _GARTH_CLIENT_CACHE["raw"] = dumped
+                        _GARTH_CLIENT_CACHE["client"] = client
+                        _save_garth_dumps_to_db(dumped)
+                        try:
+                            client.dump(str(TOKEN_DIR))
+                        except Exception:
+                            pass
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "too many requests" in msg.lower():
+                try:
+                    database.set_setting("garmin_oauth_429_until", str(time.time() + 120.0))
+                except Exception:
+                    pass
+            print(f"[Garmin] OAuth2 refresh warning: {exc}")
+            return False
+        finally:
+            try:
+                database.release_garmin_sync_lock("default", "__garth_oauth_refresh__", owner, fence_token=fence)
+            except Exception:
+                pass
+    except Exception:
+        return False
 
 
 def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
@@ -348,13 +443,16 @@ def _get_garth_client(allow_login: bool = True) -> Optional[Any]:
         if raw:
             with _GARTH_CLIENT_LOCK:
                 if _GARTH_CLIENT_CACHE.get("client") is not None and _GARTH_CLIENT_CACHE.get("raw") == raw:
-                    return _GARTH_CLIENT_CACHE["client"]
+                    cached_c = _GARTH_CLIENT_CACHE["client"]
+                    _ensure_garth_oauth2_fresh_and_persisted(cached_c, force_refresh=False)
+                    return cached_c
                 client = garth.Client()
                 try:
                     # Try garth.dumps() format first
                     client.loads(raw)
                     _GARTH_CLIENT_CACHE["raw"] = raw
                     _GARTH_CLIENT_CACHE["client"] = client
+                    _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=False)
                     return client
                 except Exception:
                     # Fallback: dict of {filename: content}
@@ -407,8 +505,24 @@ def get_garmin_client() -> Optional[Any]:
     # 1. Try existing tokens first (no password or MFA needed)
     if token_files:
         try:
+            # Refresh & persist oauth2_token under distributed lock before garminconnect loads from disk
+            g_pre = _get_garth_client(allow_login=False)
+            if g_pre is not None and hasattr(g_pre, "dump"):
+                try:
+                    g_pre.dump(str(TOKEN_DIR))
+                except Exception:
+                    pass
             client = Garmin()
             client.login(str(TOKEN_DIR))
+            if hasattr(client, "garth") and hasattr(client.garth, "dumps"):
+                try:
+                    dumped = client.garth.dumps()
+                    if dumped and dumped != _GARTH_CLIENT_CACHE.get("raw"):
+                        _GARTH_CLIENT_CACHE["raw"] = dumped
+                        _GARTH_CLIENT_CACHE["client"] = client.garth
+                        _save_garth_dumps_to_db(dumped)
+                except Exception:
+                    pass
             return client
         except Exception as e:
             print(f"[Garmin] Saved token login failed, trying credentials: {e}")
@@ -1518,6 +1632,7 @@ def _api_call(adapter: Dict[str, Any], path: str, method: str = "GET", json_body
         tok = getattr(client, "oauth2_token", None)
         is_expired = bool(tok is None or getattr(tok, "expired", False))
         if is_expired:
+            _ensure_garth_oauth2_fresh_and_persisted(client, force_refresh=True)
             with _GARTH_CLIENT_LOCK:
                 return _do_garth_call()
         return _do_garth_call()
