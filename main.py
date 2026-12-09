@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from typing import List, Literal, Optional, Any
 import os
 import re
+import hmac
 import json
 import time
 import base64
@@ -3615,6 +3616,43 @@ async def api_sync_device_provider(
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Error sincronizando {provider}: {exc}")
+
+
+@app.get("/api/webhooks/strava")
+async def api_strava_webhook_verify(request: Request):
+    params = request.query_params
+    mode = params.get("hub.mode", "")
+    token = params.get("hub.verify_token", "")
+    challenge = params.get("hub.challenge", "")
+    expected = os.getenv("STRAVA_WEBHOOK_VERIFY_TOKEN", "").strip()
+    if mode != "subscribe" or not expected or not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=403, detail="Verificación webhook Strava inválida")
+    return {"hub.challenge": challenge}
+
+
+@app.post("/api/webhooks/{provider}")
+async def api_provider_webhook_event(provider: str, request: Request):
+    import device_providers
+
+    secret_cfg = os.getenv("AARONFIT_WEBHOOK_SECRET", "").strip()
+    if secret_cfg:
+        hdr = request.headers.get("X-Webhook-Secret", "")
+        if not hmac.compare_digest(hdr, secret_cfg):
+            raise HTTPException(status_code=403, detail="Webhook secret inválido")
+
+    prov = device_providers.REGISTRY.get(provider)
+    if not prov:
+        raise HTTPException(status_code=404, detail="Proveedor no soportado")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Payload JSON inválido")
+
+    try:
+        return device_providers.handle_provider_webhook(prov.provider_id, payload)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Error procesando webhook {provider}: {exc}")
 
 
 class AthleteProfileUpdatePayload(BaseModel):

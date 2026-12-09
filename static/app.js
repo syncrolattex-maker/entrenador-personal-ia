@@ -3241,6 +3241,10 @@ function switchTab(tabId, updateUrl = true) {
 
   if (window.lucide) lucide.createIcons();
 
+  if (tabId === "tab-profile" && typeof loadMultiDeviceProviders === "function") {
+    loadMultiDeviceProviders();
+  }
+
   if (tabId === "tab-metrics") {
     if (!_summitLoadedOnce) {
       _summitLoadedOnce = true;
@@ -4847,6 +4851,146 @@ async function deletePrivacyZoneItem(zoneId) {
     const res = await aaronfitAuthFetch(`/api/privacy-zones/${zoneId}`, { method: "DELETE" });
     if (res.ok) await loadRoutesAndPrivacy();
   } catch (e) {}
+}
+
+async function loadMultiDeviceProviders() {
+  const listEl = document.getElementById("multi-device-providers-list");
+  if (!listEl) return;
+  try {
+    const res = await aaronfitAuthFetch("/api/devices/providers");
+    if (!res.ok) return;
+    const data = await res.json();
+    const providers = data.providers || [];
+    listEl.innerHTML = "";
+    providers.forEach(p => {
+      const row = document.createElement("div");
+      row.className = "segment-card-row";
+      row.style.flexDirection = "row";
+      row.style.justifyContent = "space-between";
+      row.style.alignItems = "center";
+
+      const left = document.createElement("div");
+      const title = document.createElement("strong");
+      title.style.fontSize = "0.9rem";
+      title.textContent = p.display_name || p.provider;
+      const sub = document.createElement("div");
+      sub.className = "body-xs tabular-num";
+      const caps = [p.supports_read ? "Lectura" : null, p.supports_write ? "Envío" : null, p.supports_webhooks ? "Webhooks" : null].filter(Boolean).join(" · ");
+      sub.textContent = p.connected
+        ? `Conectado${p.last_sync_at ? " · Último sync " + String(p.last_sync_at).slice(0, 10) : ""}`
+        : `${caps}${p.configured ? "" : " · Pendiente credenciales servidor"}`;
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "6px";
+      actions.style.alignItems = "center";
+
+      if (p.connected) {
+        const syncBtn = document.createElement("button");
+        syncBtn.type = "button";
+        syncBtn.className = "strava-chip-btn";
+        syncBtn.style.fontSize = "0.74rem";
+        syncBtn.style.padding = "5px 9px";
+        syncBtn.textContent = "Sincronizar";
+        syncBtn.onclick = () => syncDeviceProvider(p.provider);
+        actions.appendChild(syncBtn);
+
+        const discBtn = document.createElement("button");
+        discBtn.type = "button";
+        discBtn.className = "strava-chip-btn";
+        discBtn.style.fontSize = "0.74rem";
+        discBtn.style.padding = "5px 9px";
+        discBtn.textContent = "Desconectar";
+        discBtn.onclick = () => disconnectDeviceProvider(p.provider);
+        actions.appendChild(discBtn);
+      } else {
+        const connBtn = document.createElement("button");
+        connBtn.type = "button";
+        connBtn.className = "strava-chip-btn";
+        connBtn.style.fontSize = "0.74rem";
+        connBtn.style.padding = "5px 10px";
+        connBtn.textContent = "Conectar OAuth";
+        connBtn.disabled = !p.configured;
+        if (!p.configured) {
+          connBtn.style.opacity = "0.55";
+          connBtn.title = "Faltan credenciales OAuth del proveedor en el servidor";
+        }
+        connBtn.onclick = () => connectDeviceProvider(p.provider);
+        actions.appendChild(connBtn);
+      }
+
+      row.appendChild(left);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  } catch (e) {}
+}
+
+async function connectDeviceProvider(provider) {
+  try {
+    const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(provider)}/authorize`);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.authorize_url) {
+      window.location.href = data.authorize_url;
+      return;
+    }
+    showSuccessBanner(`⚠️ ${data.detail || "No se pudo iniciar la conexión OAuth."}`);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error conectando con el proveedor.");
+  }
+}
+
+async function syncDeviceProvider(provider) {
+  try {
+    const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(provider)}/sync`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showSuccessBanner(`✅ ${provider.toUpperCase()}: ${data.fetched || 0} actividades sincronizadas.`);
+      await loadMultiDeviceProviders();
+      return;
+    }
+    showSuccessBanner(`⚠️ ${data.detail || "Error sincronizando proveedor."}`);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error de red sincronizando proveedor.");
+  }
+}
+
+async function disconnectDeviceProvider(provider) {
+  try {
+    const res = await aaronfitAuthFetch(`/api/devices/${encodeURIComponent(provider)}`, { method: "DELETE" });
+    if (res.ok) {
+      showSuccessBanner(`🔌 ${provider.toUpperCase()} desconectado.`);
+      await loadMultiDeviceProviders();
+    }
+  } catch (e) {}
+}
+
+async function importActivityFileFromProfile(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin);
+    const res = await aaronfitAuthFetch("/api/activities/import-file", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showSuccessBanner(`✅ Archivo ${file.name} importado correctamente.`);
+      inputEl.value = "";
+      return;
+    }
+    showSuccessBanner(`⚠️ ${data.detail || "No se pudo importar el archivo."}`);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error leyendo o subiendo el archivo.");
+  }
 }
 
 async function createSegmentFromActivity(externalId, defaultName) {

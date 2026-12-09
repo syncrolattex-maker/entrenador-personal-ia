@@ -1517,6 +1517,23 @@
               <button type="button" class="btn btn-primary" style="padding:9px 16px; font-size:0.85rem;" onclick="saveThresholdPace()">Guardar Umbral</button>
             </div>
           </div>
+
+          <!-- Conectividad Multi-Dispositivo OAuth2 & Importador Universal -->
+          <div class="glass-card" id="multi-device-providers-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+              <div>
+                <span class="label-caps" style="color:var(--accent-orange);">ECOSISTEMA MULTI-DISPOSITIVO</span>
+                <h3 class="headline-sm" style="margin:2px 0 0 0;">Conexiones y Relojes Compatibles</h3>
+              </div>
+              <button type="button" class="strava-chip-btn" onclick="loadMultiDeviceProviders()" style="font-size:0.74rem; padding:5px 10px;">Actualizar</button>
+            </div>
+            <p class="body-sm-muted" style="font-size:0.82rem; margin:6px 0 12px 0;">Conecta tu plataforma deportiva mediante OAuth2 oficial (sin contraseñas) o importa entrenamientos manuales en <code>.fit</code>, <code>.tcx</code> o <code>.gpx</code>.</p>
+            <div id="multi-device-providers-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+            <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--stitch-border, #ECECEA); display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+              <span class="body-xs">Importar archivo (.fit / .tcx / .gpx)</span>
+              <input type="file" id="profile-import-file-input" accept=".fit,.tcx,.gpx" onchange="importActivityFileFromProfile(this)" style="font-size:0.78rem; max-width:240px;">
+            </div>
+          </div>
         </div>
       </section>
 

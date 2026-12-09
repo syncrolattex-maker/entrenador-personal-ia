@@ -315,6 +315,18 @@ class StravaOAuthProvider(_StandardOAuth2Provider):
             })
         return out
 
+    def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if str(payload.get("object_type") or "").lower() != "activity":
+            return None
+        owner_id = payload.get("owner_id")
+        if owner_id is None:
+            return None
+        return {
+            "external_user_id": str(owner_id),
+            "activity_id": str(payload.get("object_id") or ""),
+            "aspect": str(payload.get("aspect_type") or "create"),
+        }
+
 
 class GarminOfficialProvider(_StandardOAuth2Provider):
     provider_id = "garmin"
@@ -327,6 +339,15 @@ class GarminOfficialProvider(_StandardOAuth2Provider):
     supports_webhooks = True
     env_client_id_var = "GARMIN_CLIENT_ID"
     env_client_secret_var = "GARMIN_CLIENT_SECRET"
+
+    def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        items = payload.get("activities") or payload.get("activityDetails") or []
+        if isinstance(items, list) and items:
+            uid = items[0].get("userId")
+            aid = items[0].get("activityId")
+            if uid:
+                return {"external_user_id": str(uid), "activity_id": str(aid or ""), "aspect": "create"}
+        return None
 
 
 class CorosOAuthProvider(_StandardOAuth2Provider):
@@ -370,6 +391,14 @@ class CorosOAuthProvider(_StandardOAuth2Provider):
                 "source": "COROS",
             })
         return out
+
+    def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        items = payload.get("sportDataList") or []
+        open_id = payload.get("openId") or (items[0].get("openId") if isinstance(items, list) and items else None)
+        if not open_id:
+            return None
+        aid = items[0].get("labelId") if isinstance(items, list) and items else ""
+        return {"external_user_id": str(open_id), "activity_id": str(aid or ""), "aspect": "create"}
 
 
 class SuuntoOAuthProvider(_StandardOAuth2Provider):
@@ -474,6 +503,14 @@ class WahooOAuthProvider(_StandardOAuth2Provider):
             })
         return out
 
+    def parse_webhook_event(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        user_obj = payload.get("user") or {}
+        uid = user_obj.get("id") or payload.get("user_id")
+        if not uid:
+            return None
+        ws = payload.get("workout_summary") or {}
+        return {"external_user_id": str(uid), "activity_id": str(ws.get("id") or ""), "aspect": "create"}
+
 
 class ProviderRegistry:
     def __init__(self) -> None:
@@ -553,22 +590,37 @@ def ensure_valid_access_token(user_id: str, provider_id: str) -> str:
 
 
 def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str] = None, limit: int = 30) -> Dict[str, Any]:
-    """Fetches activities from an OAuth2 provider, persists them for user_id, and updates last_sync_at."""
+    """Fetches activities from an OAuth2 provider, deduplicates cross-provider, and persists for user_id."""
     import database
 
     prov = REGISTRY.get(provider_id)
     if not prov:
         raise ValueError(f"Proveedor no soportado: {provider_id}")
+    uid = str(user_id or "aaron").strip() or "aaron"
     try:
-        token = ensure_valid_access_token(user_id, prov.provider_id)
+        token = ensure_valid_access_token(uid, prov.provider_id)
         acts = prov.fetch_activities(token, since=since, limit=limit)
+        unique_acts: List[Dict[str, Any]] = []
+        dedup_skipped = 0
         for a in acts:
-            a["user_id"] = str(user_id or "aaron").strip() or "aaron"
-        if acts:
-            database.upsert_activities(acts)
+            a["user_id"] = uid
+            dup = database.find_duplicate_activity_for_user(
+                uid,
+                a.get("fecha") or "",
+                float(a.get("distancia_km") or 0.0),
+                float(a.get("duracion_min") or 0.0),
+                a.get("tipo") or "",
+                exclude_external_id=a.get("id"),
+            )
+            if dup:
+                dedup_skipped += 1
+            else:
+                unique_acts.append(a)
+        if unique_acts:
+            database.upsert_activities(unique_acts)
         now_iso = datetime.now(timezone.utc).isoformat()
         database.upsert_device_connection_oauth(
-            user_id,
+            uid,
             prov.provider_id,
             status="connected",
             last_sync_at=now_iso,
@@ -577,14 +629,15 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
         return {
             "status": "ok",
             "provider": prov.provider_id,
-            "user_id": user_id,
-            "fetched": len(acts),
+            "user_id": uid,
+            "fetched": len(unique_acts),
+            "dedup_skipped": dedup_skipped,
             "last_sync_at": now_iso,
         }
     except Exception as exc:
         try:
             database.upsert_device_connection_oauth(
-                user_id,
+                uid,
                 prov.provider_id,
                 status="connected",
                 last_error=str(exc)[:240],
@@ -592,3 +645,22 @@ def sync_provider_activities(user_id: str, provider_id: str, since: Optional[str
         except Exception:
             pass
         raise
+
+
+def handle_provider_webhook(provider_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Parses a push webhook from a device provider and triggers idempotent sync for the matched user."""
+    import database
+
+    prov = REGISTRY.get(provider_id)
+    if not prov:
+        raise ValueError(f"Proveedor no soportado: {provider_id}")
+    event = prov.parse_webhook_event(payload or {})
+    if not event:
+        return {"status": "ignored", "provider": prov.provider_id, "reason": "non_activity_event"}
+
+    user_id = database.find_user_by_external_provider_id(prov.provider_id, event["external_user_id"])
+    if not user_id:
+        return {"status": "ignored", "provider": prov.provider_id, "reason": "unknown_external_user"}
+
+    sync_res = sync_provider_activities(user_id, prov.provider_id, limit=10)
+    return {"status": "processed", "event": event, "sync": sync_res}

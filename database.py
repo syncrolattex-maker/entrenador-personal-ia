@@ -1782,6 +1782,110 @@ def get_device_connection_oauth(user_id: str, provider: str) -> Optional[Dict[st
         conn.close()
 
 
+def find_user_by_external_provider_id(provider: str, external_user_id: str) -> Optional[str]:
+    """Resolves AaronFit user_id from a provider's external athlete/user ID."""
+    init_db()
+    prov = str(provider or "").strip().lower()
+    ext_id = str(external_user_id or "").strip()
+    if not prov or not ext_id:
+        return None
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"""SELECT user_id FROM device_connections
+                WHERE provider = {p} AND external_user_id = {p} AND status = 'connected'
+                ORDER BY updated_at DESC LIMIT 1""",
+            (prov, ext_id),
+        )
+        row = cur.fetchone()
+        return str(row[0]) if row and row[0] else None
+    finally:
+        conn.close()
+
+
+def find_duplicate_activity_for_user(
+    user_id: str,
+    start_date: str,
+    distance_km: float,
+    duration_min: float,
+    sport_type: str,
+    exclude_external_id: Optional[str] = None,
+) -> Optional[str]:
+    """Detects cross-provider duplicate activities (e.g. Garmin + Strava) within ±90s and ±3% distance."""
+    init_db()
+    uid = str(user_id or "aaron").strip() or "aaron"
+    day_str = str(start_date or "")[:10]
+    if len(day_str) != 10:
+        return None
+
+    def _norm_sp(val: str) -> str:
+        s = (val or "").strip().lower()
+        if "cycl" in s or "bici" in s or "ride" in s:
+            return "cycling"
+        if "fuerza" in s or "strength" in s:
+            return "strength"
+        if "walk" in s or "camin" in s:
+            return "walking"
+        return "running"
+
+    target_sp = _norm_sp(sport_type)
+    try:
+        target_dt = datetime.fromisoformat(str(start_date).replace("Z", "+00:00"))
+        if target_dt.tzinfo is not None:
+            target_dt = target_dt.replace(tzinfo=None)
+    except Exception:
+        target_dt = None
+
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"""SELECT external_id, sport_type, start_date, distance_km, duration_min
+                FROM activities
+                WHERE user_id = {p} AND start_date >= {p} AND start_date <= {p}""",
+            (uid, day_str, f"{day_str}Z"),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
+
+    for r in rows:
+        ext_id = str(r.get("external_id") or "")
+        if exclude_external_id and ext_id == str(exclude_external_id):
+            continue
+        if _norm_sp(r.get("sport_type") or "") != target_sp:
+            continue
+
+        # Time check: within 90s when timestamps include HH:MM:SS
+        if target_dt and len(str(r.get("start_date") or "")) >= 19:
+            try:
+                cand_dt = datetime.fromisoformat(str(r["start_date"]).replace("Z", "+00:00"))
+                if cand_dt.tzinfo is not None:
+                    cand_dt = cand_dt.replace(tzinfo=None)
+                if abs((cand_dt - target_dt).total_seconds()) > 90.0:
+                    continue
+            except Exception:
+                pass
+
+        d1 = float(distance_km or 0.0)
+        d2 = float(r.get("distance_km") or 0.0)
+        dist_tol = max(0.15, max(d1, d2) * 0.03)
+        if abs(d1 - d2) > dist_tol:
+            continue
+
+        t1 = float(duration_min or 0.0)
+        t2 = float(r.get("duration_min") or 0.0)
+        dur_tol = max(2.0, max(t1, t2) * 0.05)
+        if abs(t1 - t2) > dur_tol:
+            continue
+
+        return ext_id
+    return None
+
+
 def disconnect_device_connection(user_id: str, provider: str) -> bool:
     """Marks a user's device provider connection as disconnected."""
     from datetime import datetime, timezone
