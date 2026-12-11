@@ -572,10 +572,11 @@ class TestAutonomousCoach(unittest.TestCase):
         import adaptive_rules
         from tests.test_adaptive_rules import _base_ctx
         taper_ctx = _base_ctx()
+        ref_dt = date.fromisoformat(taper_ctx["reference_date"])
         taper_ctx["perfil_y_objetivos"] = {
             "carrera_objetivo": {
                 "nombre": "10K Nocturno",
-                "fecha": (date.today() + timedelta(days=4)).isoformat(),
+                "fecha": (ref_dt + timedelta(days=5)).isoformat(),
                 "distancia_km": 10.0,
                 "activo": True,
             },

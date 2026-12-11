@@ -53,12 +53,13 @@ class TestCoachSportsIntelligence68(unittest.TestCase):
 
     def test_conflict_resolution_fatigue_overrides_deload_and_taper(self):
         ctx = _base_ctx()
+        ref_dt = date.fromisoformat(ctx["reference_date"])
         ctx["carga_y_recuperacion"].update({"ctl": 40.0, "atl": 56.0, "tsb": -16.0})
         ctx["sueno_y_bienestar"]["sleep_hours"] = 5.2
         ctx["perfil_y_objetivos"] = {
             "carrera_objetivo": {
                 "nombre": "Media Maratón",
-                "fecha": (date.today() + timedelta(days=5)).isoformat(),
+                "fecha": (ref_dt + timedelta(days=5)).isoformat(),
                 "distancia_km": 21.1,
                 "activo": True,
             }
@@ -120,11 +121,12 @@ class TestCoachSportsIntelligence68(unittest.TestCase):
     def test_taper_scales_by_race_distance_and_post_race_recovery(self):
         # Marathon 12 days out -> 14-day taper window applies (-20%)
         ctx_m = _base_ctx()
+        ref_m = date.fromisoformat(ctx_m["reference_date"])
         ctx_m["carga_y_recuperacion"].update({"ctl": 50.0, "atl": 48.0, "tsb": 2.0})
         ctx_m["perfil_y_objetivos"] = {
             "carrera_objetivo": {
                 "nombre": "Maratón Valencia",
-                "fecha": (date.today() + timedelta(days=12)).isoformat(),
+                "fecha": (ref_m + timedelta(days=12)).isoformat(),
                 "distancia_km": 42.2,
                 "activo": True,
             }
@@ -151,10 +153,11 @@ class TestCoachSportsIntelligence68(unittest.TestCase):
 
         # Missing race distance -> does not invent distance, notes limitation
         ctx_nodist = _base_ctx()
+        ref_nd = date.fromisoformat(ctx_nodist["reference_date"])
         ctx_nodist["perfil_y_objetivos"] = {
             "carrera_objetivo": {
                 "nombre": "Carrera Popular",
-                "fecha": (date.today() + timedelta(days=3)).isoformat(),
+                "fecha": (ref_nd + timedelta(days=3)).isoformat(),
                 "distancia_km": None,
                 "activo": True,
             }

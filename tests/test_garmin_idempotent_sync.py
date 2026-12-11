@@ -131,6 +131,7 @@ class TestGarminIdempotentSync(unittest.TestCase):
         self.db_path = Path(self.tmpdir.name) / "test_garmin_sync.db"
         self.orig_db_path = database.LOCAL_DB_PATH
         self.orig_db_init = database._DB_INITIALIZED
+        self._orig_get_adapter = garmin_client._get_active_write_adapter
         database.LOCAL_DB_PATH = self.db_path
         database._DB_INITIALIZED = False
         with patch.object(database, "_use_postgres", return_value=False):
@@ -138,6 +139,7 @@ class TestGarminIdempotentSync(unittest.TestCase):
         self.server = FakeGarminServer()
 
     def tearDown(self):
+        garmin_client._get_active_write_adapter = self._orig_get_adapter
         database.LOCAL_DB_PATH = self.orig_db_path
         database._DB_INITIALIZED = self.orig_db_init
         self.tmpdir.cleanup()
@@ -247,19 +249,22 @@ class TestGarminIdempotentSync(unittest.TestCase):
         w = _sample_run_workout(title="Concurrent", fecha="2026-12-09", local_id="sess_conc")
         results = []
         errs = []
+        adapter = {"kind": "garth", "client": self.server}
 
         def worker():
             try:
-                results.append(self._run_sync(copy.deepcopy(w)))
+                results.append(garmin_client.sync_workout_to_garmin_idempotent(copy.deepcopy(w)))
             except Exception as exc:
                 errs.append(exc)
 
-        t1 = threading.Thread(target=worker)
-        t2 = threading.Thread(target=worker)
-        t1.start()
-        t2.start()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
+        with patch.object(database, "_use_postgres", return_value=False), \
+             patch.object(garmin_client, "_get_active_write_adapter", return_value=adapter):
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
 
         self.assertEqual(errs, [])
         self.assertEqual(len(results), 2)

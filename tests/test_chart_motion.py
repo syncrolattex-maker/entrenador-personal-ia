@@ -88,11 +88,16 @@ class TestChartMotionSystem(unittest.TestCase):
         self.assertFalse(reduced["updateCfg"]["isAnimationActive"])
 
     def test_cache_versions_and_assets_aligned(self):
+        import re
+
         html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         sw = (ROOT / "static" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn('CACHE_NAME = "aaronfit-cache-v139"', sw)
-        self.assertIn('/shadcn-charts.js?v=139', html)
-        self.assertIn('/chart-animations.js?v=139', html)
-        self.assertIn('/app.js?v=139', html)
+        m = re.search(r'CACHE_NAME\s*=\s*"aaronfit-cache-v(\d+)"', sw)
+        self.assertIsNotNone(m)
+        ver = int(m.group(1))
+        self.assertGreaterEqual(ver, 139)
+        self.assertIn(f"/shadcn-charts.js?v={ver}", html)
+        self.assertIn(f"/chart-animations.js?v={ver}", html)
+        self.assertIn(f"/app.js?v={ver}", html)
         self.assertTrue((ROOT / "static" / "shadcn-charts.js").exists())
         self.assertTrue((ROOT / "static" / "shadcn-charts.css").exists())
