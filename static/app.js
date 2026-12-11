@@ -2442,7 +2442,10 @@ function hideSuccessBanner() { elSuccessBanner.style.display = "none"; }
 // ============================================================
 function _buildWorkoutFromPlannedDay(d) {
   const isFuerza = d.tipo === "Fuerza";
+  const franja = d.franja || "s1";
   return {
+    local_session_id: d.local_session_id || `aaronfit:weekly:${d.fecha}:${franja}`,
+    franja,
     tipo_sesion: isFuerza ? "Fuerza" : (d.tipo === "Ciclismo" ? "Ciclismo" : "Carrera"),
     fecha: d.fecha,
     titulo: d.titulo,
@@ -2581,36 +2584,56 @@ function renderTrainingTab(plan) {
     }
   }
 
-  const inRun = document.getElementById("input-goal-run-km");
-  const inBike = document.getElementById("input-goal-bike-km");
-  const inStr = document.getElementById("input-goal-strength-ses");
-  if (inRun) inRun.value = gRun;
-  if (inBike) inBike.value = gBike;
-  if (inStr) inStr.value = gStr;
-
   const planType = plan.plan_type || goals.plan_type || "mantenimiento";
   const planLabels = {
     mantenimiento: "BASE / MANTENIMIENTO",
+    ciclismo: "GRAN FONDO BICI",
     "10k": "PLAN 10K",
-    "21k": "PLAN MEDIA MARATÓN",
-    ciclismo: "GRAN FONDO BICI"
+    "21k": "MEDIA MARATÓN (21K)",
+    "42k": "MARATÓN (42K)",
+    "10k_mtn": "10K MONTAÑA / TRAIL",
+    "21k_mtn": "21K MONTAÑA / TRAIL",
+    "25k_mtn": "25K MONTAÑA / TRAIL"
   };
   const badge = document.getElementById("training-plan-badge");
   if (badge) badge.textContent = planLabels[planType] || "BASE / MANTENIMIENTO";
 
-  document.querySelectorAll(".training-plan-pill").forEach(btn => {
-    btn.classList.toggle("active", btn.getAttribute("data-plan") === planType);
+  populateUnifiedGoalForm(plan.goal_config || {
+    discipline: planType,
+    race_name: plan.carrera_objetivo?.nombre || "",
+    race_date: plan.carrera_objetivo?.fecha || "",
+    elevation_gain_m: plan.carrera_objetivo?.elevation_gain_m ?? null,
+    elevation_loss_m: plan.carrera_objetivo?.elevation_loss_m ?? null,
+    goal_bike_km: gBike,
+    goal_strength_sessions: gStr
   });
+
+  const warnBox = document.getElementById("plan-warnings-banner");
+  if (warnBox) {
+    warnBox.innerHTML = "";
+    const warns = Array.isArray(plan.warnings) ? plan.warnings : [];
+    if (warns.length > 0) {
+      warnBox.style.display = "flex";
+      warns.forEach((wText) => {
+        const div = document.createElement("div");
+        div.className = "body-xs";
+        div.style.padding = "10px 12px";
+        div.style.borderRadius = "12px";
+        div.style.background = "#FEF2F2";
+        div.style.border = "1px solid #FCA5A5";
+        div.style.color = "#991B1B";
+        div.style.fontWeight = "600";
+        div.textContent = `⚠️ ${wText}`;
+        warnBox.appendChild(div);
+      });
+    } else {
+      warnBox.style.display = "none";
+    }
+  }
 
   const race = plan.carrera_objetivo;
   const raceBanner = document.getElementById("training-race-countdown-banner");
   if (race && race.activo) {
-    const rName = document.getElementById("training-race-name");
-    const rDate = document.getElementById("training-race-date");
-    const rDist = document.getElementById("training-race-dist");
-    if (rName) rName.value = race.nombre || "";
-    if (rDate) rDate.value = (race.fecha || "").slice(0, 10);
-    if (rDist) rDist.value = race.distancia_km || 10;
     if (raceBanner && race.fecha) {
       const daysLeft = Math.max(0, Math.ceil((new Date(race.fecha) - new Date()) / 86400000));
       const weeksLeft = Math.max(1, Math.ceil(daysLeft / 7));
@@ -2862,55 +2885,133 @@ function switchTrainingSubView(mode, btnEl) {
   if (btnEl) btnEl.classList.add("active");
 }
 
-function selectTrainingPlanType(planType, btnEl) {
-  document.querySelectorAll(".training-plan-pill").forEach(b => b.classList.remove("active"));
-  if (btnEl) btnEl.classList.add("active");
-  saveTrainingGoals(planType);
+const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);
+const _RACE_DISCIPLINES = new Set(["10k", "21k", "42k", "10k_mtn", "21k_mtn", "25k_mtn"]);
+
+function onGoalDisciplineChange() {
+  const disc = document.getElementById("goal-discipline")?.value || "mantenimiento";
+  const raceBox = document.getElementById("goal-race-fields");
+  const mtnBox = document.getElementById("goal-mountain-fields");
+  if (raceBox) raceBox.style.display = _RACE_DISCIPLINES.has(disc) ? "flex" : "none";
+  if (mtnBox) mtnBox.style.display = _MOUNTAIN_DISCIPLINES.has(disc) ? "grid" : "none";
 }
 
-async function saveTrainingGoals(overridePlanType = null) {
-  const activePill = document.querySelector(".training-plan-pill.active");
-  const planType = overridePlanType || (activePill ? activePill.getAttribute("data-plan") : "mantenimiento");
-  const goalRun = parseFloat(document.getElementById("input-goal-run-km")?.value || "20");
-  const goalBike = parseFloat(document.getElementById("input-goal-bike-km")?.value || "35");
-  const goalStrength = parseInt(document.getElementById("input-goal-strength-ses")?.value || "2", 10);
+function toggleGoalDayChip(btnEl) {
+  if (!btnEl) return;
+  btnEl.classList.toggle("active");
+}
+
+function toggleGoalTerrainChip(btnEl) {
+  if (!btnEl) return;
+  btnEl.classList.toggle("active");
+}
+
+function populateUnifiedGoalForm(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  const discEl = document.getElementById("goal-discipline");
+  if (discEl && cfg.discipline) discEl.value = cfg.discipline;
+  onGoalDisciplineChange();
+
+  const dateEl = document.getElementById("goal-race-date");
+  const nameEl = document.getElementById("goal-race-name");
+  const egEl = document.getElementById("goal-elev-gain");
+  const elEl = document.getElementById("goal-elev-loss");
+  const maxMinEl = document.getElementById("goal-max-minutes");
+  const longDayEl = document.getElementById("goal-long-day");
+  const injEl = document.getElementById("goal-injury-status");
+  const bikeEl = document.getElementById("goal-bike-km");
+  const strEl = document.getElementById("goal-strength-ses");
+
+  if (dateEl && typeof cfg.race_date === "string") dateEl.value = cfg.race_date.slice(0, 10);
+  if (nameEl && typeof cfg.race_name === "string") nameEl.value = cfg.race_name;
+  if (egEl) egEl.value = cfg.elevation_gain_m != null ? cfg.elevation_gain_m : "";
+  if (elEl) elEl.value = cfg.elevation_loss_m != null ? cfg.elevation_loss_m : "";
+  if (maxMinEl && cfg.max_minutes_per_day != null) maxMinEl.value = cfg.max_minutes_per_day;
+  if (longDayEl && cfg.long_run_day != null) longDayEl.value = String(cfg.long_run_day);
+  if (injEl && typeof cfg.injury_status === "string") injEl.value = cfg.injury_status;
+  if (bikeEl && cfg.goal_bike_km != null) bikeEl.value = cfg.goal_bike_km;
+  if (strEl && cfg.goal_strength_sessions != null) strEl.value = cfg.goal_strength_sessions;
+
+  if (Array.isArray(cfg.available_days)) {
+    const daySet = new Set(cfg.available_days.map(Number));
+    document.querySelectorAll("#goal-days-chips .goal-day-chip").forEach((b) => {
+      b.classList.toggle("active", daySet.has(Number(b.getAttribute("data-day-idx"))));
+    });
+  }
+  if (Array.isArray(cfg.accessible_terrain)) {
+    const terSet = new Set(cfg.accessible_terrain.map((t) => String(t).toLowerCase()));
+    document.querySelectorAll("#goal-terrain-chips .goal-terrain-chip").forEach((b) => {
+      b.classList.toggle("active", terSet.has(String(b.getAttribute("data-terrain") || "").toLowerCase()));
+    });
+  }
+}
+
+async function saveUnifiedPlanGoal() {
+  const discipline = document.getElementById("goal-discipline")?.value || "mantenimiento";
+  const raceDate = (document.getElementById("goal-race-date")?.value || "").trim();
+  const raceName = (document.getElementById("goal-race-name")?.value || "").trim();
+  const rawGain = document.getElementById("goal-elev-gain")?.value;
+  const rawLoss = document.getElementById("goal-elev-loss")?.value;
+  const maxMinutes = parseInt(document.getElementById("goal-max-minutes")?.value || "60", 10);
+  const longDay = parseInt(document.getElementById("goal-long-day")?.value || "5", 10);
+  const injuryStatus = (document.getElementById("goal-injury-status")?.value || "").trim();
+  const bikeKm = parseFloat(document.getElementById("goal-bike-km")?.value || "0");
+  const strSes = parseInt(document.getElementById("goal-strength-ses")?.value || "2", 10);
+
+  if (_RACE_DISCIPLINES.has(discipline) && !raceDate) {
+    showSuccessBanner("⚠️ Selecciona la fecha de la carrera objetivo.");
+    return;
+  }
+  const elevGain = rawGain !== undefined && rawGain !== "" ? parseInt(rawGain, 10) : null;
+  if (_MOUNTAIN_DISCIPLINES.has(discipline) && (!elevGain || elevGain <= 0)) {
+    showSuccessBanner("⚠️ En disciplinas de montaña el desnivel positivo (D+) es obligatorio.");
+    return;
+  }
+  const elevLoss = rawLoss !== undefined && rawLoss !== "" ? parseInt(rawLoss, 10) : null;
+
+  const availableDays = [];
+  document.querySelectorAll("#goal-days-chips .goal-day-chip.active").forEach((b) => {
+    availableDays.push(parseInt(b.getAttribute("data-day-idx"), 10));
+  });
+  if (availableDays.length < 2) {
+    showSuccessBanner("⚠️ Marca al menos 2 días disponibles a la semana.");
+    return;
+  }
+
+  const accessibleTerrain = [];
+  document.querySelectorAll("#goal-terrain-chips .goal-terrain-chip.active").forEach((b) => {
+    accessibleTerrain.push(b.getAttribute("data-terrain"));
+  });
 
   try {
-    const res = await aaronfitAuthFetch("/api/training/goals", {
+    const res = await aaronfitAuthFetch("/api/plan/goal", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        plan_type: planType,
-        goal_run_km: goalRun,
-        goal_bike_km: goalBike,
-        goal_strength_sessions: goalStrength
+        discipline,
+        race_date: _RACE_DISCIPLINES.has(discipline) ? raceDate : "",
+        race_name: _RACE_DISCIPLINES.has(discipline) ? raceName : "",
+        elevation_gain_m: _MOUNTAIN_DISCIPLINES.has(discipline) ? elevGain : null,
+        elevation_loss_m: _MOUNTAIN_DISCIPLINES.has(discipline) ? elevLoss : null,
+        available_days: availableDays,
+        max_minutes_per_day: Number.isFinite(maxMinutes) ? maxMinutes : 60,
+        long_run_day: Number.isFinite(longDay) ? longDay : 5,
+        injury_status: injuryStatus,
+        accessible_terrain: accessibleTerrain,
+        goal_bike_km: Number.isFinite(bikeKm) ? bikeKm : 0,
+        goal_strength_sessions: Number.isFinite(strSes) ? strSes : 2
       })
     });
-    if (!res.ok) return;
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showSuccessBanner(`⚠️ ${data.detail || "No se pudo guardar el objetivo."}`);
+      return;
+    }
     if (data.plan) renderWeeklyPlan(data.plan);
-    showSuccessBanner("Objetivos y plan semanal guardados.");
-  } catch (e) {}
-}
-
-async function saveTrainingRaceGoal() {
-  const name = document.getElementById("training-race-name")?.value.trim();
-  const dateVal = document.getElementById("training-race-date")?.value;
-  const distVal = parseFloat(document.getElementById("training-race-dist")?.value || "10");
-  if (!name || !dateVal) {
-    showSuccessBanner("Introduce nombre y fecha de la carrera objetivo.");
-    return;
+    showSuccessBanner("Objetivo único guardado y plan actualizado sin modificar días completados.");
+  } catch (e) {
+    showSuccessBanner("⚠️ Error de red guardando el objetivo del plan.");
   }
-  try {
-    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nombre: name, fecha: dateVal, distancia_km: distVal, activo: true })
-    });
-    const data = await res.json();
-    if (data.plan) renderWeeklyPlan(data.plan);
-    showSuccessBanner(`Plan adaptado a ${name}.`);
-  } catch (e) {}
 }
 
 function closePlannedWorkoutModal() {
@@ -4313,47 +4414,17 @@ function renderWeeklyPlan(plan) {
   renderTrainingTab(plan);
 }
 
-function toggleRaceGoalForm() {
-  const form = document.getElementById("race-goal-form");
-  if (!form) return;
-  form.style.display = form.style.display === "none" ? "flex" : "none";
-}
-
-async function saveRaceGoal() {
-  const name = document.getElementById("race-input-name")?.value.trim();
-  const dateVal = document.getElementById("race-input-date")?.value;
-  const distVal = parseFloat(document.getElementById("race-input-dist")?.value || "10");
-  if (!name || !dateVal) {
-    showSuccessBanner("⚠️ Introduce el nombre y la fecha de tu próxima carrera.");
-    return;
+function openUnifiedGoalForm() {
+  if (typeof navigateTo === "function") {
+    navigateTo(null, "/plan", "tab-training");
   }
-  try {
-    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nombre: name, fecha: dateVal, distancia_km: distVal, activo: true })
-    });
-    const data = await res.json();
-    if (data.plan) renderWeeklyPlan(data.plan);
-    toggleRaceGoalForm();
-    showSuccessBanner(`🏁 Plan semanal adaptado para ${name}!`);
-  } catch (e) {
-    showSuccessBanner("⚠️ Error guardando carrera objetivo.");
+  if (typeof switchTrainingSubView === "function") {
+    switchTrainingSubView("full");
   }
-}
-
-async function clearRaceGoal() {
-  try {
-    const res = await aaronfitAuthFetch("/api/carrera-objetivo", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nombre: "", fecha: "", distancia_km: 10, activo: false })
-    });
-    const data = await res.json();
-    if (data.plan) renderWeeklyPlan(data.plan);
-    toggleRaceGoalForm();
-    showSuccessBanner("📈 Plan en modo Tendencia Ascendente Continua.");
-  } catch (e) {}
+  const card = document.getElementById("unified-plan-goal-card");
+  if (card) {
+    setTimeout(() => card.scrollIntoView({ behavior: "smooth", block: "center" }), 120);
+  }
 }
 
 // ============================================================

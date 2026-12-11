@@ -516,9 +516,9 @@
             <div id="race-goal-card" class="glass-card">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                 <h3 id="race-goal-title" class="headline-sm" style="margin:0;">Tendencia Ascendente</h3>
-                <button type="button" class="strava-chip-btn" style="font-size:0.72rem; padding:5px 10px; display:inline-flex; align-items:center; gap:5px;" onclick="toggleRaceGoalForm()">
+                <button type="button" class="strava-chip-btn" style="font-size:0.72rem; padding:5px 10px; display:inline-flex; align-items:center; gap:5px;" onclick="openUnifiedGoalForm()">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/></svg>
-                  <span>Carrera</span>
+                  <span>Objetivo</span>
                 </button>
               </div>
 
@@ -542,18 +542,6 @@
                   <span id="race-banner-days" class="stride-race-days tabular-num">—</span>
                 </div>
                 <span id="race-banner-phase" class="stride-race-phase">—</span>
-              </div>
-
-              <div id="race-goal-form" style="display:none; flex-direction:column; gap:8px; padding-top:8px; border-top:1px solid var(--border-glass);">
-                <input type="text" id="race-input-name" class="strava-input" placeholder="Nombre de la carrera (ej. 10K Valencia)">
-                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                  <input type="date" id="race-input-date" class="strava-input">
-                  <input type="number" id="race-input-dist" class="strava-input" step="0.5" min="1" value="10" placeholder="Distancia (km)">
-                </div>
-                <div style="display:flex; gap:8px;">
-                  <button type="button" class="btn btn-primary" style="flex:1; padding:10px; font-size:0.85rem;" onclick="saveRaceGoal()">Adaptar Plan</button>
-                  <button type="button" class="btn btn-ghost" style="padding:10px 12px; font-size:0.85rem;" onclick="clearRaceGoal()">Quitar</button>
-                </div>
               </div>
             </div>
 
@@ -1248,6 +1236,7 @@
               <button type="button" id="btnDiaGris" class="strava-chip-btn" style="font-size:0.74rem; padding:5px 11px;" aria-label="Generar rutina suave de 10 minutos">🔋 Día Gris (10 min)</button>
             </div>
           </div>
+          <div id="plan-warnings-banner" style="display:none; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
           <div id="training-weekly-calendar" class="training-weekly-calendar">
             <div class="skeleton-shimmer" style="height:90px;"></div>
           </div>
@@ -1329,44 +1318,114 @@
               </div>
               <div class="progress-bar-wrap"><div id="goal-strength-bar" class="progress-fill orange" style="width:0%;"></div></div>
             </div>
-
-            <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:8px; padding-top:8px; border-top:1px solid var(--border-glass);">
-              <div>
-                <label class="label-caps" for="input-goal-run-km" style="display:block; margin-bottom:4px;">Obj. Run km</label>
-                <input type="number" id="input-goal-run-km" class="strava-input tabular-num" min="0" step="1" value="20">
-              </div>
-              <div>
-                <label class="label-caps" for="input-goal-bike-km" style="display:block; margin-bottom:4px;">Obj. Bici km</label>
-                <input type="number" id="input-goal-bike-km" class="strava-input tabular-num" min="0" step="5" value="35">
-              </div>
-              <div>
-                <label class="label-caps" for="input-goal-strength-ses" style="display:block; margin-bottom:4px;">Obj. Fuerza</label>
-                <input type="number" id="input-goal-strength-ses" class="strava-input tabular-num" min="0" max="5" step="1" value="2">
-              </div>
-            </div>
-            <button type="button" class="btn btn-primary" style="width:100%;" onclick="saveTrainingGoals()">Guardar Objetivos</button>
           </div>
 
-          <!-- Bloque 3: Selector de Plan Activo -->
-          <div class="glass-card" id="training-plan-selector-card">
-            <h2 class="headline-sm" style="margin:0;">Selector de Plan Activo</h2>
-            <p class="body-sm-muted" style="font-size:0.82rem;">Elige el enfoque de tu bloque semanal y vincula una carrera objetivo si tienes prueba en el calendario.</p>
+          <!-- Bloque 3: Formulario Único de Objetivo y Plan -->
+          <div class="glass-card" id="unified-plan-goal-card">
+            <h2 class="headline-sm" style="margin:0;">Objetivo y Configuración del Plan</h2>
+            <p class="body-sm-muted" style="font-size:0.82rem;">Fuente única: elige disciplina, disponibilidad, terreno y estado físico para recalcular los días pendientes sin alterar lo ya completado.</p>
 
-            <div id="training-plan-pills" style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-              <button type="button" class="strava-chip-btn training-plan-pill active" data-plan="mantenimiento" onclick="selectTrainingPlanType('mantenimiento', this)">Base / Mantenimiento</button>
-              <button type="button" class="strava-chip-btn training-plan-pill" data-plan="10k" onclick="selectTrainingPlanType('10k', this)">Plan 10K</button>
-              <button type="button" class="strava-chip-btn training-plan-pill" data-plan="21k" onclick="selectTrainingPlanType('21k', this)">Plan Media Maratón</button>
-              <button type="button" class="strava-chip-btn training-plan-pill" data-plan="ciclismo" onclick="selectTrainingPlanType('ciclismo', this)">Gran Fondo Bici</button>
-            </div>
-
-            <div style="display:flex; flex-direction:column; gap:8px; padding-top:8px; border-top:1px solid var(--border-glass);">
-              <span class="label-caps">CARRERA OBJETIVO (OPCIONAL)</span>
-              <input type="text" id="training-race-name" class="strava-input" placeholder="Nombre de la carrera (ej. 10K Valencia)">
-              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-                <input type="date" id="training-race-date" class="strava-input">
-                <input type="number" id="training-race-dist" class="strava-input tabular-num" step="0.5" min="1" value="10" placeholder="km">
+            <div style="display:flex; flex-direction:column; gap:10px;">
+              <div>
+                <label class="label-caps" for="goal-discipline" style="display:block; margin-bottom:4px;">Disciplina</label>
+                <select id="goal-discipline" class="strava-input" onchange="onGoalDisciplineChange()">
+                  <option value="mantenimiento">Base / Mantenimiento (35 km/sem techo)</option>
+                  <option value="ciclismo">Gran Fondo Bici</option>
+                  <option value="10k">10K Asfalto (mín. 8 sem · techo 35 km/sem)</option>
+                  <option value="21k">Media Maratón 21K (mín. 12 sem · techo 45 km/sem)</option>
+                  <option value="42k">Maratón 42K (mín. 16 sem · techo 60 km/sem)</option>
+                  <option value="10k_mtn">10K Montaña / Trail (mín. 10 sem · larga 100 min)</option>
+                  <option value="21k_mtn">21K Montaña / Media Trail (mín. 14 sem · larga 180 min)</option>
+                  <option value="25k_mtn">25K Montaña / Trail (mín. 16 sem · larga 210 min)</option>
+                </select>
               </div>
-              <button type="button" class="btn btn-ghost" onclick="saveTrainingRaceGoal()">Vincular Carrera Objetivo</button>
+
+              <div id="goal-race-fields" style="display:none; flex-direction:column; gap:8px; padding-top:8px; border-top:1px solid var(--border-glass);">
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                  <div>
+                    <label class="label-caps" for="goal-race-date" style="display:block; margin-bottom:4px;">Fecha objetivo</label>
+                    <input type="date" id="goal-race-date" class="strava-input">
+                  </div>
+                  <div>
+                    <label class="label-caps" for="goal-race-name" style="display:block; margin-bottom:4px;">Nombre (opcional)</label>
+                    <input type="text" id="goal-race-name" class="strava-input" placeholder="Ej. Media de Valencia">
+                  </div>
+                </div>
+              </div>
+
+              <div id="goal-mountain-fields" style="display:none; grid-template-columns:1fr 1fr; gap:8px;">
+                <div>
+                  <label class="label-caps" for="goal-elev-gain" style="display:block; margin-bottom:4px;">Desnivel D+ (m)</label>
+                  <input type="number" id="goal-elev-gain" class="strava-input tabular-num" min="50" step="50" placeholder="Ej. 1100">
+                </div>
+                <div>
+                  <label class="label-caps" for="goal-elev-loss" style="display:block; margin-bottom:4px;">Desnivel D- (m, opc.)</label>
+                  <input type="number" id="goal-elev-loss" class="strava-input tabular-num" min="0" step="50" placeholder="Opcional">
+                </div>
+              </div>
+
+              <div style="padding-top:8px; border-top:1px solid var(--border-glass);">
+                <span class="label-caps" style="display:block; margin-bottom:6px;">Días disponibles</span>
+                <div id="goal-days-chips" style="display:grid; grid-template-columns:repeat(7,1fr); gap:6px;">
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="0" onclick="toggleGoalDayChip(this)">L</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="1" onclick="toggleGoalDayChip(this)">M</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="2" onclick="toggleGoalDayChip(this)">X</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="3" onclick="toggleGoalDayChip(this)">J</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="4" onclick="toggleGoalDayChip(this)">V</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip active" data-day-idx="5" onclick="toggleGoalDayChip(this)">S</button>
+                  <button type="button" class="strava-chip-btn goal-day-chip" data-day-idx="6" onclick="toggleGoalDayChip(this)">D</button>
+                </div>
+              </div>
+
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                <div>
+                  <label class="label-caps" for="goal-max-minutes" style="display:block; margin-bottom:4px;">Tiempo/día (min)</label>
+                  <input type="number" id="goal-max-minutes" class="strava-input tabular-num" min="20" max="240" step="5" value="60">
+                </div>
+                <div>
+                  <label class="label-caps" for="goal-long-day" style="display:block; margin-bottom:4px;">Día tirada larga</label>
+                  <select id="goal-long-day" class="strava-input">
+                    <option value="0">Lunes</option>
+                    <option value="1">Martes</option>
+                    <option value="2">Miércoles</option>
+                    <option value="3">Jueves</option>
+                    <option value="4">Viernes</option>
+                    <option value="5" selected>Sábado</option>
+                    <option value="6">Domingo</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <span class="label-caps" style="display:block; margin-bottom:6px;">Terreno accesible</span>
+                <div id="goal-terrain-chips" style="display:flex; flex-wrap:wrap; gap:6px;">
+                  <button type="button" class="strava-chip-btn goal-terrain-chip active" data-terrain="monte" onclick="toggleGoalTerrainChip(this)">Monte</button>
+                  <button type="button" class="strava-chip-btn goal-terrain-chip active" data-terrain="cuestas" onclick="toggleGoalTerrainChip(this)">Cuestas</button>
+                  <button type="button" class="strava-chip-btn goal-terrain-chip" data-terrain="cinta" onclick="toggleGoalTerrainChip(this)">Cinta</button>
+                  <button type="button" class="strava-chip-btn goal-terrain-chip" data-terrain="escaleras" onclick="toggleGoalTerrainChip(this)">Escaleras</button>
+                </div>
+              </div>
+
+              <div>
+                <label class="label-caps" for="goal-injury-status" style="display:block; margin-bottom:4px;">Molestias o lesiones actuales</label>
+                <input type="text" id="goal-injury-status" class="strava-input" placeholder="Ninguna (o indica zona: ej. rodilla, sóleo...)">
+              </div>
+
+              <details style="font-size:0.8rem; color:var(--text-secondary);">
+                <summary style="cursor:pointer; font-weight:600;">Opciones complementarias (Bici y Fuerza)</summary>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+                  <div>
+                    <label class="label-caps" for="goal-bike-km" style="display:block; margin-bottom:4px;">Obj. Bici km/sem</label>
+                    <input type="number" id="goal-bike-km" class="strava-input tabular-num" min="0" step="5" value="35">
+                  </div>
+                  <div>
+                    <label class="label-caps" for="goal-strength-ses" style="display:block; margin-bottom:4px;">Fuerza opc./sem</label>
+                    <input type="number" id="goal-strength-ses" class="strava-input tabular-num" min="0" max="5" step="1" value="2">
+                  </div>
+                </div>
+              </details>
+
+              <button type="button" class="btn btn-primary" style="width:100%;" onclick="saveUnifiedPlanGoal()">Guardar Objetivo y Actualizar Plan</button>
             </div>
           </div>
         </div>
@@ -2414,6 +2473,6 @@
   <!-- App Logic script -->
   <script src="/shadcn-charts.js?v=139"></script>
   <script src="/chart-animations.js?v=139"></script>
-  <script src="/app.js?v=143"></script>
+  <script src="/app.js?v=144"></script>
 </body>
 </html>

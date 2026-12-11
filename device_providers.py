@@ -1091,10 +1091,13 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
         else:
             ev_type = "Run"
 
+        import plan_config
+
         day_str = str(workout.get("fecha") or datetime.now(timezone.utc).date().isoformat())[:10]
         title = str(workout.get("titulo") or workout.get("nombre") or f"AaronFit {ev_type}")[:100]
-        raw_id = str(workout.get("local_session_id") or workout.get("id") or f"{day_str}:{ev_type}")
-        external_id = raw_id if raw_id.startswith("aaronfit:") else f"aaronfit:{raw_id}"
+        raw_id = str(workout.get("local_session_id") or workout.get("id") or "")
+        franja = str(workout.get("franja") or "s1")
+        external_id, _ = plan_config.normalize_weekly_session_id(raw_id, day_str, franja)
 
         desc_lines: List[str] = []
         if ev_type == "WeightTraining":
@@ -1602,15 +1605,27 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         raise ValueError("Proveedor Intervals.icu no disponible")
     token = ensure_valid_access_token(uid, "intervals_icu")
 
+    import plan_config
+
     payloads: List[Dict[str, Any]] = []
     ext_ids: List[str] = []
     for d in pending_days:
         f_str = str(d.get("fecha") or "")[:10]
-        local_sid = str(d.get("local_session_id") or f"weekly:{f_str}:{d.get('tipo')}")
-        ext_id = local_sid if local_sid.startswith("aaronfit:") else f"aaronfit:{local_sid}"
+        franja = str(d.get("franja") or "s1")
+        ext_id, migrated = plan_config.normalize_weekly_session_id(
+            d.get("local_session_id"), f_str, franja
+        )
+        d["franja"] = franja
+        d["local_session_id"] = ext_id
+        if migrated:
+            leg = list(d.get("migrated_legacy_ids") or [])
+            if migrated not in leg:
+                leg.append(migrated)
+            d["migrated_legacy_ids"] = leg
         ext_ids.append(ext_id)
         payloads.append({
-            "local_session_id": local_sid,
+            "local_session_id": ext_id,
+            "franja": franja,
             "tipo_sesion": d.get("tipo"),
             "fecha": f_str,
             "titulo": d.get("titulo"),

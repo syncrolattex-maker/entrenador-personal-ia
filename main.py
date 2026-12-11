@@ -8,6 +8,7 @@ import os
 import re
 import hmac
 import json
+import copy
 import time
 import base64
 import httpx
@@ -28,6 +29,7 @@ import database
 import analytics_engine
 import ai_coach
 import perf_monitor
+import plan_config
 
 # ── ExerciseDB RapidAPI (AscendAPI) ──────────────────────────────────────────
 EXERCISEDB_KEY  = os.getenv("EXERCISEDB_KEY", "")
@@ -234,6 +236,34 @@ class SincronizarCarreraPayload(BaseModel):
 
 
 # --- Helpers ---
+
+def _load_activities_history_window(days: int = 60, user_id: str = "aaron") -> List[dict]:
+    """Consulta actividades por ventana de fechas (evita el recorte fijo de las últimas 30)."""
+    from datetime import date, timedelta
+    today = date.today()
+    date_from = (today - timedelta(days=max(1, int(days)))).isoformat()
+    date_to = today.isoformat()
+    db_acts = database.get_activities_in_date_window(date_from, date_to, user_id=user_id)
+    return [
+        {
+            "tipo": a["sport_type"],
+            "raw_tipo": a.get("sport_type"),
+            "nombre": a["name"],
+            "fecha": (a.get("start_date") or "")[:10],
+            "duracion_minutos": float(a.get("duration_min") or 0),
+            "frecuencia_cardiaca_media": a.get("avg_hr"),
+            "frecuencia_cardiaca_max": a.get("max_hr"),
+            "calorias_activas": a.get("calories"),
+            "distancia_km": a.get("distance_km"),
+            "elevation_gain": float(a.get("elevation_gain") or 0.0),
+            "elevation_loss": float(a.get("elevation_loss") or 0.0),
+            "ritmo_medio": a.get("avg_pace_str"),
+            "efecto_aerobico": a.get("aerobic_te"),
+            "fuente": a.get("source") or "Garmin Connect",
+        }
+        for a in db_acts
+    ]
+
 
 async def get_intervals_history() -> List[dict]:
     """
@@ -2347,6 +2377,100 @@ class CarreraObjetivoPayload(BaseModel):
     fecha: str = ""
     distancia_km: float = 10.0
     activo: bool = True
+    discipline: Optional[str] = None
+    elevation_gain_m: Optional[int] = None
+    elevation_loss_m: Optional[int] = None
+
+
+class PlanGoalPayload(BaseModel):
+    discipline: str = "mantenimiento"
+    race_name: Optional[str] = ""
+    race_date: Optional[str] = ""
+    distance_km: Optional[float] = None
+    elevation_gain_m: Optional[int] = None
+    elevation_loss_m: Optional[int] = None
+    available_days: Optional[List[int]] = None
+    max_minutes_per_day: Optional[int] = 60
+    long_run_day: Optional[int] = 5
+    injury_status: Optional[str] = ""
+    accessible_terrain: Optional[List[str]] = None
+    goal_bike_km: Optional[float] = None
+    goal_strength_sessions: Optional[int] = None
+    manual_run_km: Optional[float] = None
+
+
+def _load_unified_goal_config() -> dict:
+    """Carga plan_goal_config unificada desde app_settings, migrando datos legacy si faltan."""
+    try:
+        raw = database.get_setting("plan_goal_config")
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("discipline") in plan_config.DISCIPLINE_CATALOG:
+                base = plan_config.default_goal_config(parsed["discipline"])
+                base.update(parsed)
+                base["has_injury"] = bool(str(base.get("injury_status") or "").strip())
+                return base
+    except Exception:
+        database.rollback_session_if_in_error()
+
+    legacy_pt = (database.get_setting("training_plan_type") or "mantenimiento").strip().lower()
+    if legacy_pt not in plan_config.DISCIPLINE_CATALOG:
+        legacy_pt = "mantenimiento"
+    cfg = plan_config.default_goal_config(legacy_pt)
+    state_data = _load_plan_state()
+    c_obj = state_data.get("carrera_objetivo")
+    if isinstance(c_obj, dict) and c_obj.get("activo"):
+        cfg["race_name"] = str(c_obj.get("nombre") or "")
+        cfg["race_date"] = str(c_obj.get("fecha") or "")[:10]
+        if c_obj.get("distancia_km"):
+            cfg["distance_km"] = float(c_obj["distancia_km"])
+        if c_obj.get("elevation_gain_m"):
+            cfg["elevation_gain_m"] = int(c_obj["elevation_gain_m"])
+        if c_obj.get("elevation_loss_m"):
+            cfg["elevation_loss_m"] = int(c_obj["elevation_loss_m"])
+    try:
+        raw_bike = database.get_setting("goal_bike_km")
+        if raw_bike is not None and raw_bike != "":
+            cfg["goal_bike_km"] = max(0.0, float(raw_bike))
+        raw_str = database.get_setting("goal_strength_sessions")
+        if raw_str is not None and raw_str != "":
+            cfg["goal_strength_sessions"] = max(0, min(5, int(float(raw_str))))
+        raw_run = database.get_setting("goal_run_km")
+        if raw_run is not None and raw_run != "" and not plan_config.DISCIPLINE_CATALOG[legacy_pt]["requires_date"]:
+            cfg["manual_run_km"] = float(raw_run)
+    except Exception:
+        database.rollback_session_if_in_error()
+    return cfg
+
+
+def _save_unified_goal_config(cfg: dict) -> dict:
+    """Persiste plan_goal_config como fuente única y sincroniza claves legacy derivadas."""
+    disc = str(cfg.get("discipline") or "mantenimiento").strip().lower()
+    spec = plan_config.DISCIPLINE_CATALOG[disc]
+    database.set_setting("plan_goal_config", json.dumps(cfg, ensure_ascii=False))
+    database.set_setting("training_plan_type", disc)
+    database.set_setting("goal_bike_km", str(float(cfg.get("goal_bike_km") or 0.0)))
+    database.set_setting("goal_strength_sessions", str(int(cfg.get("goal_strength_sessions") or 0)))
+    if cfg.get("manual_run_km") is not None:
+        database.set_setting("goal_run_km", str(float(cfg["manual_run_km"])))
+    else:
+        database.set_setting("goal_run_km", "")
+
+    state_data = _load_plan_state()
+    if cfg.get("race_date") and (spec["requires_date"] or cfg.get("race_name")):
+        state_data["carrera_objetivo"] = {
+            "nombre": cfg.get("race_name") or spec["label"],
+            "fecha": str(cfg["race_date"])[:10],
+            "distancia_km": float(cfg.get("distance_km") or spec.get("km") or 10.0),
+            "discipline": disc,
+            "elevation_gain_m": cfg.get("elevation_gain_m"),
+            "elevation_loss_m": cfg.get("elevation_loss_m"),
+            "activo": True,
+        }
+    else:
+        state_data["carrera_objetivo"] = None
+    _save_plan_state(state_data)
+    return cfg
 
 
 def _calcular_fase_y_tendencia(history: List[dict], carrera_obj: Optional[dict]) -> dict:
@@ -2576,33 +2700,49 @@ def _evaluate_day_real_vs_planned(
     }
 
 
-def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) -> dict:
-    from datetime import date, timedelta
+def _construir_plan_semanal(
+    history: List[dict],
+    carrera_obj: Optional[dict],
+    goal_cfg: Optional[dict] = None,
+) -> dict:
+    from datetime import date, datetime, timedelta
     today = date.today()
     today_str = today.isoformat()
     monday = today - timedelta(days=today.weekday())
     sunday = monday + timedelta(days=6)
     monday_str = monday.isoformat()
     sunday_str = sunday.isoformat()
-    metrics = _calcular_fase_y_tendencia(history, carrera_obj)
 
-    plan_type = (database.get_setting("training_plan_type") or "mantenimiento").strip().lower()
-    if plan_type not in ("mantenimiento", "10k", "21k", "ciclismo"):
+    cfg = copy.deepcopy(goal_cfg) if isinstance(goal_cfg, dict) else _load_unified_goal_config()
+    plan_type = str(cfg.get("discipline") or "mantenimiento").strip().lower()
+    if plan_type not in plan_config.DISCIPLINE_CATALOG:
         plan_type = "mantenimiento"
+    spec = plan_config.DISCIPLINE_CATALOG[plan_type]
+
+    effective_carrera = carrera_obj
+    if cfg.get("race_date") and (not isinstance(effective_carrera, dict) or not effective_carrera.get("activo")):
+        effective_carrera = {
+            "nombre": cfg.get("race_name") or spec["label"],
+            "fecha": str(cfg["race_date"])[:10],
+            "distancia_km": float(cfg.get("distance_km") or spec.get("km") or 10.0),
+            "discipline": plan_type,
+            "elevation_gain_m": cfg.get("elevation_gain_m"),
+            "elevation_loss_m": cfg.get("elevation_loss_m"),
+            "activo": True,
+        }
+    metrics = _calcular_fase_y_tendencia(history, effective_carrera)
 
     # Fuente única de carga: exclusivamente actividades reales efectuadas en Lunes-Domingo
     completed_by_date: dict = {}
     week_run_km = 0.0
     week_bike_km = 0.0
     week_strength_sessions = 0
-    week_total_min = 0.0
     for act in history:
         f_str = (act.get("fecha") or "")[:10]
         if f_str:
             completed_by_date.setdefault(f_str, []).append(act)
             if monday_str <= f_str <= sunday_str:
                 tipo_a = act.get("tipo", "")
-                week_total_min += float(act.get("duracion_minutos") or 0)
                 if tipo_a == "Carrera":
                     week_run_km += float(act.get("distancia_km") or 0)
                 elif tipo_a == "Ciclismo":
@@ -2610,53 +2750,225 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
                 elif tipo_a == "Fuerza":
                     week_strength_sessions += 1
 
-    fase = metrics["fase_actual"]
-    dias_carrera = metrics["dias_para_carrera"]
-    is_taper = dias_carrera is not None and 0 <= dias_carrera <= 10
-    is_peak = dias_carrera is not None and 11 <= dias_carrera <= 28
+    dias_carrera = metrics.get("dias_para_carrera")
+    taper_weeks = int(spec.get("taper_weeks") or 0)
+    is_taper = bool(
+        dias_carrera is not None
+        and (
+            (taper_weeks > 0 and 0 <= dias_carrera <= taper_weeks * 7)
+            or (taper_weeks == 0 and 0 <= dias_carrera <= 10)
+        )
+    )
+    is_peak = bool(dias_carrera is not None and not is_taper and dias_carrera <= 28)
 
-    # Default goals tailored by plan_type unless user customized them
-    default_run_by_plan = {"mantenimiento": 20.0, "10k": 26.0, "21k": 34.0, "ciclismo": 12.0}
-    default_bike_by_plan = {"mantenimiento": 35.0, "10k": 25.0, "21k": 20.0, "ciclismo": 90.0}
-    raw_run_goal = database.get_setting("goal_run_km")
-    raw_bike_goal = database.get_setting("goal_bike_km")
-    raw_str_goal = database.get_setting("goal_strength_sessions")
+    # Fallo 1 + Fallo 2 fix: base_weekly_km nunca usa un valor ya reducido por taper ni arrastra otro plan
+    max_wk_km = float(spec["max_weekly_km"])
+    def_wk_km = float(spec["default_weekly_km"])
+    if is_taper and cfg.get("last_load_week_km"):
+        base_weekly_km = min(max_wk_km, float(cfg["last_load_week_km"]))
+    elif cfg.get("manual_run_km") and not spec["requires_date"]:
+        base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
+    else:
+        raw_recent_km = round((metrics["km_carrera_14d"] / 2.0) * 1.07, 1)
+        base_weekly_km = min(max_wk_km, max(def_wk_km, raw_recent_km))
 
-    base_weekly_km = float(raw_run_goal) if raw_run_goal else max(default_run_by_plan[plan_type], round((metrics["km_carrera_14d"] / 2.0) * 1.07, 1))
-    goal_bike_km = float(raw_bike_goal) if raw_bike_goal else default_bike_by_plan[plan_type]
-    goal_strength_sessions = int(float(raw_str_goal)) if raw_str_goal else 2
+    if not is_taper:
+        cfg["last_load_week_km"] = base_weekly_km
 
+    taper_factor = 1.0
     if is_taper:
-        base_weekly_km = round(base_weekly_km * 0.65, 1)
+        taper_factor = 0.65 if (dias_carrera is not None and dias_carrera <= 7) else 0.80
+    effective_weekly_km = round(base_weekly_km * taper_factor, 1)
 
-    rodaje_km = max(5.0, round(base_weekly_km * 0.30, 1))
-    calidad_km = max(5.5, round(base_weekly_km * 0.32, 1))
-    larga_km = max(7.0, round(base_weekly_km * 0.38, 1))
-    bici_media_km = max(20.0, round(goal_bike_km * 0.45, 1))
-    bici_larga_km = max(25.0, round(goal_bike_km * 0.55, 1))
+    warnings: List[str] = []
+    has_injury = bool(cfg.get("has_injury") or str(cfg.get("injury_status") or "").strip())
+    if has_injury:
+        effective_weekly_km = round(effective_weekly_km * 0.80, 1)
+        warnings.append(
+            "Molestia o lesión activa registrada: se han suprimido series, cuestas y bajadas. Consulta a un profesional antes de retomar intensidad."
+        )
+
+    goal_bike_km = float(cfg.get("goal_bike_km") if cfg.get("goal_bike_km") is not None else spec["default_bike_km"])
+    goal_strength_sessions = int(cfg.get("goal_strength_sessions") if cfg.get("goal_strength_sessions") is not None else 2)
+
+    max_long_pct = round(effective_weekly_km * 0.45, 1)
+    max_long_cap = float(spec["max_long_km"]) if spec.get("max_long_km") else max_long_pct
+    larga_km = min(max_long_cap, max_long_pct, max(6.0, round(effective_weekly_km * 0.38, 1)))
+    rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
+    rodaje_km = max(4.0, round(rem_km * 0.48, 1))
+    calidad_km = max(4.5, round(rem_km - rodaje_km, 1))
+    bici_media_km = max(15.0, round(goal_bike_km * 0.45, 1)) if goal_bike_km > 0 else 0.0
+    bici_larga_km = max(20.0, round(goal_bike_km * 0.55, 1)) if goal_bike_km > 0 else 0.0
+
+    avail_set = {int(d) for d in (cfg.get("available_days") or [0, 1, 2, 3, 4, 5]) if 0 <= int(d) <= 6}
+    if not avail_set:
+        avail_set = {0, 1, 2, 3, 4, 5}
+    long_day = int(cfg.get("long_run_day", 5))
+    if long_day not in avail_set:
+        long_day = max(avail_set)
+    max_min_day = int(cfg.get("max_minutes_per_day") or 60)
+
+    def _cap_dur(val: int) -> int:
+        return max(20, min(max_min_day, int(val)))
 
     day_names = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+    plan_tag = spec["label"].replace("Plan ", "")
+
+    # Asignación determinista por días disponibles (respetando long_run_day, descanso y lesión)
+    other_days = [i for i in sorted(avail_set) if i != long_day]
+    slot_by_day: dict = {}
+
     if plan_type == "ciclismo":
-        template = [
-            {"dia_idx": 0, "tipo": "Fuerza", "titulo": "Fuerza Express (Opcional)", "detalle": "25–30 min • Strava Strength (5 kg + cintas).", "opcional": True, "duracion_min": 30, "distancia_km": 0.0, "zona_objetivo": "Fuerza Funcional", "ejercicios": _build_fuerza_exercises("upper")},
-            {"dia_idx": 1, "tipo": "Ciclismo", "titulo": f"Fondo Aeróbico Bici ({bici_media_km} km)", "detalle": "Cadencia ágil 85–95 rpm en zona aeróbica.", "opcional": False, "duracion_min": 65, "distancia_km": bici_media_km, "zona_objetivo": "Z2–Z3 Aeróbico", "phases": _build_cardio_phases("bici", 65)},
-            {"dia_idx": 2, "tipo": "Carrera", "titulo": f"Rodaje Complementario ({rodaje_km} km)", "detalle": "Carrera suave Z2 para mantener base de carrera.", "opcional": False, "duracion_min": 35, "distancia_km": rodaje_km, "zona_objetivo": "Z2 Base", "phases": _build_cardio_phases("base", 35)},
-            {"dia_idx": 3, "tipo": "Descanso", "titulo": "Descanso / Movilidad", "detalle": "Asimilación de carga y cuidado articular.", "opcional": False, "duracion_min": 0, "distancia_km": 0.0, "zona_objetivo": "Recuperación"},
-            {"dia_idx": 4, "tipo": "Fuerza", "titulo": "Fuerza Core & Pierna (Opcional)", "detalle": "25 min • Prevención de lesiones (opcional).", "opcional": True, "duracion_min": 25, "distancia_km": 0.0, "zona_objetivo": "Core & Fuerza", "ejercicios": _build_fuerza_exercises("core_pierna")},
-            {"dia_idx": 5, "tipo": "Ciclismo", "titulo": f"Gran Fondo en Ruta ({bici_larga_km} km)", "detalle": "Salida larga de ciclismo en ruta con desnivel progresivo.", "opcional": False, "duracion_min": 110, "distancia_km": bici_larga_km, "zona_objetivo": "Z2–Z3 Fondo", "phases": _build_cardio_phases("bici", 110)},
-            {"dia_idx": 6, "tipo": "Descanso", "titulo": "Recuperación Semanal", "detalle": "Descanso completo para consolidar la semana.", "opcional": False, "duracion_min": 0, "distancia_km": 0.0, "zona_objetivo": "Recuperación"},
-        ]
+        slot_by_day[long_day] = {
+            "tipo": "Ciclismo",
+            "titulo": f"Gran Fondo en Ruta ({bici_larga_km} km)",
+            "detalle": "Salida larga de ciclismo en ruta con cadencia controlada.",
+            "opcional": False,
+            "duracion_min": 110,
+            "distancia_km": bici_larga_km,
+            "zona_objetivo": "Z2–Z3 Fondo",
+            "phases": _build_cardio_phases("bici", 110),
+        }
+        if len(other_days) >= 1:
+            d_med = _cap_dur(65)
+            slot_by_day[other_days[0]] = {
+                "tipo": "Ciclismo",
+                "titulo": f"Fondo Aeróbico Bici ({bici_media_km} km)",
+                "detalle": "Cadencia ágil 85–95 rpm en zona aeróbica.",
+                "opcional": False,
+                "duracion_min": d_med,
+                "distancia_km": bici_media_km,
+                "zona_objetivo": "Z2–Z3 Aeróbico",
+                "phases": _build_cardio_phases("bici", d_med),
+            }
+        if len(other_days) >= 2:
+            d_run = _cap_dur(35)
+            slot_by_day[other_days[1]] = {
+                "tipo": "Carrera",
+                "titulo": f"Rodaje Complementario ({rodaje_km} km)",
+                "detalle": "Carrera suave Z2 para mantener base de carrera.",
+                "opcional": False,
+                "duracion_min": d_run,
+                "distancia_km": rodaje_km,
+                "zona_objetivo": "Z2 Base",
+                "phases": _build_cardio_phases("base", d_run),
+            }
+        str_left = goal_strength_sessions
+        for idx_o in other_days[2:]:
+            if str_left > 0:
+                slot_by_day[idx_o] = {
+                    "tipo": "Fuerza",
+                    "titulo": "Fuerza Funcional (Opcional)",
+                    "detalle": "25–30 min • Mancuernas 5 kg y cintas elásticas.",
+                    "opcional": True,
+                    "duracion_min": min(30, max_min_day),
+                    "distancia_km": 0.0,
+                    "zona_objetivo": "Fuerza Funcional",
+                    "ejercicios": _build_fuerza_exercises("core_pierna" if str_left == 1 else "upper"),
+                }
+                str_left -= 1
     else:
-        plan_tag = "Media Maratón" if plan_type == "21k" else "10K" if plan_type == "10k" else "Base"
-        template = [
-            {"dia_idx": 0, "tipo": "Fuerza", "titulo": "Fuerza Express (Opcional)", "detalle": "25–30 min • Strava Strength (5 kg + cintas) si tienes hueco hoy.", "opcional": True, "duracion_min": 30, "distancia_km": 0.0, "zona_objetivo": "Fuerza Funcional", "ejercicios": _build_fuerza_exercises("upper")},
-            {"dia_idx": 1, "tipo": "Carrera", "titulo": f"Rodaje {plan_tag} Z2 ({rodaje_km} km)", "detalle": "Ritmo cómodo ~5:30–5:50/km • Construcción aeróbica.", "opcional": False, "duracion_min": 40, "distancia_km": rodaje_km, "zona_objetivo": "Z2 Base", "phases": _build_cardio_phases("base", 40)},
-            {"dia_idx": 2, "tipo": "Ciclismo" if goal_bike_km >= 20 else "Descanso", "titulo": f"Rodaje Suave Bici ({round(goal_bike_km * 0.5, 1)} km)" if goal_bike_km >= 20 else "Descanso / Movilidad", "detalle": "Descarga articular en bici Z1–Z2." if goal_bike_km >= 20 else "Asimilación de carga (93 kg).", "opcional": goal_bike_km >= 20, "duracion_min": 45 if goal_bike_km >= 20 else 0, "distancia_km": round(goal_bike_km * 0.5, 1) if goal_bike_km >= 20 else 0.0, "zona_objetivo": "Z1–Z2 Regenerativo" if goal_bike_km >= 20 else "Recuperación", **({"phases": _build_cardio_phases("bici", 45)} if goal_bike_km >= 20 else {})},
-            {"dia_idx": 3, "tipo": "Carrera", "titulo": f"Activación Pre-Carrera ({round(calidad_km * 0.7, 1)} km)" if is_taper else f"Calidad Runna / Tempo ({calidad_km} km)", "detalle": "Cambios de ritmo cortos para chispa sin fatiga." if is_taper else f"Intervalos progresivos estilo Runna {'específicos de carrera' if is_peak else 'para subir umbral'}.", "opcional": False, "duracion_min": 30 if is_taper else 45, "distancia_km": round(calidad_km * 0.7, 1) if is_taper else calidad_km, "zona_objetivo": "Z3–Z4 Intervalos", "phases": _build_cardio_phases("calidad", 30 if is_taper else 45)},
-            {"dia_idx": 4, "tipo": "Fuerza", "titulo": "Fuerza Core & Pierna (Opcional)", "detalle": "25 min • Prevención de lesiones (opcional según agenda).", "opcional": True, "duracion_min": 25, "distancia_km": 0.0, "zona_objetivo": "Core & Fuerza", "ejercicios": _build_fuerza_exercises("core_pierna")},
-            {"dia_idx": 5, "tipo": "Carrera", "titulo": f"Tirada Larga Progresiva ({larga_km} km)", "detalle": "Ritmo controlado Z2–Z3 • Resistencia aeróbica.", "opcional": False, "duracion_min": 35 if is_taper else (75 if plan_type == "21k" else 55), "distancia_km": larga_km, "zona_objetivo": "Z2–Z3 Fondo", "phases": _build_cardio_phases("larga", 35 if is_taper else (75 if plan_type == "21k" else 55))},
-            {"dia_idx": 6, "tipo": "Descanso", "titulo": "Recuperación Semanal", "detalle": "Descanso completo para consolidar la tendencia ascendente.", "opcional": False, "duracion_min": 0, "distancia_km": 0.0, "zona_objetivo": "Recuperación"},
-        ]
+        long_dur = 35 if is_taper else (95 if spec["is_mountain"] or plan_type in ("42k", "25k_mtn") else (75 if "21k" in plan_type else 55))
+        if has_injury:
+            long_dur = min(long_dur, 45)
+        slot_by_day[long_day] = {
+            "tipo": "Carrera",
+            "titulo": f"Rodaje Suave Controlado ({larga_km} km)" if has_injury else f"Tirada Larga {plan_tag} ({larga_km} km)",
+            "detalle": "Sin cambios bruscos ni bajadas exigentes por molestia activa." if has_injury else f"Resistencia aeróbica Z2–Z3 enfocada a {spec['label']}.",
+            "opcional": False,
+            "duracion_min": long_dur,
+            "distancia_km": larga_km,
+            "zona_objetivo": "Z1–Z2 Suave" if has_injury else "Z2–Z3 Fondo",
+            "phases": _build_cardio_phases("base" if has_injury else "larga", long_dur),
+        }
+
+        if len(other_days) >= 1:
+            idx_q = other_days[-1] if len(other_days) >= 2 else other_days[0]
+            if has_injury:
+                q_dur = _cap_dur(35)
+                slot_by_day[idx_q] = {
+                    "tipo": "Carrera",
+                    "titulo": f"Rodaje Suave Regenerativo ({round(calidad_km * 0.85, 1)} km)",
+                    "detalle": "Series y cuestas suprimidas por molestia actual · Z1–Z2 cómodo.",
+                    "opcional": False,
+                    "duracion_min": q_dur,
+                    "distancia_km": round(calidad_km * 0.85, 1),
+                    "zona_objetivo": "Z1–Z2 Suave",
+                    "phases": _build_cardio_phases("base", q_dur),
+                }
+            elif is_taper:
+                q_dur = _cap_dur(30)
+                q_km = round(calidad_km * 0.7, 1)
+                slot_by_day[idx_q] = {
+                    "tipo": "Carrera",
+                    "titulo": f"Activación Pre-Carrera ({q_km} km)",
+                    "detalle": "Cambios de ritmo cortos para chispa sin fatiga.",
+                    "opcional": False,
+                    "duracion_min": q_dur,
+                    "distancia_km": q_km,
+                    "zona_objetivo": "Z3–Z4 Activación",
+                    "phases": _build_cardio_phases("calidad", q_dur),
+                }
+            else:
+                q_dur = _cap_dur(45)
+                slot_by_day[idx_q] = {
+                    "tipo": "Carrera",
+                    "titulo": f"Calidad Runna / Tempo ({calidad_km} km)",
+                    "detalle": f"Bloque progresivo para {spec['label']}.",
+                    "opcional": False,
+                    "duracion_min": q_dur,
+                    "distancia_km": calidad_km,
+                    "zona_objetivo": "Z3–Z4 Intervalos",
+                    "phases": _build_cardio_phases("calidad", q_dur),
+                }
+
+        remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
+        if remaining_other:
+            idx_r = remaining_other[0]
+            r_dur = _cap_dur(40)
+            slot_by_day[idx_r] = {
+                "tipo": "Carrera",
+                "titulo": f"Rodaje {plan_tag} Z2 ({rodaje_km} km)",
+                "detalle": "Construcción aeróbica continua en Zona 2.",
+                "opcional": False,
+                "duracion_min": r_dur,
+                "distancia_km": rodaje_km,
+                "zona_objetivo": "Z2 Base",
+                "phases": _build_cardio_phases("base", r_dur),
+            }
+            remaining_other = remaining_other[1:]
+
+        if remaining_other and goal_bike_km >= 15:
+            idx_b = remaining_other[0]
+            b_dur = _cap_dur(45)
+            slot_by_day[idx_b] = {
+                "tipo": "Ciclismo",
+                "titulo": f"Rodaje Suave Bici ({round(goal_bike_km * 0.5, 1)} km)",
+                "detalle": "Descarga articular en bici Z1–Z2.",
+                "opcional": True,
+                "duracion_min": b_dur,
+                "distancia_km": round(goal_bike_km * 0.5, 1),
+                "zona_objetivo": "Z1–Z2 Regenerativo",
+                "phases": _build_cardio_phases("bici", b_dur),
+            }
+            remaining_other = remaining_other[1:]
+
+        str_left = goal_strength_sessions
+        for idx_s in remaining_other:
+            if str_left <= 0:
+                break
+            focus = "core_pierna" if str_left == 1 else "upper"
+            slot_by_day[idx_s] = {
+                "tipo": "Fuerza",
+                "titulo": "Fuerza Core & Pierna (Opcional)" if focus == "core_pierna" else "Fuerza Express (Opcional)",
+                "detalle": "25–30 min • Mancuernas 5 kg y cintas elásticas (opcional).",
+                "opcional": True,
+                "duracion_min": min(30 if focus == "upper" else 25, max_min_day),
+                "distancia_km": 0.0,
+                "zona_objetivo": "Core & Fuerza" if focus == "core_pierna" else "Fuerza Funcional",
+                "ejercicios": _build_fuerza_exercises(focus),
+            }
+            str_left -= 1
 
     try:
         cancelled_raw = database.get_setting("cancelled_plan_dates")
@@ -2666,29 +2978,40 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
         cancelled_dates = set()
 
     dias = []
-    for item in template:
-        d_date = monday + timedelta(days=item["dia_idx"])
+    for dia_idx in range(7):
+        d_date = monday + timedelta(days=dia_idx)
         d_str = d_date.isoformat()
+        item = slot_by_day.get(dia_idx) or {
+            "tipo": "Descanso",
+            "titulo": "Descanso / Movilidad",
+            "detalle": "Asimilación de carga y recuperación.",
+            "opcional": False,
+            "duracion_min": 0,
+            "distancia_km": 0.0,
+            "zona_objetivo": "Recuperación",
+        }
         acts_on_day = completed_by_date.get(d_str, [])
-        is_race_day = (
-            carrera_obj
-            and carrera_obj.get("activo")
-            and carrera_obj.get("fecha", "")[:10] == d_str
+        is_race_day = bool(
+            effective_carrera
+            and effective_carrera.get("activo")
+            and str(effective_carrera.get("fecha") or "")[:10] == d_str
         )
         planned_tipo = "Carrera Objetivo" if is_race_day else item["tipo"]
         is_cancelled = d_str in cancelled_dates
         ev = _evaluate_day_real_vs_planned(d_str, today_str, planned_tipo, acts_on_day, is_cancelled)
 
         entry = {
-            "dia": day_names[item["dia_idx"]],
+            "dia": day_names[dia_idx],
             "fecha": d_str,
             "es_hoy": d_date == today,
+            "franja": "s1",
+            "local_session_id": plan_config.build_weekly_session_id(d_str, "s1"),
             "tipo": planned_tipo,
-            "titulo": f"{carrera_obj['nombre']} ({carrera_obj['distancia_km']} km)" if is_race_day else item["titulo"],
+            "titulo": f"{effective_carrera['nombre']} ({effective_carrera['distancia_km']} km)" if is_race_day else item["titulo"],
             "detalle": "¡Día de competición! Disfruta todo el trabajo acumulado." if is_race_day else item["detalle"],
             "opcional": False if is_race_day else item["opcional"],
             "duracion_min": item["duracion_min"],
-            "distancia_km": float(carrera_obj["distancia_km"]) if is_race_day else item["distancia_km"],
+            "distancia_km": float(effective_carrera["distancia_km"]) if is_race_day else item["distancia_km"],
             "zona_objetivo": "Competición" if is_race_day else item["zona_objetivo"],
             "completado": ev["completado"],
             "estado_dia": ev["estado_dia"],
@@ -2703,7 +3026,7 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
             entry["ejercicios"] = item["ejercicios"]
         dias.append(entry)
 
-    run_pct = min(100, round((week_run_km / base_weekly_km) * 100)) if base_weekly_km > 0 else 100
+    run_pct = min(100, round((week_run_km / effective_weekly_km) * 100)) if effective_weekly_km > 0 else 100
     bike_pct = min(100, round((week_bike_km / goal_bike_km) * 100)) if goal_bike_km > 0 else 100
     str_pct = min(100, round((week_strength_sessions / goal_strength_sessions) * 100)) if goal_strength_sessions > 0 else 100
     overall_pct = round((run_pct * 0.55) + (bike_pct * 0.25) + (str_pct * 0.20))
@@ -2719,10 +3042,17 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
         "semana_fin": (monday + timedelta(days=6)).isoformat(),
         "plan_type": plan_type,
         "locked": True,
-        "objetivo_km_carrera": base_weekly_km,
+        "base_objetivo_km_carrera": base_weekly_km,
+        "objetivo_km_carrera": effective_weekly_km,
+        "deload_applied": is_taper,
+        "warnings": warnings,
+        "goal_config": cfg,
         "goals": {
             "plan_type": plan_type,
-            "goal_run_km": base_weekly_km,
+            "discipline": plan_type,
+            "base_run_km": base_weekly_km,
+            "goal_run_km": effective_weekly_km,
+            "deload_applied": is_taper,
             "goal_bike_km": goal_bike_km,
             "goal_strength_sessions": goal_strength_sessions,
         },
@@ -2739,7 +3069,7 @@ def _construir_plan_semanal(history: List[dict], carrera_obj: Optional[dict]) ->
             "status_label": comp_label,
         },
         "metrics": metrics,
-        "carrera_objetivo": carrera_obj,
+        "carrera_objetivo": effective_carrera,
         "dias": dias,
     }
 
@@ -2794,7 +3124,20 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         entry["cancelado"] = is_cancelled and not ev["completado"] and ev["estado_dia"] != "sustituido"
         entry["garmin_actividades"] = ev["garmin_actividades"]
 
-    goals = plan.get("goals") or {}
+        # Migrar IDs antiguos weekly:{fecha}:{tipo} en días futuros/hoy no completados
+        if d_str >= today_str and not ev["completado"] and entry.get("tipo") != "Descanso":
+            franja = str(entry.get("franja") or "s1")
+            canon_id, migrated = plan_config.normalize_weekly_session_id(entry.get("local_session_id"), d_str, franja)
+            entry["franja"] = franja
+            entry["local_session_id"] = canon_id
+            if migrated:
+                leg = list(entry.get("migrated_legacy_ids") or [])
+                if migrated not in leg:
+                    leg.append(migrated)
+                entry["migrated_legacy_ids"] = leg
+
+    raw_goals = plan.get("goals")
+    goals = raw_goals if isinstance(raw_goals, dict) else {}
     base_weekly_km = float(goals.get("goal_run_km") or plan.get("objetivo_km_carrera") or 20.0)
     goal_bike_km = float(goals.get("goal_bike_km") or 35.0)
     goal_strength_sessions = int(float(goals.get("goal_strength_sessions") or 2))
@@ -2880,8 +3223,13 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
     for d in pending_days:
         summary["checked_count"] += 1
         f_str = str(d.get("fecha") or "")[:10]
+        franja = str(d.get("franja") or "s1")
+        canon_sid, _ = plan_config.normalize_weekly_session_id(d.get("local_session_id"), f_str, franja)
+        d["franja"] = franja
+        d["local_session_id"] = canon_sid
         w_payload = {
-            "local_session_id": d.get("local_session_id") or f"weekly:{f_str}:{d.get('tipo')}",
+            "local_session_id": canon_sid,
+            "franja": franja,
             "tipo_sesion": d.get("tipo"),
             "fecha": f_str,
             "titulo": d.get("titulo"),
@@ -2988,38 +3336,117 @@ def _sync_weekly_plan_to_garmin_calendar(plan: dict) -> dict:
     return _sync_weekly_plan_sessions(plan)["plan"]
 
 
+def _merge_preserving_past_and_completed(
+    prev_plan: Optional[dict],
+    new_plan: dict,
+    history: List[dict],
+    today_str: str,
+) -> dict:
+    """
+    Fallo 4 fix: al cambiar objetivo o reconstruir a mitad de semana, preserva intactos
+    todos los días pasados (< today_str) y los completados/sustituidos/extra.
+    """
+    if (
+        not isinstance(prev_plan, dict)
+        or prev_plan.get("semana_inicio") != new_plan.get("semana_inicio")
+        or not isinstance(prev_plan.get("dias"), list)
+    ):
+        return new_plan
+
+    prev_refreshed = _refresh_locked_plan_progress(copy.deepcopy(prev_plan), history)
+    prev_by_date = {
+        str(d.get("fecha") or "")[:10]: d
+        for d in (prev_refreshed.get("dias") or [])
+        if isinstance(d, dict) and d.get("fecha")
+    }
+
+    already_did_long_run = any(
+        (str(pd.get("fecha") or "")[:10] < today_str or bool(pd.get("completado")))
+        and pd.get("tipo") in ("Carrera", "Carrera Objetivo")
+        and (float(pd.get("distancia_km") or 0.0) >= 12.0 or float(pd.get("duracion_min") or 0.0) >= 65.0)
+        for pd in prev_by_date.values()
+    )
+
+    merged_days = []
+    for new_d in (new_plan.get("dias") or []):
+        f_str = str(new_d.get("fecha") or "")[:10]
+        prev_d = prev_by_date.get(f_str)
+        if prev_d and (
+            f_str < today_str
+            or bool(prev_d.get("completado"))
+            or prev_d.get("estado_dia") in ("completado", "sustituido", "extra")
+        ):
+            preserved = copy.deepcopy(prev_d)
+            preserved["es_hoy"] = (f_str == today_str)
+            merged_days.append(preserved)
+            continue
+
+        day_out = copy.deepcopy(new_d)
+        if already_did_long_run and day_out.get("tipo") == "Carrera" and "tirada larga" in str(day_out.get("titulo") or "").lower():
+            dur_sm = min(40, int(day_out.get("duracion_min") or 40))
+            km_sm = min(8.0, round(float(day_out.get("distancia_km") or 8.0) * 0.65, 1))
+            day_out["titulo"] = f"Rodaje Suave Z2 ({km_sm} km)"
+            day_out["detalle"] = "Tirada larga ya realizada esta semana · Rodaje suave sin acumular carga."
+            day_out["duracion_min"] = dur_sm
+            day_out["distancia_km"] = km_sm
+            day_out["zona_objetivo"] = "Z2 Base"
+            day_out["phases"] = _build_cardio_phases("base", dur_sm)
+
+        if prev_d:
+            prev_sid = str(prev_d.get("local_session_id") or "").strip()
+            leg = list(day_out.get("migrated_legacy_ids") or [])
+            if plan_config.is_legacy_weekly_session_id(prev_sid) and prev_sid not in leg:
+                leg.append(prev_sid)
+            for old_l in (prev_d.get("migrated_legacy_ids") or []):
+                if old_l not in leg:
+                    leg.append(old_l)
+            if leg:
+                day_out["migrated_legacy_ids"] = leg
+        merged_days.append(day_out)
+
+    new_plan["dias"] = merged_days
+    return _refresh_locked_plan_progress(new_plan, history)
+
+
 def _get_or_create_locked_weekly_plan(
     history: List[dict],
     carrera_obj: Optional[dict],
     force_rebuild: bool = False,
     sync_garmin: bool = False,
 ) -> dict:
-    """Devuelve el plan semanal inamovible de la semana actual (L-D); solo genera uno nuevo al cambiar de semana o al editar objetivos."""
+    """Devuelve el plan semanal de la semana actual (L-D); al reconstruir preserva pasado y completados."""
     from datetime import date, timedelta
     today = date.today()
+    today_str = today.isoformat()
     monday_str = (today - timedelta(days=today.weekday())).isoformat()
 
-    if not force_rebuild:
-        raw_locked = database.get_setting("locked_weekly_plan")
-        if raw_locked:
-            try:
-                locked_plan = json.loads(raw_locked)
-                if locked_plan.get("semana_inicio") == monday_str and len(locked_plan.get("dias", [])) == 7:
-                    refreshed = _refresh_locked_plan_progress(locked_plan, history)
-                    if sync_garmin:
-                        return _sync_weekly_plan_to_garmin_calendar(refreshed)
-                    import device_providers
-                    readonly = garmin_client.is_garmin_readonly()
-                    refreshed["garmin_readonly"] = readonly
-                    refreshed["garmin_write_ready"] = bool(
-                        (garmin_client.has_garmin_write_session() or device_providers.has_intervals_write_bridge("aaron"))
-                        and not readonly
-                    )
-                    return refreshed
-            except Exception:
-                pass
+    raw_locked = database.get_setting("locked_weekly_plan")
+    prev_locked = None
+    if raw_locked:
+        try:
+            cand = json.loads(raw_locked)
+            if isinstance(cand, dict) and cand.get("semana_inicio") == monday_str and len(cand.get("dias", [])) == 7:
+                prev_locked = cand
+        except Exception:
+            prev_locked = None
+
+    if not force_rebuild and prev_locked is not None:
+        refreshed = _refresh_locked_plan_progress(prev_locked, history)
+        refreshed.setdefault("goal_config", _load_unified_goal_config())
+        if sync_garmin:
+            return _sync_weekly_plan_to_garmin_calendar(refreshed)
+        import device_providers
+        readonly = garmin_client.is_garmin_readonly()
+        refreshed["garmin_readonly"] = readonly
+        refreshed["garmin_write_ready"] = bool(
+            (garmin_client.has_garmin_write_session() or device_providers.has_intervals_write_bridge("aaron"))
+            and not readonly
+        )
+        return refreshed
 
     plan = _construir_plan_semanal(history, carrera_obj)
+    if prev_locked is not None:
+        plan = _merge_preserving_past_and_completed(prev_locked, plan, history, today_str)
     serialized_plan = json.dumps(plan, ensure_ascii=False)
 
     def _save_locked_plan(current_raw: Optional[str]) -> Optional[str]:
@@ -3027,7 +3454,7 @@ def _get_or_create_locked_weekly_plan(
             try:
                 cur_p = json.loads(current_raw)
                 if cur_p.get("semana_inicio") == monday_str and len(cur_p.get("dias", [])) == 7:
-                    return None  # Another writer already created this week's plan
+                    return None
             except Exception:
                 pass
         return serialized_plan
@@ -3142,35 +3569,105 @@ async def reschedule_plan_day(payload: PlanReschedulePayload):
     return {"status": "ok", "summary": reschedule_out.get("summary"), "plan": reschedule_out.get("plan")}
 
 
+@app.get("/api/plan/goal", dependencies=[Depends(require_owner_session)])
+async def get_unified_plan_goal():
+    return {
+        "status": "ok",
+        "goal": _load_unified_goal_config(),
+        "disciplines": plan_config.DISCIPLINE_CATALOG,
+    }
+
+
+@app.post("/api/plan/goal", dependencies=[Depends(require_owner_session)])
+async def post_unified_plan_goal(payload: PlanGoalPayload, background_tasks: BackgroundTasks):
+    prev_cfg = _load_unified_goal_config()
+    raw_dict = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    try:
+        new_cfg = plan_config.validate_and_normalize_goal_config(raw_dict, prev_config=prev_cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    _save_unified_goal_config(new_cfg)
+    history = _load_activities_history_window(days=60)
+    state_data = _load_plan_state()
+    plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
+    state_data["plan_semanal"] = plan
+    _save_plan_state(state_data)
+    invalidate_dashboard_cache()
+    background_tasks.add_task(_trigger_autonomous_coach_safe, "training_goals_updated", "aaron", use_gemini=True)
+    return {"status": "ok", "goal": new_cfg, "plan": plan}
+
+
 @app.get("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
 async def get_carrera_objetivo():
     state_data = _load_plan_state()
-    history = await get_intervals_history()
+    history = _load_activities_history_window(days=60)
     carrera_obj = state_data.get("carrera_objetivo")
     metrics = _calcular_fase_y_tendencia(history, carrera_obj)
     return {
         "carrera_objetivo": carrera_obj,
+        "goal_config": _load_unified_goal_config(),
         "metrics": metrics,
     }
 
 
 @app.post("/api/carrera-objetivo", dependencies=[Depends(require_owner_session)])
 async def post_carrera_objetivo(payload: CarreraObjetivoPayload, background_tasks: BackgroundTasks):
-    state_data = _load_plan_state()
-    if not payload.activo or not payload.nombre.strip() or not payload.fecha.strip():
-        state_data["carrera_objetivo"] = None
+    prev_cfg = _load_unified_goal_config()
+    if not payload.activo or not payload.fecha.strip():
+        updated_cfg = copy.deepcopy(prev_cfg)
+        if plan_config.DISCIPLINE_CATALOG.get(updated_cfg.get("discipline", ""), {}).get("requires_date"):
+            updated_cfg = plan_config.default_goal_config("mantenimiento")
+            updated_cfg["available_days"] = prev_cfg.get("available_days", [0, 1, 2, 3, 4, 5])
+            updated_cfg["max_minutes_per_day"] = prev_cfg.get("max_minutes_per_day", 60)
+            updated_cfg["long_run_day"] = prev_cfg.get("long_run_day", 5)
+            updated_cfg["injury_status"] = prev_cfg.get("injury_status", "")
+            updated_cfg["has_injury"] = prev_cfg.get("has_injury", False)
+            updated_cfg["accessible_terrain"] = prev_cfg.get("accessible_terrain", ["cuestas"])
+        updated_cfg["race_name"] = ""
+        updated_cfg["race_date"] = ""
+        updated_cfg["elevation_gain_m"] = None
+        updated_cfg["elevation_loss_m"] = None
+        _save_unified_goal_config(updated_cfg)
     else:
-        state_data["carrera_objetivo"] = {
-            "nombre": payload.nombre.strip(),
-            "fecha": payload.fecha.strip()[:10],
-            "distancia_km": payload.distancia_km,
-            "activo": True,
-        }
-    _save_plan_state(state_data)
-    history = await get_intervals_history()
+        disc = payload.discipline
+        if not disc or disc not in plan_config.DISCIPLINE_CATALOG:
+            prev_disc = prev_cfg.get("discipline")
+            if prev_disc and plan_config.DISCIPLINE_CATALOG.get(prev_disc, {}).get("requires_date"):
+                disc = prev_disc
+            else:
+                d_km = float(payload.distancia_km or 10.0)
+                disc = "42k" if d_km >= 35.0 else ("21k" if d_km >= 18.0 else "10k")
+        spec = plan_config.DISCIPLINE_CATALOG[disc]
+        try:
+            new_cfg = plan_config.validate_and_normalize_goal_config(
+                {
+                    "discipline": disc,
+                    "race_name": payload.nombre.strip() or spec["label"],
+                    "race_date": payload.fecha.strip()[:10],
+                    "distance_km": payload.distancia_km,
+                    "elevation_gain_m": payload.elevation_gain_m,
+                    "elevation_loss_m": payload.elevation_loss_m,
+                    "available_days": prev_cfg.get("available_days"),
+                    "max_minutes_per_day": prev_cfg.get("max_minutes_per_day"),
+                    "long_run_day": prev_cfg.get("long_run_day"),
+                    "injury_status": prev_cfg.get("injury_status"),
+                    "accessible_terrain": prev_cfg.get("accessible_terrain"),
+                    "goal_bike_km": prev_cfg.get("goal_bike_km"),
+                    "goal_strength_sessions": prev_cfg.get("goal_strength_sessions"),
+                },
+                prev_config=prev_cfg,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        _save_unified_goal_config(new_cfg)
+
+    state_data = _load_plan_state()
+    history = _load_activities_history_window(days=60)
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
     state_data["plan_semanal"] = plan
     _save_plan_state(state_data)
+    invalidate_dashboard_cache()
     background_tasks.add_task(_trigger_autonomous_coach_safe, "carrera_objetivo_updated", "aaron", use_gemini=True)
     return {"status": "ok", "carrera_objetivo": state_data["carrera_objetivo"], "plan": plan}
 
@@ -3178,19 +3675,7 @@ async def post_carrera_objetivo(payload: CarreraObjetivoPayload, background_task
 @app.get("/api/plan-semanal", dependencies=[Depends(require_owner_session)])
 async def get_plan_semanal():
     state_data = _load_plan_state()
-    db_acts = database.get_all_activities(limit=30, include_polyline=False)
-    history = [
-        {
-            "tipo": a["sport_type"],
-            "raw_tipo": a.get("sport_type"),
-            "nombre": a["name"],
-            "fecha": (a.get("start_date") or "")[:10],
-            "duracion_minutos": float(a.get("duration_min") or 0),
-            "distancia_km": a.get("distance_km"),
-            "ritmo_medio": a.get("avg_pace_str"),
-        }
-        for a in db_acts
-    ]
+    history = _load_activities_history_window(days=60)
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=False, sync_garmin=False)
     return plan
 
@@ -3300,24 +3785,44 @@ async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)
 
 class TrainingGoalsPayload(BaseModel):
     plan_type: str = "mantenimiento"
-    goal_run_km: float = 20.0
-    goal_bike_km: float = 35.0
-    goal_strength_sessions: int = 2
+    goal_run_km: Optional[float] = None
+    goal_bike_km: Optional[float] = None
+    goal_strength_sessions: Optional[int] = None
 
 
 @app.post("/api/training/goals", dependencies=[Depends(require_owner_session)])
 async def post_training_goals(payload: TrainingGoalsPayload, background_tasks: BackgroundTasks):
+    prev_cfg = _load_unified_goal_config()
     pt = payload.plan_type.strip().lower()
-    if pt not in ("mantenimiento", "10k", "21k", "ciclismo"):
+    if pt not in plan_config.DISCIPLINE_CATALOG:
         pt = "mantenimiento"
-    database.set_setting("training_plan_type", pt)
-    database.set_setting("goal_run_km", str(max(0.0, float(payload.goal_run_km))))
-    database.set_setting("goal_bike_km", str(max(0.0, float(payload.goal_bike_km))))
-    database.set_setting("goal_strength_sessions", str(max(0, int(payload.goal_strength_sessions))))
+    spec = plan_config.DISCIPLINE_CATALOG[pt]
+    same_disc = pt == prev_cfg.get("discipline")
 
+    updated_cfg = copy.deepcopy(prev_cfg) if same_disc else plan_config.default_goal_config(pt)
+    if not same_disc:
+        updated_cfg["available_days"] = prev_cfg.get("available_days", [0, 1, 2, 3, 4, 5])
+        updated_cfg["max_minutes_per_day"] = prev_cfg.get("max_minutes_per_day", 60)
+        updated_cfg["long_run_day"] = prev_cfg.get("long_run_day", 5)
+        updated_cfg["injury_status"] = prev_cfg.get("injury_status", "")
+        updated_cfg["has_injury"] = prev_cfg.get("has_injury", False)
+        updated_cfg["accessible_terrain"] = ["monte", "cuestas"] if spec["is_mountain"] else prev_cfg.get("accessible_terrain", ["cuestas"])
+        updated_cfg["last_load_week_km"] = None
+        # Fallo 1 fix: never carry manual_run_km across discipline changes
+        updated_cfg["manual_run_km"] = None
+    elif payload.goal_run_km is not None and not spec["requires_date"] and float(payload.goal_run_km) > 0:
+        updated_cfg["manual_run_km"] = round(min(float(spec["max_weekly_km"]), float(payload.goal_run_km)), 1)
+
+    if payload.goal_bike_km is not None:
+        updated_cfg["goal_bike_km"] = max(0.0, float(payload.goal_bike_km))
+    if payload.goal_strength_sessions is not None:
+        updated_cfg["goal_strength_sessions"] = max(0, min(5, int(payload.goal_strength_sessions)))
+
+    _save_unified_goal_config(updated_cfg)
     state_data = _load_plan_state()
-    history = await get_intervals_history()
+    history = _load_activities_history_window(days=60)
     plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
+    invalidate_dashboard_cache()
     background_tasks.add_task(_trigger_autonomous_coach_safe, "training_goals_updated", "aaron", use_gemini=True)
     return {"status": "ok", "plan": plan}
 

@@ -149,9 +149,10 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
     def test_03_structured_workout_builder_uniform_targets_no_mixing(self):
         prov = device_providers.REGISTRY.get("intervals_icu")
 
-        # 1. Run with pace on every phase -> pure /km Pace targets, zero % HR
+        # 1. Run with pace on every phase -> pure /km Pace targets, zero % HR, canonical {franja} ID + legacy migration
         run_pace = prov._build_intervals_event_payload({
-            "local_session_id": "weekly:2026-12-10:Carrera",
+            "local_session_id": "aaronfit:weekly:2026-12-10:s1",
+            "franja": "s1",
             "tipo_sesion": "Carrera",
             "fecha": "2026-12-10",
             "titulo": "Tempo Runna",
@@ -162,9 +163,18 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
             ],
         })
         self.assertEqual(run_pace["type"], "Run")
-        self.assertEqual(run_pace["external_id"], "aaronfit:weekly:2026-12-10:Carrera")
+        self.assertEqual(run_pace["external_id"], "aaronfit:weekly:2026-12-10:s1")
         self.assertIn("/km Pace", run_pace["description"])
         self.assertNotIn("% HR", run_pace["description"])
+
+        run_pm = prov._build_intervals_event_payload({
+            "local_session_id": "weekly:2026-12-10:Carrera",
+            "franja": "s2",
+            "tipo_sesion": "Carrera",
+            "fecha": "2026-12-10",
+            "titulo": "Doble Sesión",
+        })
+        self.assertEqual(run_pm["external_id"], "aaronfit:weekly:2026-12-10:s2")
 
         # 2. Run with mixed/incomplete pace -> uniform % HR across all steps (never mixes Pace and HR)
         run_hr = prov._build_intervals_event_payload({
