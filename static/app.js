@@ -2887,13 +2887,33 @@ function switchTrainingSubView(mode, btnEl) {
 
 const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);
 const _RACE_DISCIPLINES = new Set(["10k", "21k", "42k", "10k_mtn", "21k_mtn", "25k_mtn"]);
+const _DEFAULT_BIKE_KM_BY_DISC = {
+  mantenimiento: 35,
+  ciclismo: 90,
+  "10k": 25,
+  "21k": 20,
+  "42k": 15,
+  "10k_mtn": 20,
+  "21k_mtn": 20,
+  "25k_mtn": 15
+};
+let _loadedGoalDiscipline = null;
 
-function onGoalDisciplineChange() {
+function onGoalDisciplineChange(fromPopulate = false) {
   const disc = document.getElementById("goal-discipline")?.value || "mantenimiento";
   const raceBox = document.getElementById("goal-race-fields");
   const mtnBox = document.getElementById("goal-mountain-fields");
   if (raceBox) raceBox.style.display = _RACE_DISCIPLINES.has(disc) ? "flex" : "none";
   if (mtnBox) mtnBox.style.display = _MOUNTAIN_DISCIPLINES.has(disc) ? "grid" : "none";
+  if (!fromPopulate && _loadedGoalDiscipline && disc !== _loadedGoalDiscipline) {
+    const runEl = document.getElementById("goal-manual-run-km");
+    if (runEl) runEl.value = "";
+    const bikeEl = document.getElementById("goal-bike-km");
+    if (bikeEl && Object.prototype.hasOwnProperty.call(_DEFAULT_BIKE_KM_BY_DISC, disc)) {
+      bikeEl.value = _DEFAULT_BIKE_KM_BY_DISC[disc];
+    }
+    _loadedGoalDiscipline = disc;
+  }
 }
 
 function toggleGoalDayChip(btnEl) {
@@ -2910,7 +2930,8 @@ function populateUnifiedGoalForm(cfg) {
   if (!cfg || typeof cfg !== "object") return;
   const discEl = document.getElementById("goal-discipline");
   if (discEl && cfg.discipline) discEl.value = cfg.discipline;
-  onGoalDisciplineChange();
+  _loadedGoalDiscipline = cfg.discipline || discEl?.value || "mantenimiento";
+  onGoalDisciplineChange(true);
 
   const dateEl = document.getElementById("goal-race-date");
   const nameEl = document.getElementById("goal-race-name");
@@ -2919,6 +2940,7 @@ function populateUnifiedGoalForm(cfg) {
   const maxMinEl = document.getElementById("goal-max-minutes");
   const longDayEl = document.getElementById("goal-long-day");
   const injEl = document.getElementById("goal-injury-status");
+  const runEl = document.getElementById("goal-manual-run-km");
   const bikeEl = document.getElementById("goal-bike-km");
   const strEl = document.getElementById("goal-strength-ses");
 
@@ -2929,6 +2951,7 @@ function populateUnifiedGoalForm(cfg) {
   if (maxMinEl && cfg.max_minutes_per_day != null) maxMinEl.value = cfg.max_minutes_per_day;
   if (longDayEl && cfg.long_run_day != null) longDayEl.value = String(cfg.long_run_day);
   if (injEl && typeof cfg.injury_status === "string") injEl.value = cfg.injury_status;
+  if (runEl) runEl.value = cfg.manual_run_km != null && cfg.manual_run_km !== "" ? cfg.manual_run_km : "";
   if (bikeEl && cfg.goal_bike_km != null) bikeEl.value = cfg.goal_bike_km;
   if (strEl && cfg.goal_strength_sessions != null) strEl.value = cfg.goal_strength_sessions;
 
@@ -2955,6 +2978,8 @@ async function saveUnifiedPlanGoal() {
   const maxMinutes = parseInt(document.getElementById("goal-max-minutes")?.value || "60", 10);
   const longDay = parseInt(document.getElementById("goal-long-day")?.value || "5", 10);
   const injuryStatus = (document.getElementById("goal-injury-status")?.value || "").trim();
+  const rawRunKm = (document.getElementById("goal-manual-run-km")?.value || "").trim();
+  const parsedRunKm = rawRunKm !== "" ? parseFloat(rawRunKm) : null;
   const bikeKm = parseFloat(document.getElementById("goal-bike-km")?.value || "0");
   const strSes = parseInt(document.getElementById("goal-strength-ses")?.value || "2", 10);
 
@@ -2998,6 +3023,7 @@ async function saveUnifiedPlanGoal() {
         long_run_day: Number.isFinite(longDay) ? longDay : 5,
         injury_status: injuryStatus,
         accessible_terrain: accessibleTerrain,
+        manual_run_km: (parsedRunKm !== null && Number.isFinite(parsedRunKm) && parsedRunKm > 0) ? parsedRunKm : null,
         goal_bike_km: Number.isFinite(bikeKm) ? bikeKm : 0,
         goal_strength_sessions: Number.isFinite(strSes) ? strSes : 2
       })
@@ -3202,6 +3228,7 @@ async function syncWeeklyPlanToGarmin() {
         `📅 Garmin: ${sm.checked_count} comprobados · ${sm.already_exists_count} existentes · ` +
         `${sm.uploaded_count} nuevos · ${sm.already_scheduled_count} ya programados · ` +
         `${sm.scheduled_new_count} nuevas prog.` +
+        (sm.migration_blocked_count ? ` · 🛑 ${sm.migration_blocked_count} bloq. por ID antiguo` : "") +
         (sm.needs_review_count ? ` · ⚠️ ${sm.needs_review_count} revisión` : "") +
         (sm.errors_count ? ` · ❌ ${sm.errors_count} errores` : "")
       );

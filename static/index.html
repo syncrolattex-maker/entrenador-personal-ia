@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=144">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=144">
-  <link rel="stylesheet" href="/theme-stitch.css?v=144">
+  <link rel="stylesheet" href="/style.css?v=145">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=145">
+  <link rel="stylesheet" href="/theme-stitch.css?v=145">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -1412,8 +1412,12 @@
               </div>
 
               <details style="font-size:0.8rem; color:var(--text-secondary);">
-                <summary style="cursor:pointer; font-weight:600;">Opciones complementarias (Bici y Fuerza)</summary>
-                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+                <summary style="cursor:pointer; font-weight:600;">Objetivos semanales manuales (Carrera, Bici y Fuerza)</summary>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:8px; margin-top:8px;">
+                  <div>
+                    <label class="label-caps" for="goal-manual-run-km" style="display:block; margin-bottom:4px;">Carrera km/sem (opc.)</label>
+                    <input type="number" id="goal-manual-run-km" class="strava-input tabular-num" min="0" max="60" step="1" placeholder="Auto">
+                  </div>
                   <div>
                     <label class="label-caps" for="goal-bike-km" style="display:block; margin-bottom:4px;">Obj. Bici km/sem</label>
                     <input type="number" id="goal-bike-km" class="strava-input tabular-num" min="0" step="5" value="35">
@@ -2471,8 +2475,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=144"></script>
-  <script src="/chart-animations.js?v=144"></script>
-  <script src="/app.js?v=144"></script>
+  <script src="/shadcn-charts.js?v=145"></script>
+  <script src="/chart-animations.js?v=145"></script>
+  <script src="/app.js?v=145"></script>
 </body>
 </html>

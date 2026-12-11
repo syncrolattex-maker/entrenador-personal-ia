@@ -172,6 +172,70 @@ def normalize_weekly_session_id(
     return f"aaronfit:{raw}", None
 
 
+def find_legacy_intervals_events_by_date(events: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Detecta en Intervals.icu eventos existentes con ID antiguo weekly:{fecha}:{tipo}."""
+    out: Dict[str, List[str]] = {}
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        ext_id = str(ev.get("external_id") or "").strip()
+        d_str = str(ev.get("start_date_local") or ev.get("date") or "")[:10]
+        if d_str and is_legacy_weekly_session_id(ext_id):
+            bucket = out.setdefault(d_str, [])
+            if ext_id not in bucket:
+                bucket.append(ext_id)
+    return out
+
+
+def check_legacy_date_sync_conflict(
+    fecha: str,
+    day_entry: Optional[Dict[str, Any]] = None,
+    db_legacy_by_date: Optional[Dict[str, List[str]]] = None,
+    remote_legacy_by_date: Optional[Dict[str, List[str]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Devuelve metadata de bloqueo si la fecha tiene algún evento ya enviado/programado con ID antiguo,
+    evitando que enviar bajo el nuevo ID aaronfit:weekly:{fecha}:{franja} duplique el evento.
+    """
+    f_str = str(fecha or "")[:10]
+    if not f_str:
+        return None
+    legacy_ids: List[str] = []
+
+    def _add(sid: Optional[str]) -> None:
+        s = str(sid or "").strip()
+        if s and s not in legacy_ids:
+            legacy_ids.append(s)
+
+    for sid in (remote_legacy_by_date or {}).get(f_str, []):
+        _add(sid)
+    for sid in (db_legacy_by_date or {}).get(f_str, []):
+        _add(sid)
+    if isinstance(day_entry, dict):
+        was_synced = bool(
+            day_entry.get("garmin_scheduled")
+            or day_entry.get("garmin_schedule_id")
+            or day_entry.get("garmin_workout_id")
+        )
+        if was_synced:
+            for sid in (day_entry.get("migrated_legacy_ids") or []):
+                _add(sid)
+            if is_legacy_weekly_session_id(day_entry.get("local_session_id")):
+                _add(day_entry.get("local_session_id"))
+
+    if not legacy_ids:
+        return None
+    return {
+        "blocked": True,
+        "fecha": f_str,
+        "legacy_ids": legacy_ids,
+        "message": (
+            f"Envío bloqueado para {f_str}: ya existe un evento programado con ID antiguo "
+            f"({', '.join(legacy_ids)}). Bloqueado para evitar duplicados hasta ejecutar la migración (Fase 5)."
+        ),
+    }
+
+
 def default_goal_config(discipline: str = "mantenimiento") -> Dict[str, Any]:
     disc = str(discipline or "mantenimiento").strip().lower()
     if disc not in DISCIPLINE_CATALOG:
@@ -334,16 +398,16 @@ def validate_and_normalize_goal_config(
     else:
         goal_strength_sessions = 2
 
-    # Fallo 1 fix: never carry over manual_run_km across discipline changes or force it on race plans
+    # Fallo 1 fix: never carry over manual_run_km across discipline changes; allow explicit override per discipline
     manual_run_km: Optional[float] = None
-    if not spec["requires_date"]:
+    if "manual_run_km" in payload:
         raw_manual = payload.get("manual_run_km")
         if raw_manual is not None and raw_manual != "":
             val = float(raw_manual)
             if val > 0:
                 manual_run_km = round(min(float(spec["max_weekly_km"]), val), 1)
-        elif not discipline_changed and prev.get("manual_run_km") is not None:
-            manual_run_km = float(prev["manual_run_km"])
+    elif not discipline_changed and prev.get("manual_run_km") is not None:
+        manual_run_km = round(min(float(spec["max_weekly_km"]), float(prev["manual_run_km"])), 1)
 
     return {
         "discipline": disc,

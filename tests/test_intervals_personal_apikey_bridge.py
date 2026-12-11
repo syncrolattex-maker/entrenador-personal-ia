@@ -271,7 +271,8 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
             ]
             return _mock_resp(ok=True, status_code=200, json_data=res_items)
 
-        with patch("device_providers.requests.post", side_effect=_fake_post), \
+        with patch("device_providers.requests.get", return_value=_mock_resp(ok=True, status_code=200, json_data=[])), \
+             patch("device_providers.requests.post", side_effect=_fake_post), \
              patch("garmin_client._get_official_oauth2_token", return_value=None), \
              patch("garmin_client.send_workout_to_garmin_watch", side_effect=AssertionError("garth must not be called")), \
              patch("main._sync_weekly_plan_sessions", side_effect=AssertionError("garth weekly sync must not be called")), \

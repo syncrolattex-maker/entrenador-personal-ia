@@ -281,6 +281,173 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         self.assertIsNone(leg2)
         self.assertNotEqual(s1, s2)
 
+    def test_08_legacy_id_dates_blocked_from_duplicating_in_intervals_and_garmin(self):
+        from unittest.mock import MagicMock, patch
+        import device_providers
+        import garmin_client
+
+        os.environ["AARONFIT_GARMIN_READONLY"] = "0"
+        try:
+            main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+            client = TestClient(main.app)
+
+            today = date.today()
+            monday = today - timedelta(days=today.weekday())
+            mon_str = monday.isoformat()
+            tue_str = (monday + timedelta(days=1)).isoformat()
+
+            # Seed locked weekly plan with Monday (has legacy event remotely on Intervals) & Tuesday (clean)
+            dias = [
+                {
+                    "dia": "Lunes",
+                    "fecha": mon_str,
+                    "tipo": "Carrera",
+                    "titulo": "Rodaje Lunes",
+                    "detalle": "Z2",
+                    "duracion_min": 40,
+                    "completado": False,
+                    "cancelado": False,
+                    "phases": [{"name": "Z2", "type": "WORK", "duration_seconds": 2400}],
+                },
+                {
+                    "dia": "Martes",
+                    "fecha": tue_str,
+                    "tipo": "Carrera",
+                    "titulo": "Calidad Martes",
+                    "detalle": "Z3",
+                    "duracion_min": 40,
+                    "completado": False,
+                    "cancelado": False,
+                    "phases": [{"name": "Z3", "type": "WORK", "duration_seconds": 2400}],
+                },
+            ] + [
+                {
+                    "dia": f"Dia {i+3}",
+                    "fecha": (monday + timedelta(days=i + 2)).isoformat(),
+                    "tipo": "Descanso",
+                    "titulo": "Descanso",
+                    "detalle": "",
+                    "completado": False,
+                    "cancelado": False,
+                }
+                for i in range(5)
+            ]
+            database.set_setting("locked_weekly_plan", json.dumps({"semana_inicio": mon_str, "dias": dias}))
+
+            # A. Intervals.icu bridge: Monday already exists with legacy ID -> blocked; Tuesday synced cleanly
+            database.upsert_device_connection_oauth(
+                "aaron",
+                "intervals_icu",
+                status="connected",
+                auth_type="api_key",
+                access_token_enc=device_providers.encrypt_oauth_token("apikey:bridge_key_test"),
+                external_user_id="i777",
+            )
+            posted_ids = []
+
+            def _fake_get(url, headers=None, params=None, timeout=None, **kwargs):
+                m = MagicMock()
+                m.ok = True
+                m.status_code = 200
+                evs = [{"id": 910, "external_id": f"aaronfit:weekly:{mon_str}:Carrera", "start_date_local": f"{mon_str}T08:00:00"}]
+                m.json.return_value = evs
+                m.content = json.dumps(evs).encode("utf-8")
+                return m
+
+            def _fake_post(url, headers=None, timeout=None, **kwargs):
+                body_items = kwargs.get("json") or []
+                for item in body_items:
+                    posted_ids.append(item.get("external_id"))
+                m = MagicMock()
+                m.ok = True
+                m.status_code = 200
+                res_items = [{"id": 8000 + i, "external_id": item.get("external_id")} for i, item in enumerate(body_items)]
+                m.json.return_value = res_items
+                m.content = json.dumps(res_items).encode("utf-8")
+                return m
+
+            with patch("device_providers.requests.get", side_effect=_fake_get), \
+                 patch("device_providers.requests.post", side_effect=_fake_post), \
+                 patch("garmin_client._get_official_oauth2_token", return_value=None), \
+                 patch("main._refresh_locked_plan_progress", side_effect=lambda lp, _h: lp), \
+                 patch("main.get_intervals_history", return_value=[]):
+                # Single-day send on Monday must be blocked with 0 POST
+                r_single = client.post(
+                    "/api/garmin/send-workout",
+                    json={"tipo_sesion": "Carrera", "fecha": mon_str, "titulo": "Rodaje Lunes"},
+                )
+                self.assertEqual(r_single.status_code, 200)
+                self.assertEqual(r_single.json()["status"], "migration_blocked")
+                self.assertEqual(posted_ids, [])
+
+                # Weekly sync blocks Monday and only pushes Tuesday under new canonical ID
+                r_week = client.post("/api/training/sync-garmin-calendar")
+                self.assertEqual(r_week.status_code, 200)
+                wj = r_week.json()
+                self.assertEqual(wj["status"], "partial")
+                self.assertEqual(wj["sync_summary"]["migration_blocked_count"], 1)
+                self.assertEqual(wj["sync_summary"]["migration_blocked_dates"], [mon_str])
+                self.assertEqual(wj["sync_summary"]["uploaded_count"], 1)
+                self.assertEqual(posted_ids, [f"aaronfit:weekly:{tue_str}:s1"])
+
+            # B. Garmin direct (garmin_workout_sync): legacy scheduled row on Wednesday blocks duplicates too
+            wed_str = (monday + timedelta(days=2)).isoformat()
+            database.upsert_garmin_workout_sync(
+                garmin_account_id="default",
+                local_session_id=f"weekly:{wed_str}:Carrera",
+                workout_fingerprint="fp_old_wed",
+                content_hash="ch_old_wed",
+                garmin_workout_id="5551",
+                garmin_schedule_id="6661",
+                scheduled_date=wed_str,
+                upload_status="uploaded",
+                schedule_status="scheduled",
+                synced=True,
+            )
+            database.disconnect_device_connection("aaron", "intervals_icu")
+            with patch("garmin_client.send_workout_to_garmin_watch", side_effect=AssertionError("must not call garmin write")):
+                r_garmin_blk = client.post(
+                    "/api/garmin/send-workout",
+                    json={"tipo_sesion": "Carrera", "fecha": wed_str, "titulo": "Sesión Miércoles"},
+                )
+            self.assertEqual(r_garmin_blk.status_code, 200)
+            self.assertEqual(r_garmin_blk.json()["status"], "migration_blocked")
+        finally:
+            os.environ["AARONFIT_GARMIN_READONLY"] = "1"
+
+    def test_09_manual_run_km_bike_km_and_strength_sessions_configurable_and_reset(self):
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+
+        race_dt = (date.today() + timedelta(days=100)).isoformat()
+        # User explicitly sets run km (28 km), bike km (45 km), and strength sessions (1) on 21k
+        r1 = client.post(
+            "/api/plan/goal",
+            json={
+                "discipline": "21k",
+                "race_date": race_dt,
+                "manual_run_km": 28.0,
+                "goal_bike_km": 45.0,
+                "goal_strength_sessions": 1,
+                "available_days": [0, 1, 2, 3, 4, 5],
+                "long_run_day": 5,
+            },
+        )
+        self.assertEqual(r1.status_code, 200)
+        p1 = r1.json()["plan"]
+        self.assertEqual(p1["objetivo_km_carrera"], 28.0)
+        self.assertEqual(p1["goals"]["goal_bike_km"], 45.0)
+        self.assertEqual(p1["goals"]["goal_strength_sessions"], 1)
+
+        # Switching discipline without specifying manual_run_km drops old 28 km (Fallo 1 still prevented)
+        r2 = client.post(
+            "/api/plan/goal",
+            json={"discipline": "42k", "race_date": race_dt},
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json()["plan"]["objetivo_km_carrera"], 42.0)
+        self.assertIsNone(r2.json()["goal"]["manual_run_km"])
+
 
 if __name__ == "__main__":
     unittest.main()

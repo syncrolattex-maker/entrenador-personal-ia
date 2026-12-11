@@ -2286,6 +2286,23 @@ async def api_data_health():
     }
 
 
+def _find_locked_plan_day_for_date(fecha: str) -> Optional[dict]:
+    f_str = str(fecha or "")[:10]
+    if not f_str:
+        return None
+    try:
+        raw = database.get_setting("locked_weekly_plan")
+        if not raw:
+            return None
+        lp = json.loads(raw)
+        for d in (lp.get("dias") or []):
+            if isinstance(d, dict) and str(d.get("fecha") or "")[:10] == f_str:
+                return d
+    except Exception:
+        database.rollback_session_if_in_error()
+    return None
+
+
 @app.post("/api/garmin/send-workout")
 async def garmin_send_workout(workout: dict, owner: str = Depends(require_owner_session)):
     """
@@ -2297,6 +2314,24 @@ async def garmin_send_workout(workout: dict, owner: str = Depends(require_owner_
             "status": "readonly_blocked",
             "message": "Modo solo lectura activo (AARONFIT_GARMIN_READONLY=1): escritura en Garmin bloqueada.",
         }
+    f_str = str(workout.get("fecha") or "")[:10]
+    if f_str:
+        day_entry = _find_locked_plan_day_for_date(f_str) if owner == "aaron" else None
+        db_legacy = database.find_legacy_garmin_syncs_for_dates([f_str])
+        conflict = plan_config.check_legacy_date_sync_conflict(
+            f_str,
+            day_entry=day_entry,
+            db_legacy_by_date=db_legacy,
+        )
+        if conflict:
+            return {
+                "status": "migration_blocked",
+                "scheduled_date": f_str,
+                "legacy_ids": conflict["legacy_ids"],
+                "upload_status": "migration_blocked",
+                "schedule_status": "migration_blocked",
+                "message": conflict["message"],
+            }
     import device_providers
     if not garmin_client._get_official_oauth2_token(user_id=owner) and device_providers.has_intervals_write_bridge(owner):
         try:
@@ -2764,10 +2799,10 @@ def _construir_plan_semanal(
     # Fallo 1 + Fallo 2 fix: base_weekly_km nunca usa un valor ya reducido por taper ni arrastra otro plan
     max_wk_km = float(spec["max_weekly_km"])
     def_wk_km = float(spec["default_weekly_km"])
-    if is_taper and cfg.get("last_load_week_km"):
-        base_weekly_km = min(max_wk_km, float(cfg["last_load_week_km"]))
-    elif cfg.get("manual_run_km") and not spec["requires_date"]:
+    if cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
+    elif is_taper and cfg.get("last_load_week_km"):
+        base_weekly_km = min(max_wk_km, float(cfg["last_load_week_km"]))
     else:
         raw_recent_km = round((metrics["km_carrera_14d"] / 2.0) * 1.07, 1)
         base_weekly_km = min(max_wk_km, max(def_wk_km, raw_recent_km))
@@ -3184,6 +3219,8 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         "already_scheduled_count": 0,
         "scheduled_new_count": 0,
         "needs_review_count": 0,
+        "migration_blocked_count": 0,
+        "migration_blocked_dates": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -3219,14 +3256,45 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         summary["errors"].append(f"No se pudo consultar Garmin Connect: {fetch_err}")
         return {"plan": plan, "summary": summary, "needs_login": False}
 
+    acct = garmin_client._get_garmin_account_id()
+    db_legacy = database.find_legacy_garmin_syncs_for_dates(dates, garmin_account_id=acct)
+
     changed = False
     for d in pending_days:
         summary["checked_count"] += 1
         f_str = str(d.get("fecha") or "")[:10]
         franja = str(d.get("franja") or "s1")
-        canon_sid, _ = plan_config.normalize_weekly_session_id(d.get("local_session_id"), f_str, franja)
+        canon_sid, migrated = plan_config.normalize_weekly_session_id(d.get("local_session_id"), f_str, franja)
         d["franja"] = franja
         d["local_session_id"] = canon_sid
+        if migrated:
+            leg = list(d.get("migrated_legacy_ids") or [])
+            if migrated not in leg:
+                leg.append(migrated)
+            d["migrated_legacy_ids"] = leg
+
+        conflict = plan_config.check_legacy_date_sync_conflict(
+            f_str,
+            day_entry=d,
+            db_legacy_by_date=db_legacy,
+        )
+        if conflict:
+            summary["migration_blocked_count"] += 1
+            if f_str not in summary["migration_blocked_dates"]:
+                summary["migration_blocked_dates"].append(f_str)
+            if d.get("garmin_sync_status") != "migration_blocked":
+                changed = True
+            d["garmin_sync_status"] = "migration_blocked"
+            summary["sessions"].append({
+                "fecha": f_str,
+                "titulo": d.get("titulo"),
+                "status": "migration_blocked",
+                "upload_status": "migration_blocked",
+                "schedule_status": "migration_blocked",
+                "legacy_ids": conflict["legacy_ids"],
+                "message": conflict["message"],
+            })
+            continue
         w_payload = {
             "local_session_id": canon_sid,
             "franja": franja,
@@ -3760,6 +3828,7 @@ async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)
     sm = result["summary"]
     errors = sm["errors"]
     scheduled_count = sm["already_scheduled_count"] + sm["scheduled_new_count"]
+    mig_blocked = int(sm.get("migration_blocked_count") or 0)
 
     summary_msg = (
         f"Comprobados: {sm['checked_count']} · "
@@ -3768,13 +3837,22 @@ async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)
         f"Ya programados: {sm['already_scheduled_count']} · "
         f"Nuevas programaciones: {sm['scheduled_new_count']}"
     )
+    if mig_blocked > 0:
+        summary_msg += f" · Bloqueados (ID antiguo): {mig_blocked}"
     if sm["needs_review_count"] > 0:
         summary_msg += f" · Pendientes revisión: {sm['needs_review_count']}"
     if sm["errors_count"] > 0:
         summary_msg += f" · Errores: {sm['errors_count']}"
 
+    if mig_blocked > 0 and scheduled_count == 0 and not errors:
+        top_status = "migration_blocked"
+    elif not errors and sm["needs_review_count"] == 0 and mig_blocked == 0:
+        top_status = "ok"
+    else:
+        top_status = "partial"
+
     return {
-        "status": "ok" if not errors and sm["needs_review_count"] == 0 else "partial",
+        "status": top_status,
         "scheduled_count": scheduled_count,
         "sync_summary": sm,
         "errors": errors,
@@ -3810,8 +3888,9 @@ async def post_training_goals(payload: TrainingGoalsPayload, background_tasks: B
         updated_cfg["last_load_week_km"] = None
         # Fallo 1 fix: never carry manual_run_km across discipline changes
         updated_cfg["manual_run_km"] = None
-    elif payload.goal_run_km is not None and not spec["requires_date"] and float(payload.goal_run_km) > 0:
-        updated_cfg["manual_run_km"] = round(min(float(spec["max_weekly_km"]), float(payload.goal_run_km)), 1)
+    elif payload.goal_run_km is not None:
+        val_run = float(payload.goal_run_km)
+        updated_cfg["manual_run_km"] = round(min(float(spec["max_weekly_km"]), val_run), 1) if val_run > 0 else None
 
     if payload.goal_bike_km is not None:
         updated_cfg["goal_bike_km"] = max(0.0, float(payload.goal_bike_km))

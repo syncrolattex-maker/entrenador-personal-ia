@@ -1212,6 +1212,20 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
         data = resp.json() if resp.content else []
         return data if isinstance(data, list) else []
 
+    def fetch_events(self, access_token: str, oldest: str, newest: str) -> List[Dict[str, Any]]:
+        resp = requests.get(
+            "https://intervals.icu/api/v1/athlete/0/events",
+            headers=self._auth_headers(access_token),
+            params={"oldest": str(oldest)[:10], "newest": str(newest)[:10]},
+            timeout=15,
+        )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Intervals.icu autorización inválida o revocada (HTTP {resp.status_code}).")
+        if not resp.ok:
+            raise RuntimeError(f"Intervals.icu Calendar API error: HTTP {resp.status_code}")
+        data = resp.json() if resp.content else []
+        return data if isinstance(data, list) else []
+
     def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
         created = self.push_workouts_bulk(access_token, [workout])
         ev = created[0] if created and isinstance(created[0], dict) else {}
@@ -1586,6 +1600,8 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         "already_scheduled_count": 0,
         "scheduled_new_count": 0,
         "needs_review_count": 0,
+        "migration_blocked_count": 0,
+        "migration_blocked_dates": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -1607,6 +1623,20 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
 
     import plan_config
 
+    dates = sorted({str(d.get("fecha") or "")[:10] for d in pending_days if d.get("fecha")})
+    try:
+        remote_events = prov.fetch_events(token, min(dates), max(dates)) if dates else []
+    except Exception as exc:
+        summary["errors_count"] = 1
+        summary["errors"].append(
+            f"Intervals.icu: {_sanitize_provider_error(str(exc)) or 'No se pudo verificar eventos existentes'}"
+        )
+        return {"plan": plan, "summary": summary}
+
+    remote_legacy = plan_config.find_legacy_intervals_events_by_date(remote_events)
+    db_legacy = database.find_legacy_garmin_syncs_for_dates(dates)
+
+    allowed_days: List[Dict[str, Any]] = []
     payloads: List[Dict[str, Any]] = []
     ext_ids: List[str] = []
     for d in pending_days:
@@ -1622,6 +1652,32 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
             if migrated not in leg:
                 leg.append(migrated)
             d["migrated_legacy_ids"] = leg
+
+        conflict = plan_config.check_legacy_date_sync_conflict(
+            f_str,
+            day_entry=d,
+            db_legacy_by_date=db_legacy,
+            remote_legacy_by_date=remote_legacy,
+        )
+        if conflict:
+            summary["checked_count"] += 1
+            summary["migration_blocked_count"] += 1
+            if f_str not in summary["migration_blocked_dates"]:
+                summary["migration_blocked_dates"].append(f_str)
+            d["garmin_sync_status"] = "migration_blocked"
+            summary["sessions"].append({
+                "fecha": f_str,
+                "dia": d.get("dia"),
+                "titulo": d.get("titulo"),
+                "status": "migration_blocked",
+                "upload_status": "migration_blocked",
+                "schedule_status": "migration_blocked",
+                "legacy_ids": conflict["legacy_ids"],
+                "message": conflict["message"],
+            })
+            continue
+
+        allowed_days.append(d)
         ext_ids.append(ext_id)
         payloads.append({
             "local_session_id": ext_id,
@@ -1635,15 +1691,18 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
             "ejercicios": d.get("ejercicios", []),
         })
 
-    try:
-        created = prov.push_workouts_bulk(token, payloads)
-    except Exception as exc:
-        summary["errors_count"] = 1
-        summary["errors"].append(f"Intervals.icu: {_sanitize_provider_error(str(exc)) or 'Error sincronizando semana'}")
-        return {"plan": plan, "summary": summary}
+    if payloads:
+        try:
+            created = prov.push_workouts_bulk(token, payloads)
+        except Exception as exc:
+            summary["errors_count"] = 1
+            summary["errors"].append(f"Intervals.icu: {_sanitize_provider_error(str(exc)) or 'Error sincronizando semana'}")
+            return {"plan": plan, "summary": summary}
+    else:
+        created = []
 
     by_ext = {str(ev.get("external_id")): ev for ev in created if isinstance(ev, dict) and ev.get("external_id")}
-    for idx, d in enumerate(pending_days):
+    for idx, d in enumerate(allowed_days):
         summary["checked_count"] += 1
         f_str = str(d.get("fecha") or "")[:10]
         ev = by_ext.get(ext_ids[idx]) or (created[idx] if idx < len(created) and isinstance(created[idx], dict) else {})
@@ -1653,6 +1712,7 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         d["garmin_upload_status"] = "uploaded"
         d["garmin_schedule_status"] = "scheduled"
         d["garmin_scheduled"] = True
+        d["garmin_sync_status"] = "scheduled"
         summary["uploaded_count"] += 1
         summary["scheduled_new_count"] += 1
         summary["sessions"].append({
@@ -1676,12 +1736,52 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
 
 def publish_workout_to_provider(user_id: str, provider_id: str, workout: Dict[str, Any]) -> Dict[str, Any]:
     """Publishes a structured AaronFit workout to any OAuth2 write-capable provider."""
+    import database
+    import plan_config
+
     prov = REGISTRY.get(provider_id)
     if not prov:
         raise ValueError(f"Proveedor no soportado: {provider_id}")
     if not prov.supports_write:
         raise ValueError(f"{prov.display_name} no soporta envío directo de entrenamientos.")
     token = ensure_valid_access_token(user_id, prov.provider_id)
+
+    f_str = str(workout.get("fecha") or "")[:10]
+    if f_str:
+        day_entry = None
+        if str(user_id or "aaron").strip() == "aaron":
+            try:
+                raw_lp = database.get_setting("locked_weekly_plan")
+                if raw_lp:
+                    lp = json.loads(raw_lp)
+                    for d_item in (lp.get("dias") or []):
+                        if isinstance(d_item, dict) and str(d_item.get("fecha") or "")[:10] == f_str:
+                            day_entry = d_item
+                            break
+            except Exception:
+                day_entry = None
+        db_legacy = database.find_legacy_garmin_syncs_for_dates([f_str])
+        remote_legacy: Dict[str, List[str]] = {}
+        if isinstance(prov, IntervalsIcuOAuthProvider):
+            remote_events = prov.fetch_events(token, f_str, f_str)
+            remote_legacy = plan_config.find_legacy_intervals_events_by_date(remote_events)
+        conflict = plan_config.check_legacy_date_sync_conflict(
+            f_str,
+            day_entry=day_entry,
+            db_legacy_by_date=db_legacy,
+            remote_legacy_by_date=remote_legacy,
+        )
+        if conflict:
+            return {
+                "status": "migration_blocked",
+                "provider": prov.provider_id,
+                "scheduled_date": f_str,
+                "legacy_ids": conflict["legacy_ids"],
+                "upload_status": "migration_blocked",
+                "schedule_status": "migration_blocked",
+                "message": conflict["message"],
+            }
+
     res = prov.push_workout(token, workout)
     if res.get("status") == "sent":
         res.setdefault("message", f"Sesión enviada correctamente a {prov.display_name}.")

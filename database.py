@@ -4123,15 +4123,59 @@ def upsert_garmin_workout_sync(
 def list_garmin_workout_syncs(garmin_account_id: str = "default") -> List[Dict[str, Any]]:
     init_db()
     conn = _get_conn()
-    cur = conn.cursor()
-    p = _ph(conn)
-    cur.execute(
-        f"SELECT * FROM garmin_workout_sync WHERE garmin_account_id = {p} ORDER BY updated_at DESC",
-        (str(garmin_account_id or "default"),),
-    )
-    rows = _rows_to_dicts(cur, cur.fetchall())
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        cur.execute(
+            f"SELECT * FROM garmin_workout_sync WHERE garmin_account_id = {p} ORDER BY updated_at DESC",
+            (str(garmin_account_id or "default"),),
+        )
+        return _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
+
+
+def find_legacy_garmin_syncs_for_dates(
+    dates: List[str],
+    garmin_account_id: Optional[str] = None,
+) -> Dict[str, List[str]]:
+    """Devuelve {YYYY-MM-DD: [legacy_local_session_id, ...]} si existen envíos previos con ID antiguo."""
+    import plan_config
+
+    clean_dates = sorted({str(d or "")[:10] for d in (dates or []) if str(d or "").strip()})
+    if not clean_dates:
+        return {}
+    init_db()
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        placeholders = ",".join([p] * len(clean_dates))
+        clauses = [
+            f"scheduled_date IN ({placeholders})",
+            "(schedule_status IN ('scheduled', 'already_scheduled', 'unknown') OR (garmin_schedule_id IS NOT NULL AND garmin_schedule_id <> ''))",
+        ]
+        params: List[Any] = list(clean_dates)
+        if garmin_account_id:
+            clauses.append(f"garmin_account_id = {p}")
+            params.append(str(garmin_account_id))
+        cur.execute(
+            f"SELECT local_session_id, scheduled_date FROM garmin_workout_sync WHERE {' AND '.join(clauses)}",
+            tuple(params),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
+
+    out: Dict[str, List[str]] = {}
+    for r in rows:
+        sid = str(r.get("local_session_id") or "").strip()
+        d_str = str(r.get("scheduled_date") or "")[:10]
+        if d_str and plan_config.is_legacy_weekly_session_id(sid):
+            bucket = out.setdefault(d_str, [])
+            if sid not in bucket:
+                bucket.append(sid)
+    return out
 
 
 def get_data_health_report() -> Dict[str, Any]:
