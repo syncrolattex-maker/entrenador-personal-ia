@@ -2,7 +2,7 @@
 athlete_state.py — Cálculo determinista del estado de forma actual del atleta (Fase 2).
 
 Reutiliza:
-- database.get_activities_in_date_window() (consulta por fechas 4-8 semanas, nunca LIMIT 30)
+- database.get_activities_in_date_window() (consulta por fechas 4-8-12 semanas, nunca LIMIT 30)
 - analytics_engine.compute_training_load_ewma() (CTL, ATL, TSB)
 - analytics_engine.compute_aerobic_efficiency() (EF 6w vs 6w)
 - wellness_engine.compute_wellness_baselines_and_trends() + evaluate_daily_readiness()
@@ -24,12 +24,25 @@ def _fmt_pace_mmss(sec_per_km: Optional[float]) -> Optional[str]:
     return f"{s_int // 60}:{s_int % 60:02d} /km"
 
 
+def _has_excessive_grade(dist_km: float, elev_gain: float, elev_loss: float) -> bool:
+    """Descarta esfuerzos en ventanas con D+ alto (>25 m/km) o desnivel negativo neto (>15 m/km)."""
+    if dist_km <= 0:
+        return False
+    if (elev_gain / dist_km) > 25.0:
+        return True
+    if elev_loss > 0 and ((elev_loss - elev_gain) / dist_km > 15.0 or (elev_loss / dist_km) > 25.0):
+        return True
+    return False
+
+
 def _estimate_threshold_from_prs_and_runs(
     personal_records: List[Dict[str, Any]],
     recent_runs: List[Dict[str, Any]],
+    ref_date: date,
+    acts_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Estima el ritmo umbral (s/km) a partir de marcas recientes (personal_records o carreras comparables)
+    Estima el ritmo umbral (s/km) a partir de marcas recientes (<= 12 meses)
     SIN sobrescribir el umbral confirmado del usuario.
     """
     candidates: List[Dict[str, Any]] = []
@@ -50,9 +63,31 @@ def _estimate_threshold_from_prs_and_runs(
         if cat not in pr_specs:
             continue
         dist_km, mult = pr_specs[cat]
+
+        ach_str = str(pr.get("achieved_date") or "").strip()[:10]
+        if not ach_str:
+            continue
+        try:
+            ach_dt = date.fromisoformat(ach_str)
+        except ValueError:
+            continue
+        age_days = (ref_date - ach_dt).days
+        if age_days > 365 or age_days < -1:
+            continue
+
+        # Descartar marcas cuya actividad asociada tenga D+ alto o desnivel negativo acusado
+        act_id = str(pr.get("activity_id") or "").strip()
+        if act_id and acts_by_id and act_id in acts_by_id:
+            act_ref = acts_by_id[act_id]
+            if _has_excessive_grade(
+                float(act_ref.get("distance_km") or dist_km),
+                float(act_ref.get("elevation_gain") or 0.0),
+                float(act_ref.get("elevation_loss") or 0.0),
+            ):
+                continue
+
         best_sec = pr.get("best_seconds")
         if best_sec is None and pr.get("best_value"):
-            # Parse MM:SS or H:MM:SS if best_seconds is absent
             parts = str(pr.get("best_value")).strip().split(":")
             try:
                 if len(parts) == 2:
@@ -67,39 +102,57 @@ def _estimate_threshold_from_prs_and_runs(
             if 170.0 <= est <= 540.0:
                 candidates.append({
                     "estimated_sec": round(est, 1),
-                    "source": f"Marca {cat} ({pr.get('best_value') or round(float(best_sec))}s)",
-                    "achieved_date": str(pr.get("achieved_date") or "")[:10],
+                    "source": f"Marca {cat} ({pr.get('best_value') or round(float(best_sec))}s, {ach_str})",
+                    "achieved_date": ach_str,
+                    "age_days": age_days,
                     "priority": 1 if "10K" in cat else (2 if "5K" in cat else 3),
                 })
 
     if candidates:
-        candidates.sort(key=lambda c: (c["priority"], -(len(c["achieved_date"]))))
+        # Preferir siempre la marca más reciente (sin len(achieved_date))
+        candidates.sort(key=lambda c: (-c["achieved_date"].replace("-", "") if False else c["age_days"], c["priority"]))
         best = candidates[0]
         return {
             "estimated_sec": best["estimated_sec"],
             "estimated_str": _fmt_pace_mmss(best["estimated_sec"]),
             "source": best["source"],
+            "age_days": best["age_days"],
+            "stale_over_6m": best["age_days"] > 180,
         }
 
-    # Fallback: best steady flat run >= 5km in 20-70 min within window
-    fast_runs: List[float] = []
+    # Fallback: mejor carrera llana reciente >= 5 km en 20-70 min dentro de ventana (<= 84 días)
+    fast_runs: List[Dict[str, Any]] = []
     for r in recent_runs or []:
         dist = float(r.get("distance_km") or 0.0)
         dur = float(r.get("duration_min") or 0.0)
         elev = float(r.get("elevation_gain") or 0.0)
-        if dist >= 5.0 and 20.0 <= dur <= 70.0 and (elev / dist) <= 25.0:
+        elev_loss = float(r.get("elevation_loss") or 0.0)
+        d_str = str(r.get("start_date") or "")[:10]
+        if dist >= 5.0 and 20.0 <= dur <= 70.0 and not _has_excessive_grade(dist, elev, elev_loss):
             pace_sec = (dur * 60.0) / dist
             if 180.0 <= pace_sec <= 540.0:
-                fast_runs.append(pace_sec * 0.98)
+                try:
+                    age_days = (ref_date - date.fromisoformat(d_str)).days if d_str else 30
+                except ValueError:
+                    age_days = 30
+                fast_runs.append({
+                    "est": pace_sec * 0.98,
+                    "age_days": age_days,
+                    "date": d_str,
+                })
     if fast_runs:
-        est = round(min(fast_runs), 1)
+        fast_runs.sort(key=lambda x: x["est"])
+        top = fast_runs[0]
+        est = round(top["est"], 1)
         return {
             "estimated_sec": est,
             "estimated_str": _fmt_pace_mmss(est),
-            "source": "Mejor carrera reciente >= 5 km",
+            "source": f"Mejor carrera llana reciente >= 5 km ({top['date']})",
+            "age_days": top["age_days"],
+            "stale_over_6m": top["age_days"] > 180,
         }
 
-    return {"estimated_sec": None, "estimated_str": None, "source": None}
+    return {"estimated_sec": None, "estimated_str": None, "source": None, "age_days": None, "stale_over_6m": False}
 
 
 def compute_athlete_state(
@@ -118,11 +171,14 @@ def compute_athlete_state(
     d_56d = (today - timedelta(days=55)).isoformat()
     d_84d = (today - timedelta(days=83)).isoformat()
     d_120d = (today - timedelta(days=119)).isoformat()
+    d_365d = (today - timedelta(days=365)).isoformat()
 
     # 1. Actividades por ventana exacta de fechas (4-8-12 semanas, nunca LIMIT 30)
-    acts_84d = database.get_activities_in_date_window(d_84d, today_str, user_id=uid)
+    acts_365d = database.get_activities_in_date_window(d_365d, today_str, user_id=uid)
+    acts_84d = [a for a in acts_365d if str(a.get("start_date") or "")[:10] >= d_84d]
     acts_56d = [a for a in acts_84d if str(a.get("start_date") or "")[:10] >= d_56d]
     acts_28d = [a for a in acts_56d if str(a.get("start_date") or "")[:10] >= d_28d]
+    acts_by_id = {str(a.get("external_id") or a.get("id") or ""): a for a in acts_365d if a.get("external_id") or a.get("id")}
 
     def _is_run(a: Dict[str, Any]) -> bool:
         st = str(a.get("sport_type") or "").strip().lower()
@@ -172,12 +228,13 @@ def compute_athlete_state(
 
     aerobic_eff = analytics_engine.compute_aerobic_efficiency(acts_84d, ref_date=today)
 
-    # 3. Recuperación (wellness + readiness + daily_checkins)
+    # 3. Recuperación: check-in solo si tiene 3 días o menos
     today_well = database.get_daily_wellness(today_str)
     well_28d = database.get_daily_wellness_range((today - timedelta(days=28)).isoformat(), today_str)
     trends = wellness_engine.compute_wellness_baselines_and_trends(well_28d, ref_date=today)
-    checkins_14d = database.get_daily_checkins_range((today - timedelta(days=13)).isoformat(), today_str)
-    latest_checkin = checkins_14d[-1] if checkins_14d else None
+    d_3d = (today - timedelta(days=3)).isoformat()
+    checkins_3d = database.get_daily_checkins_range(d_3d, today_str)
+    latest_checkin = checkins_3d[-1] if checkins_3d else None
     readiness = wellness_engine.evaluate_daily_readiness(
         today_wellness=today_well,
         trends=trends,
@@ -208,29 +265,31 @@ def compute_athlete_state(
         except Exception:
             confirmed_sec = None
 
-    est_info = _estimate_threshold_from_prs_and_runs(personal_records, runs_56d)
+    est_info = _estimate_threshold_from_prs_and_runs(personal_records, runs_56d, today, acts_by_id=acts_by_id)
     est_sec = est_info.get("estimated_sec")
     needs_confirmation = False
     proposal_reason: Optional[str] = None
     if est_sec is not None:
+        stale_note = " (confianza reducida: marca de hace más de 6 meses)" if est_info.get("stale_over_6m") else ""
         if confirmed_sec is None:
             needs_confirmation = True
             proposal_reason = (
-                f"Se estima un ritmo umbral de {est_info['estimated_str']} desde {est_info['source']}. "
+                f"Se estima un ritmo umbral de {est_info['estimated_str']} desde {est_info['source']}{stale_note}. "
                 "Confírmalo si deseas prescribir ritmos desde tu umbral."
             )
         elif abs(est_sec - confirmed_sec) >= 5.0:
             needs_confirmation = True
             proposal_reason = (
-                f"Tus marcas recientes ({est_info['source']}) sugieren ajustar tu umbral de "
+                f"Tu marca ({est_info['source']}{stale_note}) sugiere ajustar tu umbral de "
                 f"{_fmt_pace_mmss(confirmed_sec)} a {est_info['estimated_str']}. No se aplicará sin tu confirmación."
             )
 
-    # 5. Estado de historial, nivel, fatiga, puntos débiles y confianza
+    # 5. Estado de historial: si run_sessions_8w == 0, activar base conservadora de carrera aunque haya bici/fuerza
     no_history = (run_sessions_8w == 0 and len(acts_56d) == 0)
+    no_running_base = (run_sessions_8w == 0)
 
     fatigue_signals: List[str] = []
-    if tsb <= -15.0:
+    if ctl >= 12.0 and tsb <= -15.0:
         fatigue_signals.append(f"TSB bajo ({tsb:+.1f})")
     if acwr is not None and acwr >= 1.45:
         fatigue_signals.append(f"ACWR elevado ({acwr:.2f})")
@@ -246,15 +305,20 @@ def compute_athlete_state(
         if latest_checkin.get("physical_discomfort"):
             fatigue_signals.append(f"Molestia reportada: {latest_checkin.get('physical_discomfort')}")
 
-    if len(fatigue_signals) >= 2 or tsb <= -18.0 or (acwr is not None and acwr >= 1.5) or readiness.get("estado") == wellness_engine.READINESS_CAUTION:
+    if (
+        len(fatigue_signals) >= 2
+        or (ctl >= 12.0 and tsb <= -18.0)
+        or (acwr is not None and acwr >= 1.5)
+        or readiness.get("estado") == wellness_engine.READINESS_CAUTION
+    ):
         fatigue_level = "alta"
-    elif len(fatigue_signals) == 1 or tsb <= -8.0:
+    elif len(fatigue_signals) == 1 or (ctl >= 12.0 and tsb <= -8.0):
         fatigue_level = "moderada"
     else:
         fatigue_level = "baja"
 
-    if no_history:
-        nivel = "sin_historial"
+    if no_running_base:
+        nivel = "sin_historial" if no_history else "principiante_sin_base_carrera"
     elif run_weekly_avg_4w >= 38.0 and longest_run_km_8w >= 16.0 and ctl >= 35.0:
         nivel = "avanzado"
     elif run_weekly_avg_4w >= 18.0 and longest_run_km_8w >= 9.0 and run_freq_4w >= 2.0:
@@ -268,9 +332,11 @@ def compute_athlete_state(
     disc = str(cfg.get("discipline") or "mantenimiento").strip().lower()
     spec = plan_config.DISCIPLINE_CATALOG.get(disc, plan_config.DISCIPLINE_CATALOG["mantenimiento"])
 
-    if no_history:
-        puntos_debiles.append("Sin historial deportivo reciente: iniciar con base suave caminar-correr (20–30 min).")
-    else:
+    if no_running_base and disc != "ciclismo":
+        puntos_debiles.append(
+            "Sin base reciente de carrera (0 sesiones en 8 semanas): iniciar con base suave caminar-correr (20–30 min)."
+        )
+    elif not no_history:
         if run_freq_4w < 2.5 and disc != "ciclismo":
             puntos_debiles.append(f"Frecuencia de carrera baja ({run_freq_4w:.1f} ses/sem en últimas 4 semanas).")
         if spec.get("km") and spec["km"] >= 20.0 and longest_run_km_8w < (spec["km"] * 0.5):
@@ -290,7 +356,7 @@ def compute_athlete_state(
 
     # Nivel de confianza
     conf_reasons: List[str] = []
-    if no_history or run_sessions_8w < 4:
+    if no_running_base or run_sessions_8w < 4:
         nivel_confianza = "baja"
         conf_reasons.append(f"Pocas sesiones de carrera en últimas 8 semanas ({run_sessions_8w}).")
     elif run_sessions_8w >= 12 and (ewma.get("sample_quality") == "high" or today_well is not None or latest_checkin is not None):
@@ -300,15 +366,19 @@ def compute_athlete_state(
         nivel_confianza = "media"
         conf_reasons.append(f"Historial moderado ({run_sessions_8w} carreras en 8 semanas).")
 
+    if est_info.get("stale_over_6m"):
+        if nivel_confianza == "alta":
+            nivel_confianza = "media"
+        conf_reasons.append("Marca de referencia con más de 6 meses de antigüedad.")
     if today_well is None and latest_checkin is None:
-        conf_reasons.append("Sin telemetría de bienestar ni check-in subjetivo reciente.")
+        conf_reasons.append("Sin telemetría de bienestar ni check-in subjetivo reciente (<= 3 días).")
     if confirmed_sec is None:
         conf_reasons.append("Sin ritmo umbral confirmado.")
 
     onboarding_questions: List[str] = []
-    if no_history:
+    if no_running_base:
         onboarding_questions.extend([
-            "No hay historial reciente registrado: ¿sales ya a correr o empezarías desde cero?",
+            "No hay sesiones recientes de carrera registradas en las últimas 8 semanas: ¿vienes de otro deporte o empiezas a correr desde cero?",
             "Propuesta inicial conservadora: 3 sesiones suaves de 20–30 min (caminar-correr) sin objetivo de D+. Confirma tus sensaciones o realiza una prueba suave de 20 min antes de subir carga.",
         ])
     elif nivel_confianza == "baja":
@@ -319,6 +389,7 @@ def compute_athlete_state(
     return {
         "reference_date": today_str,
         "no_history": no_history,
+        "no_running_base": no_running_base,
         "nivel": nivel,
         "nivel_confianza": nivel_confianza,
         "motivos_confianza": conf_reasons,
@@ -370,6 +441,7 @@ def compute_athlete_state(
             "estimated_sec": est_sec,
             "estimated_str": est_info.get("estimated_str"),
             "estimated_source": est_info.get("source"),
+            "stale_over_6m": bool(est_info.get("stale_over_6m")),
             "needs_confirmation": needs_confirmation,
             "proposal_sec": est_sec if needs_confirmation else None,
             "proposal_str": est_info.get("estimated_str") if needs_confirmation else None,

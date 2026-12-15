@@ -99,19 +99,19 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         self.assertEqual(c_res["carrera_objetivo"]["elevation_gain_m"], 1200)
         self.assertEqual(c_res["carrera_objetivo"]["fecha"], future_date)
 
-    def _seed_base_running_history(self, count: int = 8):
+    def _seed_base_running_history(self, count: int = 12):
         acts = []
         today = date.today()
         for i in range(count):
-            d_str = (today - timedelta(days=3 + i * 3)).isoformat()
+            d_str = (today - timedelta(days=2 + i * 2)).isoformat()
             acts.append({
                 "id": f"seed_run_p1_{i}",
                 "fuente": "Garmin Connect",
                 "tipo": "Carrera",
                 "nombre": f"Rodaje base {i}",
                 "fecha": f"{d_str}T08:00:00",
-                "distancia_km": 7.0,
-                "duracion_min": 40.0,
+                "distancia_km": 13.0,
+                "duracion_min": 68.0,
                 "desnivel_m": 40.0,
             })
         database.upsert_activities(acts, user_id="aaron")
@@ -138,12 +138,13 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         self.assertEqual(r2.status_code, 200)
         plan42 = r2.json()["plan"]
         self.assertEqual(plan42["plan_type"], "42k")
-        self.assertEqual(plan42["base_objetivo_km_carrera"], 42.0)
-        self.assertEqual(plan42["objetivo_km_carrera"], 42.0)
+        self.assertNotEqual(plan42["objetivo_km_carrera"], 16.0)
+        self.assertGreater(plan42["objetivo_km_carrera"], 38.0)
+        self.assertLessEqual(plan42["objetivo_km_carrera"], 43.0)
         # 42k long run respects both <= 45% and <= 27.0 km
         long_runs = [d for d in plan42["dias"] if "tirada larga" in d["titulo"].lower()]
         self.assertEqual(len(long_runs), 1)
-        self.assertLessEqual(long_runs[0]["distancia_km"], min(27.0, round(42.0 * 0.45, 1)))
+        self.assertLessEqual(long_runs[0]["distancia_km"], min(27.0, round(plan42["objetivo_km_carrera"] * 0.45, 1)))
 
         # Also legacy /api/training/goals drops old goal_run_km on discipline change
         r3 = client.post(
@@ -465,7 +466,8 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
             json={"discipline": "42k", "race_date": race_dt},
         )
         self.assertEqual(r2.status_code, 200)
-        self.assertEqual(r2.json()["plan"]["objetivo_km_carrera"], 42.0)
+        self.assertNotEqual(r2.json()["plan"]["objetivo_km_carrera"], 28.0)
+        self.assertGreater(r2.json()["plan"]["objetivo_km_carrera"], 38.0)
         self.assertIsNone(r2.json()["goal"]["manual_run_km"])
 
 

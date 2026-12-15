@@ -2804,16 +2804,26 @@ def _construir_plan_semanal(
     )
     is_peak = bool(dias_carrera is not None and not is_taper and dias_carrera <= 28)
 
-    # Fallo 1 + Fallo 2 fix: base_weekly_km nunca usa un valor ya reducido por taper ni arrastra otro plan
+    # Corrección 1: volumen semanal parte de athlete_state.base_volumen (media 4 sem, +10% máx, -20% con fatiga alta)
+    # default_weekly_km solo sirve como techo de referencia, nunca como mínimo.
     max_wk_km = float(spec["max_weekly_km"])
-    def_wk_km = float(spec["default_weekly_km"])
+    base_vol = state_profile.get("base_volumen") or {}
+    avg_4w_km = float(base_vol.get("run_weekly_avg_4w_km") or 0.0)
+    avg_8w_km = float(base_vol.get("run_weekly_avg_8w_km") or 0.0)
+    recent_weekly = avg_4w_km if avg_4w_km > 0 else avg_8w_km
+    fat_estado = str((state_profile.get("fatiga") or {}).get("estado") or "baja")
+
     if cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
     elif is_taper and cfg.get("last_load_week_km"):
         base_weekly_km = min(max_wk_km, float(cfg["last_load_week_km"]))
+    elif recent_weekly > 0:
+        if fat_estado == "alta":
+            base_weekly_km = min(max_wk_km, round(recent_weekly * 0.80, 1))
+        else:
+            base_weekly_km = min(max_wk_km, round(recent_weekly * 1.08, 1))
     else:
-        raw_recent_km = round((metrics["km_carrera_14d"] / 2.0) * 1.07, 1)
-        base_weekly_km = min(max_wk_km, max(def_wk_km, raw_recent_km))
+        base_weekly_km = min(max_wk_km, 9.0)
 
     if not is_taper:
         cfg["last_load_week_km"] = base_weekly_km
@@ -2836,10 +2846,10 @@ def _construir_plan_semanal(
 
     max_long_pct = round(effective_weekly_km * 0.45, 1)
     max_long_cap = float(spec["max_long_km"]) if spec.get("max_long_km") else max_long_pct
-    larga_km = min(max_long_cap, max_long_pct, max(6.0, round(effective_weekly_km * 0.38, 1)))
+    larga_km = min(max_long_cap, max_long_pct, round(effective_weekly_km * 0.38, 1))
     rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
-    rodaje_km = max(4.0, round(rem_km * 0.48, 1))
-    calidad_km = max(4.5, round(rem_km - rodaje_km, 1))
+    rodaje_km = round(rem_km * 0.50, 1)
+    calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
     bici_media_km = max(15.0, round(goal_bike_km * 0.45, 1)) if goal_bike_km > 0 else 0.0
     bici_larga_km = max(20.0, round(goal_bike_km * 0.55, 1)) if goal_bike_km > 0 else 0.0
 
@@ -2860,11 +2870,16 @@ def _construir_plan_semanal(
     # Asignación determinista por días disponibles (respetando long_run_day, descanso y lesión)
     other_days = [i for i in sorted(avail_set) if i != long_day]
     slot_by_day: dict = {}
-    no_history_onboarding = bool(state_profile.get("no_history") and not cfg.get("manual_run_km") and plan_type != "ciclismo")
+    no_history_onboarding = bool(
+        (state_profile.get("no_running_base") or state_profile.get("no_history"))
+        and not cfg.get("manual_run_km")
+        and plan_type != "ciclismo"
+    )
 
     if no_history_onboarding:
-        # Regla #3: Sin historial -> no aplicar porcentajes sobre cero.
-        # Empezar con 3 sesiones suaves de 20-30 min (caminar-correr), sin objetivo de D+, y preguntar antes de subir.
+        # Regla #3 y Corrección 4/5: Sin base de carrera -> no aplicar porcentajes sobre cero.
+        # Empezar con 3 sesiones suaves de 20-30 min (caminar-correr), sin objetivo de D+,
+        # con fases compatibles con el generador de eventos de Intervals.icu.
         effective_weekly_km = 9.0
         base_weekly_km = 9.0
         avail_sorted = sorted(avail_set)
@@ -2877,15 +2892,15 @@ def _construir_plan_semanal(
             slot_by_day[s_idx] = {
                 "tipo": "Carrera",
                 "titulo": "Inicio Suave Caminar-Correr (25 min)",
-                "detalle": "Sin historial reciente: alterna 2 min trote muy suave + 2 min caminar cómodo (sin D+ objetivo).",
+                "detalle": "Sin base reciente de carrera: alterna 2 min trote muy suave + 2 min caminar cómodo (sin D+ objetivo).",
                 "opcional": False,
                 "duracion_min": dur_walk,
                 "distancia_km": 3.0,
                 "zona_objetivo": "Z1–Z2 Suave (RPE 3-4)",
                 "phases": [
-                    {"name": "Caminar Activación", "type": "WARMUP", "duration_seconds": 300, "target_zone": "RPE 2-3"},
-                    {"name": "Bloque Caminar-Correr Suave", "type": "BASE", "duration_seconds": max(600, (dur_walk - 10) * 60), "target_zone": "RPE 3-4"},
-                    {"name": "Vuelta a la Calma Caminando", "type": "COOLDOWN", "duration_seconds": 300, "target_zone": "RPE 2"},
+                    {"name": "Caminar Activación", "type": "WARMUP", "duration_seconds": 300, "zone": "Z1", "target_zone": "RPE 2-3"},
+                    {"name": "Bloque Caminar Correr Suave", "type": "WORK", "duration_seconds": max(600, (dur_walk - 10) * 60), "zone": "Z1-Z2", "target_zone": "RPE 3-4"},
+                    {"name": "Vuelta a la Calma Caminando", "type": "COOLDOWN", "duration_seconds": 300, "zone": "Z1", "target_zone": "RPE 2"},
                 ],
             }
         for q_msg in state_profile.get("onboarding_questions") or []:
@@ -6170,11 +6185,12 @@ async def api_dashboard_summary(refresh: bool = False, owner: str = Depends(requ
         for a in db_acts
     ]
 
-    # 3. Athlete status + Weekly plan (DB only, zero external Intervals/Garmin calls)
+    # 3. Athlete status + Weekly plan (DB only, ventana por fechas, sin depender de LIMIT 30)
     estado = await calcular_estado_atleta(history=history_items)
     state_data = _load_plan_state()
+    plan_history = _load_activities_history_window(days=60, user_id=owner)
     weekly_plan = _get_or_create_locked_weekly_plan(
-        history_items,
+        plan_history,
         state_data.get("carrera_objetivo"),
         force_rebuild=False,
         sync_garmin=False,

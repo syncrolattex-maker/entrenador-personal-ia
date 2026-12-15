@@ -192,7 +192,121 @@ class TestPhase2AthleteState(unittest.TestCase):
             self.assertGreaterEqual(rd["duracion_min"], 20)
             self.assertLessEqual(rd["duracion_min"], 30)
             self.assertIn("caminar-correr", rd["titulo"].lower())
-        self.assertTrue(any("historial" in w.lower() for w in plan.get("warnings", [])))
+        self.assertTrue(any("carrera" in w.lower() or "historial" in w.lower() for w in plan.get("warnings", [])))
+
+        # Corrección 5: verificar compatibilidad de fases de inicio con Intervals.icu (con objetivo % HR)
+        import device_providers
+        iv = device_providers.REGISTRY.get("intervals_icu")
+        ev = iv._build_intervals_event_payload({
+            "local_session_id": run_days[0]["local_session_id"],
+            "franja": run_days[0]["franja"],
+            "tipo_sesion": run_days[0]["tipo"],
+            "fecha": run_days[0]["fecha"],
+            "titulo": run_days[0]["titulo"],
+            "phases": run_days[0]["phases"],
+        })
+        self.assertIn("Warmup", ev["description"])
+        self.assertIn("Main Set", ev["description"])
+        self.assertIn("Cooldown", ev["description"])
+        self.assertIn("% HR", ev["description"])
+
+    def test_05_corrections_old_pr_ignored_grade_rejected_stale_checkin_and_bike_only(self):
+        today = date.today()
+        # 1. Marca de hace 3 años ignorada; marca de hace 8 meses reduce confianza; desnivel alto descartado
+        old_3y = (today - timedelta(days=1100)).isoformat()
+        recent_8m = (today - timedelta(days=240)).isoformat()
+        database.upsert_official_pr("10K", "10K hace 3 años", "40:00", old_3y)
+        st_old = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertFalse(st_old["threshold_pace"]["needs_confirmation"])
+        self.assertIsNone(st_old["threshold_pace"]["estimated_sec"])
+
+        database.upsert_official_pr("5K", "5K hace 8 meses", "22:00", recent_8m)
+        st_8m = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertTrue(st_8m["threshold_pace"]["needs_confirmation"])
+        self.assertTrue(st_8m["threshold_pace"]["stale_over_6m"])
+        self.assertEqual(st_8m["nivel_confianza"], "baja")
+
+        # 2. Check-in de hace 5 días ignorado (> 3 días)
+        stale_chk_date = (today - timedelta(days=5)).isoformat()
+        database.upsert_daily_checkin({
+            "date": stale_chk_date,
+            "energy": 1,
+            "muscle_fatigue": 5,
+            "perceived_stress": 5,
+        })
+        st_chk = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertIsNone(st_chk["fatiga"]["latest_checkin_date"])
+        self.assertEqual(st_chk["fatiga"]["estado"], "baja")
+
+        # 3. Persona que solo hace bici -> no_running_base=True y plan de inicio caminar-correr para 10K
+        bike_only_acts = [
+            {
+                "id": f"only_bike_{i}",
+                "fuente": "Garmin Connect",
+                "tipo": "Ciclismo",
+                "nombre": "Salida Bici",
+                "fecha": f"{(today - timedelta(days=1 + i * 3)).isoformat()}T08:00:00",
+                "distancia_km": 40.0,
+                "duracion_min": 80.0,
+            }
+            for i in range(6)
+        ]
+        database.upsert_activities(bike_only_acts, user_id="aaron")
+        st_bike = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertTrue(st_bike["no_running_base"])
+        self.assertEqual(st_bike["base_volumen"]["run_sessions_8w"], 0)
+
+        cfg_10k = plan_config.validate_and_normalize_goal_config({
+            "discipline": "10k",
+            "race_date": (today + timedelta(days=80)).isoformat(),
+            "available_days": [0, 2, 4, 5],
+            "long_run_day": 5,
+        })
+        p_bike = main._construir_plan_semanal([], None, goal_cfg=cfg_10k)
+        run_days = [d for d in p_bike["dias"] if d["tipo"] == "Carrera"]
+        self.assertEqual(len(run_days), 3)
+        self.assertTrue(all("caminar-correr" in d["titulo"].lower() for d in run_days))
+
+        # 4. Ventana con desnivel negativo / D+ alto descartada para estimar umbral
+        steep_date = (today - timedelta(days=4)).isoformat()
+        database.upsert_activities([{
+            "id": "steep_downhill_run",
+            "fuente": "Garmin Connect",
+            "tipo": "Carrera",
+            "nombre": "Bajada Trail Rápida",
+            "fecha": f"{steep_date}T08:00:00",
+            "distancia_km": 10.0,
+            "duracion_min": 38.0,
+            "desnivel_m": 50.0,
+            "desnivel_negativo_m": 450.0,
+        }], user_id="aaron")
+        st_steep = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        # Should NOT estimate ~223s from the downhill run; keeps only valid 5K PR or None
+        if st_steep["threshold_pace"]["estimated_sec"] is not None:
+            self.assertGreater(st_steep["threshold_pace"]["estimated_sec"], 250.0)
+
+        # 5. Corrección 1: corredor de 8 km/sem con objetivo 10K parte de ~8.6 km/sem, NUNCA 26 km/sem
+        low_acts = [
+            {
+                "id": f"low8_{i}",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje 4 km",
+                "fecha": f"{(today - timedelta(days=2 + i * 3)).isoformat()}T08:00:00",
+                "distancia_km": 4.0,
+                "duracion_min": 25.0,
+            }
+            for i in range(8)
+        ]
+        # Limpiar actividades previas y sembrar solo las 8 de 4 km -> 8.0 km/sem en 4 sem
+        conn = database._get_conn()
+        conn.cursor().execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+        database.upsert_activities(low_acts, user_id="aaron")
+        p_low = main._construir_plan_semanal([], None, goal_cfg=cfg_10k)
+        self.assertLessEqual(p_low["objetivo_km_carrera"], 9.5)
+        self.assertGreaterEqual(p_low["objetivo_km_carrera"], 8.0)
 
 
 if __name__ == "__main__":
