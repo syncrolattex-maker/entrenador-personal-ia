@@ -1226,6 +1226,23 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
         data = resp.json() if resp.content else []
         return data if isinstance(data, list) else []
 
+    def delete_event(self, access_token: str, event_id: Any) -> bool:
+        clean_id = str(event_id or "").strip()
+        if not clean_id:
+            return False
+        resp = requests.delete(
+            f"https://intervals.icu/api/v1/athlete/0/events/{clean_id}",
+            headers=self._auth_headers(access_token),
+            timeout=15,
+        )
+        if resp.status_code in (401, 403):
+            raise PermissionError(f"Intervals.icu autorización inválida o revocada (HTTP {resp.status_code}).")
+        if resp.status_code == 404:
+            return True
+        if not resp.ok:
+            raise RuntimeError(f"Intervals.icu delete event error: HTTP {resp.status_code}")
+        return True
+
     def push_workout(self, access_token: str, workout: Dict[str, Any]) -> Dict[str, Any]:
         created = self.push_workouts_bulk(access_token, [workout])
         ev = created[0] if created and isinstance(created[0], dict) else {}
@@ -1588,8 +1605,37 @@ def has_intervals_write_bridge(user_id: str) -> bool:
     return bool(row and row.get("status") == "connected" and row.get("access_token_enc"))
 
 
-def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
-    """Idempotently pushes all pending non-rest days of plan via Intervals.icu bulk upsert."""
+def preview_intervals_cleanup(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Dry-run read-only: lista los eventos futuros de Intervals.icu creados por AaronFit que se borrarían."""
+    import plan_config
+    uid = str(user_id or "aaron").strip() or "aaron"
+    dias = [d for d in (plan.get("dias") or []) if isinstance(d, dict)]
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    all_dates = sorted({str(d.get("fecha") or "")[:10] for d in dias if d.get("fecha")})
+    if not all_dates:
+        return {"dry_run": True, "provider": "intervals_icu", "candidates": [], "count": 0}
+    prov = REGISTRY.get("intervals_icu")
+    if not isinstance(prov, IntervalsIcuOAuthProvider):
+        raise ValueError("Proveedor Intervals.icu no disponible")
+    token = ensure_valid_access_token(uid, "intervals_icu")
+    remote_events = prov.fetch_events(token, min(all_dates), max(all_dates))
+    candidates = plan_config.classify_remote_intervals_cleanup(remote_events, dias, today_str)
+    return {
+        "dry_run": True,
+        "provider": "intervals_icu",
+        "candidates": candidates,
+        "count": len(candidates),
+    }
+
+
+def sync_weekly_plan_via_intervals(
+    user_id: str,
+    plan: Dict[str, Any],
+    delete_obsolete: bool = False,
+) -> Dict[str, Any]:
+    """Idempotently pushes all pending non-rest days of plan via Intervals.icu bulk upsert.
+    When delete_obsolete=False (default), runs remote deletion in dry-run simulation mode.
+    """
     import database
     uid = str(user_id or "aaron").strip() or "aaron"
     summary: Dict[str, Any] = {
@@ -1602,6 +1648,10 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         "needs_review_count": 0,
         "migration_blocked_count": 0,
         "migration_blocked_dates": [],
+        "delete_dry_run": not bool(delete_obsolete),
+        "obsolete_delete_candidates": [],
+        "deleted_count": 0,
+        "deleted_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -1613,8 +1663,6 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
     ]
     plan["garmin_readonly"] = False
     plan["garmin_write_ready"] = True
-    if not pending_days:
-        return {"plan": plan, "summary": summary}
 
     prov = REGISTRY.get("intervals_icu")
     if not isinstance(prov, IntervalsIcuOAuthProvider):
@@ -1623,9 +1671,14 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
 
     import plan_config
 
+    all_dates = sorted({str(d.get("fecha") or "")[:10] for d in dias if isinstance(d, dict) and d.get("fecha")})
     dates = sorted({str(d.get("fecha") or "")[:10] for d in pending_days if d.get("fecha")})
+    fetch_dates = all_dates or dates
+    if not fetch_dates:
+        return {"plan": plan, "summary": summary}
+
     try:
-        remote_events = prov.fetch_events(token, min(dates), max(dates)) if dates else []
+        remote_events = prov.fetch_events(token, min(fetch_dates), max(fetch_dates))
     except Exception as exc:
         summary["errors_count"] = 1
         summary["errors"].append(
@@ -1633,6 +1686,41 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         )
         return {"plan": plan, "summary": summary}
 
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    obsolete_candidates = plan_config.classify_remote_intervals_cleanup(remote_events, dias, today_str)
+    summary["obsolete_delete_candidates"] = obsolete_candidates
+
+    if delete_obsolete and obsolete_candidates:
+        deleted_ext_ids = set()
+        for cand in obsolete_candidates:
+            ev_id = cand.get("event_id")
+            if not ev_id:
+                continue
+            try:
+                if prov.delete_event(token, ev_id):
+                    summary["deleted_count"] += 1
+                    summary["deleted_events"].append(cand)
+                    if cand.get("external_id"):
+                        deleted_ext_ids.add(str(cand["external_id"]))
+            except Exception as del_err:
+                summary["errors_count"] += 1
+                summary["errors"].append(
+                    f"Error eliminando {cand.get('external_id')}: {_sanitize_provider_error(str(del_err))}"
+                )
+        if deleted_ext_ids:
+            remote_events = [
+                ev for ev in remote_events
+                if str(ev.get("external_id") or "").strip() not in deleted_ext_ids
+            ]
+
+    if not pending_days:
+        return {"plan": plan, "summary": summary}
+
+    existing_ext_ids = {
+        str(ev.get("external_id") or "").strip()
+        for ev in remote_events
+        if isinstance(ev, dict) and ev.get("external_id")
+    }
     remote_legacy = plan_config.find_legacy_intervals_events_by_date(remote_events)
     db_legacy = database.find_legacy_garmin_syncs_for_dates(dates)
 
@@ -1707,21 +1795,26 @@ def sync_weekly_plan_via_intervals(user_id: str, plan: Dict[str, Any]) -> Dict[s
         f_str = str(d.get("fecha") or "")[:10]
         ev = by_ext.get(ext_ids[idx]) or (created[idx] if idx < len(created) and isinstance(created[idx], dict) else {})
         ev_id = str(ev.get("id") or ext_ids[idx])
+        is_update = ext_ids[idx] in existing_ext_ids
         d["garmin_workout_id"] = ev_id
         d["garmin_schedule_id"] = f"icu:{ev_id}"
-        d["garmin_upload_status"] = "uploaded"
-        d["garmin_schedule_status"] = "scheduled"
+        d["garmin_upload_status"] = "updated" if is_update else "uploaded"
+        d["garmin_schedule_status"] = "already_scheduled" if is_update else "scheduled"
         d["garmin_scheduled"] = True
         d["garmin_sync_status"] = "scheduled"
-        summary["uploaded_count"] += 1
-        summary["scheduled_new_count"] += 1
+        if is_update:
+            summary["updated_count"] += 1
+            summary["already_scheduled_count"] += 1
+        else:
+            summary["uploaded_count"] += 1
+            summary["scheduled_new_count"] += 1
         summary["sessions"].append({
             "fecha": f_str,
             "dia": d.get("dia"),
             "titulo": d.get("titulo"),
             "status": "sent",
-            "upload_status": "uploaded",
-            "schedule_status": "scheduled",
+            "upload_status": d["garmin_upload_status"],
+            "schedule_status": d["garmin_schedule_status"],
             "workout_id": ev_id,
             "schedule_id": d["garmin_schedule_id"],
         })
