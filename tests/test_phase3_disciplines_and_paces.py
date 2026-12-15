@@ -1,0 +1,199 @@
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import auth
+import database
+import device_providers
+import main
+import plan_config
+
+
+class TestPhase3DisciplinesAndPaces(unittest.TestCase):
+    def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._orig_db_path = database.LOCAL_DB_PATH
+        self._orig_db_url = database.DATABASE_URL
+        self._orig_db_init = database._DB_INITIALIZED
+        database.DATABASE_URL = ""
+        database.LOCAL_DB_PATH = Path(self._tmp_dir.name) / "test_phase3.db"
+        database._DB_INITIALIZED = False
+        database.init_db()
+        main.invalidate_dashboard_cache()
+
+    def tearDown(self):
+        main.app.dependency_overrides.clear()
+        database.LOCAL_DB_PATH = self._orig_db_path
+        database.DATABASE_URL = self._orig_db_url
+        database._DB_INITIALIZED = self._orig_db_init
+        self._tmp_dir.cleanup()
+
+    def _seed_weekly_km(self, weekly_km: float, weeks: int = 8):
+        conn = database._get_conn()
+        conn.cursor().execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+        today = date.today()
+        acts = []
+        per_run = round(weekly_km / 2.0, 2)
+        for w in range(weeks):
+            for idx, offset in enumerate([1, 4]):
+                d_str = (today - timedelta(days=w * 7 + offset)).isoformat()
+                acts.append({
+                    "id": f"run_w{w}_{idx}_{weekly_km}",
+                    "fuente": "Garmin Connect",
+                    "tipo": "Carrera",
+                    "nombre": f"Rodaje {per_run} km",
+                    "fecha": f"{d_str}T08:00:00",
+                    "distancia_km": per_run,
+                    "duracion_min": round(per_run * 5.8, 1),
+                    "desnivel_m": 40.0,
+                })
+        database.upsert_activities(acts, user_id="aaron")
+
+    def test_01_runner_8km_vs_30km_same_10k_different_plans_no_default_floor(self):
+        today = date.today()
+        race_dt = (today + timedelta(days=84)).isoformat()
+        cfg = plan_config.validate_and_normalize_goal_config({
+            "discipline": "10k",
+            "race_date": race_dt,
+            "available_days": [0, 2, 4, 5],
+            "long_run_day": 5,
+        })
+
+        self._seed_weekly_km(8.0)
+        p8 = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertGreaterEqual(p8["objetivo_km_carrera"], 8.0)
+        self.assertLessEqual(p8["objetivo_km_carrera"], 9.5)  # Never jumped to 26 km default!
+
+        self._seed_weekly_km(30.0)
+        p30 = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertGreaterEqual(p30["objetivo_km_carrera"], 31.0)
+        self.assertLessEqual(p30["objetivo_km_carrera"], 35.0)
+        self.assertNotEqual(p8["objetivo_km_carrera"], p30["objetivo_km_carrera"])
+
+    def test_02_race_at_6_weeks_vs_16_weeks_phases_deload_and_post_race(self):
+        self._seed_weekly_km(20.0)
+        today = date.today()
+
+        # 6 semanas para 42K -> fase específica + aviso de preparación insuficiente
+        cfg_6w = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=40)).isoformat(),
+        })
+        p_6w = main._construir_plan_semanal([], None, goal_cfg=cfg_6w)
+        self.assertEqual(p_6w["phase"], "especifica")
+        self.assertTrue(p_6w["transparency"]["preparacion_insuficiente"])
+        self.assertTrue(any("insuficiente" in w.lower() or "mínimo recomendado" in w.lower() for w in p_6w["warnings"]))
+
+        # 16 semanas para 42K -> fase base
+        cfg_16w = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=112)).isoformat(),
+        })
+        p_16w = main._construir_plan_semanal([], None, goal_cfg=cfg_16w)
+        self.assertEqual(p_16w["phase"], "base")
+        self.assertNotEqual(p_6w["phase"], p_16w["phase"])
+
+        # Ciclo de descarga cada 4 semanas anclado a fecha de carrera (taper_weeks=3 + 4 = 7 sem -> 49 días)
+        cfg_deload = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=49)).isoformat(),
+        })
+        cfg_deload["last_load_week_km"] = 36.0
+        p_deload = main._construir_plan_semanal([], None, goal_cfg=cfg_deload)
+        self.assertEqual(p_deload["phase"], "descarga")
+        self.assertTrue(p_deload["deload_applied"])
+        self.assertLess(p_deload["objetivo_km_carrera"], 36.0)
+        # Al salir de descarga, last_load_week_km se conservó en 36.0
+        self.assertEqual(p_deload["goal_config"]["last_load_week_km"], 36.0)
+
+        # Post-carrera (-3 días)
+        cfg_post = plan_config.validate_and_normalize_goal_config({
+            "discipline": "10k",
+            "race_date": (today - timedelta(days=3)).isoformat(),
+        })
+        p_post = main._construir_plan_semanal([], None, goal_cfg=cfg_post)
+        self.assertEqual(p_post["phase"], "post_carrera")
+        self.assertTrue(all("series" not in d["titulo"].lower() and "calidad" not in d["titulo"].lower() for d in p_post["dias"]))
+
+    def test_03_same_person_with_and_without_confirmed_threshold_and_coherent_durations(self):
+        self._seed_weekly_km(28.0)
+        today = date.today()
+        cfg = plan_config.validate_and_normalize_goal_config({
+            "discipline": "10k",
+            "race_date": (today + timedelta(days=42)).isoformat(),  # especifica (fuera de ciclo descarga 4s)
+            "available_days": [0, 1, 2, 3, 4, 5],
+            "max_minutes_per_day": 70,
+            "long_run_day": 5,
+        })
+
+        # A. Sin umbral confirmado -> 0 target_pace, solo RPE/pulso
+        p_no_thr = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertFalse(p_no_thr["transparency"]["forma_detectada"]["umbral_confirmado"])
+        for d in p_no_thr["dias"]:
+            if d["tipo"] == "Carrera":
+                for ph in d.get("phases") or []:
+                    self.assertNotIn("target_pace", ph)
+                    self.assertIn("RPE", ph.get("target_zone", ""))
+
+        # B. Con umbral confirmado = 300 s/km (5:00 /km) -> multiplicadores exactos y duración coherente
+        database.set_setting("threshold_pace_sec", "300")
+        p_thr = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertTrue(p_thr["transparency"]["forma_detectada"]["umbral_confirmado"])
+        run_days = [d for d in p_thr["dias"] if d["tipo"] == "Carrera"]
+        quality_day = [d for d in run_days if "series" in d["titulo"].lower() or "específicas" in d["titulo"].lower()][0]
+        work_phases = [ph for ph in quality_day["phases"] if ph["type"] == "WORK"]
+        # Series 10K: 0.95-0.98 * 300 = 285-294s = 4:45 - 4:54
+        self.assertEqual(work_phases[0]["target_pace"], "4:45 - 4:54")
+        # Duración coherente: 4:50/km sobre ~9-10 km está entre 35 y 65 min (no 12 km en 40 min)
+        for rd in run_days:
+            if rd["distancia_km"] >= 8.0:
+                self.assertGreaterEqual(rd["duracion_min"], int(rd["distancia_km"] * 4.5))
+
+    def test_04_3yo_pr_ignored_and_bike_only_person(self):
+        today = date.today()
+        database.upsert_official_pr("10K", "Marca vieja", "39:30", (today - timedelta(days=1095)).isoformat())
+        database.upsert_activities([{
+            "id": "bike_only_p3",
+            "fuente": "Garmin Connect",
+            "tipo": "Ciclismo",
+            "nombre": "Ruta Bici",
+            "fecha": f"{(today - timedelta(days=2)).isoformat()}T08:00:00",
+            "distancia_km": 45.0,
+            "duracion_min": 90.0,
+        }], user_id="aaron")
+
+        cfg = plan_config.validate_and_normalize_goal_config({
+            "discipline": "10k",
+            "race_date": (today + timedelta(days=70)).isoformat(),
+        })
+        p = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertIsNone(p["athlete_state"]["threshold_pace"]["estimated_sec"])
+        run_days = [d for d in p["dias"] if d["tipo"] == "Carrera"]
+        self.assertEqual(len(run_days), 3)
+        self.assertTrue(all("caminar-correr" in d["titulo"].lower() for d in run_days))
+
+    def test_05_transparency_and_quality_respects_injury(self):
+        self._seed_weekly_km(30.0)
+        today = date.today()
+        cfg = plan_config.validate_and_normalize_goal_config({
+            "discipline": "21k",
+            "race_date": (today + timedelta(days=35)).isoformat(),
+            "injury_status": "Molestia en rodilla",
+        })
+        p = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        tr = p["transparency"]
+        self.assertIn("forma_detectada", tr)
+        self.assertEqual(tr["fase"], "especifica")
+        self.assertTrue(bool(tr["cambios_respecto_semana_anterior"]))
+        for d in p["dias"]:
+            self.assertNotIn("series", d["titulo"].lower())
+            self.assertNotIn("umbral", d["titulo"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

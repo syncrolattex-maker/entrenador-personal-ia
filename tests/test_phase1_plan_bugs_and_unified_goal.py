@@ -440,7 +440,7 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
         client = TestClient(main.app)
 
-        race_dt = (date.today() + timedelta(days=100)).isoformat()
+        race_dt = (date.today() + timedelta(days=107)).isoformat()
         # User explicitly sets run km (28 km), bike km (45 km), and strength sessions (1) on 21k
         r1 = client.post(
             "/api/plan/goal",

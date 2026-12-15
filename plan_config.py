@@ -2,7 +2,8 @@
 plan_config.py — Catálogo único de disciplinas, validación de objetivo unificado
 y normalización/migración de IDs de sesión semanal para AaronFit.
 """
-from datetime import datetime
+import math
+from datetime import date, datetime
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -121,6 +122,135 @@ DISCIPLINE_CATALOG: Dict[str, Dict[str, Any]] = {
         "default_bike_km": 15.0,
     },
 }
+
+DISCIPLINE_CONFIG = DISCIPLINE_CATALOG
+
+PACE_ZONE_MULTIPLIERS: Dict[str, Tuple[float, float]] = {
+    "suave": (1.20, 1.30),
+    "maraton": (1.08, 1.12),
+    "media": (1.04, 1.06),
+    "umbral": (0.99, 1.02),
+    "series_10k": (0.95, 0.98),
+}
+
+
+def format_pace_mmss(sec_per_km: float) -> str:
+    s_int = max(120, int(round(float(sec_per_km))))
+    return f"{s_int // 60}:{s_int % 60:02d}"
+
+
+def compute_zone_pace_range(threshold_sec: Optional[float], zone_key: str) -> Optional[Dict[str, Any]]:
+    """Calcula rango de ritmo (s/km y string MM:SS - MM:SS) desde el umbral confirmado."""
+    if threshold_sec is None or float(threshold_sec) <= 0:
+        return None
+    mult_fast, mult_slow = PACE_ZONE_MULTIPLIERS.get(zone_key, PACE_ZONE_MULTIPLIERS["suave"])
+    t = float(threshold_sec)
+    fast_s = round(t * mult_fast, 1)
+    slow_s = round(t * mult_slow, 1)
+    return {
+        "zone_key": zone_key,
+        "fast_sec": fast_s,
+        "slow_sec": slow_s,
+        "mid_sec": round((fast_s + slow_s) / 2.0, 1),
+        "pace_range_str": f"{format_pace_mmss(fast_s)} - {format_pace_mmss(slow_s)}",
+    }
+
+
+def compute_cycle_phase_and_readiness_warnings(
+    discipline: str,
+    today: date,
+    race_date_str: Optional[str],
+    recent_weekly_km: float,
+    last_load_week_km: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Determina la fase del ciclo (base, construccion, especifica, descarga, post_carrera)
+    anclada a la fecha de carrera, ciclos de descarga cada 4 semanas y avisos de preparación insuficiente.
+    """
+    spec = DISCIPLINE_CATALOG.get(discipline, DISCIPLINE_CATALOG["mantenimiento"])
+    taper_weeks = int(spec.get("taper_weeks") or 0)
+    min_weeks = int(spec.get("min_weeks") or 0)
+    max_weekly = float(spec["max_weekly_km"])
+
+    warnings: List[str] = []
+    phase = "base"
+    phase_label = "Base Aeróbica"
+    is_taper = False
+    is_periodic_deload = False
+    deload_reason: Optional[str] = None
+    days_to_race: Optional[int] = None
+    weeks_to_race: Optional[int] = None
+    insufficient_prep = False
+
+    if race_date_str:
+        try:
+            r_dt = datetime.strptime(str(race_date_str)[:10], "%Y-%m-%d").date()
+            days_to_race = (r_dt - today).days
+            if days_to_race < 0:
+                weeks_to_race = 0
+                if days_to_race >= -10:
+                    phase = "post_carrera"
+                    phase_label = "Recuperación Post-Carrera"
+                else:
+                    phase = "base"
+                    phase_label = "Base Aeróbica"
+            else:
+                weeks_to_race = max(1, int(math.ceil(days_to_race / 7.0))) if days_to_race > 0 else 1
+                if (taper_weeks > 0 and days_to_race <= taper_weeks * 7) or (taper_weeks == 0 and days_to_race <= 10):
+                    phase = "descarga"
+                    phase_label = "Descarga Pre-Carrera (Taper)"
+                    is_taper = True
+                    deload_reason = "taper_pre_carrera"
+                else:
+                    weeks_before_taper = max(0, weeks_to_race - taper_weeks)
+                    if weeks_before_taper >= 4 and (weeks_before_taper % 4 == 0):
+                        phase = "descarga"
+                        phase_label = "Descarga Estratégica (Ciclo 4 semanas)"
+                        is_periodic_deload = True
+                        deload_reason = "descarga_ciclo_4_semanas"
+                    elif weeks_to_race <= max(taper_weeks + 4, 6):
+                        phase = "especifica"
+                        phase_label = "Específica de Carrera"
+                    elif weeks_to_race <= max(taper_weeks + 10, 12):
+                        phase = "construccion"
+                        phase_label = "Construcción Progresiva"
+                    else:
+                        phase = "base"
+                        phase_label = "Base Aeróbica"
+
+                # Aviso de preparación insuficiente por tiempo mínimo o base actual con +10%/sem
+                if min_weeks > 0 and weeks_to_race < min_weeks:
+                    insufficient_prep = True
+                    warnings.append(
+                        f"Preparación insuficiente por calendario: faltan {weeks_to_race} semanas para {spec['label']} "
+                        f"(mínimo recomendado: {min_weeks} semanas). No se forzará la carga."
+                    )
+                if spec["requires_date"] and recent_weekly_km > 0 and days_to_race > 0:
+                    load_wks = max(0, weeks_to_race - taper_weeks - (weeks_to_race // 4))
+                    projected_max = recent_weekly_km * (1.10 ** load_wks)
+                    min_safe_target = min(max_weekly, float(spec["default_weekly_km"]) * 0.85)
+                    if projected_max < min_safe_target:
+                        insufficient_prep = True
+                        warnings.append(
+                            f"Base actual insuficiente ({recent_weekly_km:.1f} km/sem): con una progresión segura máxima del +10 %/sem "
+                            f"en {weeks_to_race} semanas alcanzarías ~{min(max_weekly, projected_max):.1f} km/sem "
+                            f"(referencia {min_safe_target:.0f} km/sem). Priorizamos asimilación sin forzar."
+                        )
+        except ValueError:
+            pass
+
+    return {
+        "phase": phase,
+        "phase_label": phase_label,
+        "is_taper": is_taper,
+        "is_periodic_deload": is_periodic_deload,
+        "is_deload": is_taper or is_periodic_deload,
+        "deload_reason": deload_reason,
+        "days_to_race": days_to_race,
+        "weeks_to_race": weeks_to_race,
+        "insufficient_prep": insufficient_prep,
+        "warnings": warnings,
+    }
 
 VALID_TERRAIN_OPTIONS = ("monte", "cuestas", "cinta", "escaleras")
 

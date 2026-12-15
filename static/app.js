@@ -2939,7 +2939,9 @@ function renderAthleteStateCard(plan) {
 
   const title = document.createElement("strong");
   title.style.fontSize = "0.84rem";
-  title.textContent = `Estado de forma: ${lvlMap[st.nivel] || st.nivel || "—"}`;
+  const tr = plan.transparency || {};
+  const faseLbl = tr.fase_label || plan.phase_label || "";
+  title.textContent = `Estado de forma: ${lvlMap[st.nivel] || st.nivel || "—"}${faseLbl ? ` · Fase: ${faseLbl}` : ""}`;
   head.appendChild(title);
 
   const badge = document.createElement("span");
@@ -2947,6 +2949,16 @@ function renderAthleteStateCard(plan) {
   badge.textContent = `Confianza: ${(st.nivel_confianza || "baja").toUpperCase()} · Fatiga: ${fat.estado || "baja"}`;
   head.appendChild(badge);
   box.appendChild(head);
+
+  if (tr.cambios_respecto_semana_anterior) {
+    const chgEl = document.createElement("div");
+    chgEl.className = "body-xs tabular-num";
+    chgEl.style.marginBottom = "4px";
+    chgEl.style.fontWeight = "600";
+    chgEl.style.color = "var(--on-surface)";
+    chgEl.textContent = `Objetivo: ${tr.km_objetivo ?? plan.objetivo_km_carrera ?? 0} km/sem · ${tr.cambios_respecto_semana_anterior}`;
+    box.appendChild(chgEl);
+  }
 
   const stats = document.createElement("div");
   stats.className = "body-xs tabular-num";
