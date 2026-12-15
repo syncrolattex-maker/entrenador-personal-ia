@@ -2631,6 +2631,8 @@ function renderTrainingTab(plan) {
     }
   }
 
+  renderAthleteStateCard(plan);
+
   const race = plan.carrera_objetivo;
   const raceBanner = document.getElementById("training-race-countdown-banner");
   if (race && race.activo) {
@@ -2883,6 +2885,116 @@ function switchTrainingSubView(mode, btnEl) {
     b.classList.toggle("active", b.getAttribute("data-plan-view") === tab.dataset.planView);
   });
   if (btnEl) btnEl.classList.add("active");
+}
+
+async function confirmProposedThresholdPace(sec) {
+  const val = Math.round(Number(sec));
+  if (!Number.isFinite(val) || val < 150 || val > 600) return;
+  try {
+    const res = await aaronfitAuthFetch("/api/settings/threshold-pace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ threshold_pace_sec: val })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showSuccessBanner(`⚠️ ${data.detail || "No se pudo confirmar el ritmo umbral."}`);
+      return;
+    }
+    showSuccessBanner(`✓ Ritmo umbral confirmado: ${data.threshold_pace_str || `${val} s/km`}`);
+    if (typeof loadWeeklyPlan === "function") loadWeeklyPlan(true);
+  } catch (e) {
+    showSuccessBanner("⚠️ Error de red confirmando el ritmo umbral.");
+  }
+}
+
+function renderAthleteStateCard(plan) {
+  const box = document.getElementById("plan-athlete-state-card");
+  if (!box) return;
+  box.innerHTML = "";
+  const st = plan && plan.athlete_state;
+  if (!st || typeof st !== "object") {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "block";
+
+  const bv = st.base_volumen || {};
+  const fat = st.fatiga || {};
+  const thr = st.threshold_pace || {};
+  const lvlMap = {
+    sin_historial: "Sin historial",
+    principiante: "Principiante",
+    intermedio: "Intermedio",
+    avanzado: "Avanzado"
+  };
+
+  const head = document.createElement("div");
+  head.style.display = "flex";
+  head.style.justifyContent = "space-between";
+  head.style.alignItems = "center";
+  head.style.flexWrap = "wrap";
+  head.style.gap = "8px";
+  head.style.marginBottom = "6px";
+
+  const title = document.createElement("strong");
+  title.style.fontSize = "0.84rem";
+  title.textContent = `Estado de forma: ${lvlMap[st.nivel] || st.nivel || "—"}`;
+  head.appendChild(title);
+
+  const badge = document.createElement("span");
+  badge.className = "pill-tag tabular-num";
+  badge.textContent = `Confianza: ${(st.nivel_confianza || "baja").toUpperCase()} · Fatiga: ${fat.estado || "baja"}`;
+  head.appendChild(badge);
+  box.appendChild(head);
+
+  const stats = document.createElement("div");
+  stats.className = "body-xs tabular-num";
+  stats.style.color = "var(--text-secondary)";
+  stats.textContent =
+    `Media 4 sem: ${bv.run_weekly_avg_4w_km ?? 0} km/sem · Larga 8 sem: ${bv.longest_run_km_8w ?? 0} km · ` +
+    `D+ 4 sem: ${Math.round(bv.elev_gain_weekly_avg_4w_m ?? 0)} m/sem · ` +
+    `CTL ${fat.ctl ?? 0} / ATL ${fat.atl ?? 0} / TSB ${fat.tsb ?? 0}` +
+    (thr.confirmed && thr.confirmed_str ? ` · Umbral: ${thr.confirmed_str}` : " · Umbral sin confirmar (RPE/Pulso)");
+  box.appendChild(stats);
+
+  const weak = Array.isArray(st.puntos_debiles) ? st.puntos_debiles : [];
+  if (weak.length > 0) {
+    const wEl = document.createElement("div");
+    wEl.className = "body-xs";
+    wEl.style.marginTop = "6px";
+    wEl.style.color = "var(--on-surface)";
+    wEl.textContent = `Puntos a vigilar: ${weak.slice(0, 2).join(" · ")}`;
+    box.appendChild(wEl);
+  }
+
+  if (thr.needs_confirmation && thr.proposal_sec) {
+    const propRow = document.createElement("div");
+    propRow.style.display = "flex";
+    propRow.style.alignItems = "center";
+    propRow.style.justifyContent = "space-between";
+    propRow.style.flexWrap = "wrap";
+    propRow.style.gap = "8px";
+    propRow.style.marginTop = "8px";
+    propRow.style.paddingTop = "8px";
+    propRow.style.borderTop = "1px solid #ECECEA";
+
+    const msg = document.createElement("span");
+    msg.className = "body-xs";
+    msg.style.fontWeight = "600";
+    msg.textContent = thr.proposal_reason || `Umbral estimado: ${thr.proposal_str}`;
+    propRow.appendChild(msg);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "strava-chip-btn";
+    btn.style.fontSize = "0.74rem";
+    btn.style.padding = "5px 10px";
+    btn.textContent = `Confirmar ${thr.proposal_str}`;
+    btn.addEventListener("click", () => confirmProposedThresholdPace(thr.proposal_sec));
+    propRow.appendChild(btn);
+    box.appendChild(propRow);
+  }
 }
 
 const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);

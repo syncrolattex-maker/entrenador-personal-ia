@@ -99,7 +99,25 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         self.assertEqual(c_res["carrera_objetivo"]["elevation_gain_m"], 1200)
         self.assertEqual(c_res["carrera_objetivo"]["fecha"], future_date)
 
+    def _seed_base_running_history(self, count: int = 8):
+        acts = []
+        today = date.today()
+        for i in range(count):
+            d_str = (today - timedelta(days=3 + i * 3)).isoformat()
+            acts.append({
+                "id": f"seed_run_p1_{i}",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": f"Rodaje base {i}",
+                "fecha": f"{d_str}T08:00:00",
+                "distancia_km": 7.0,
+                "duracion_min": 40.0,
+                "desnivel_m": 40.0,
+            })
+        database.upsert_activities(acts, user_id="aaron")
+
     def test_03_fallo1_changing_discipline_never_carries_previous_km(self):
+        self._seed_base_running_history()
         main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
         client = TestClient(main.app)
 
@@ -136,6 +154,7 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
         self.assertGreaterEqual(r3.json()["plan"]["objetivo_km_carrera"], 34.0)
 
     def test_04_fallo2_taper_deload_is_idempotent_and_never_stacks(self):
+        self._seed_base_running_history()
         main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
         client = TestClient(main.app)
 
@@ -416,6 +435,7 @@ class TestPhase1PlanBugsAndUnifiedGoal(unittest.TestCase):
             os.environ["AARONFIT_GARMIN_READONLY"] = "1"
 
     def test_09_manual_run_km_bike_km_and_strength_sessions_configurable_and_reset(self):
+        self._seed_base_running_history()
         main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
         client = TestClient(main.app)
 

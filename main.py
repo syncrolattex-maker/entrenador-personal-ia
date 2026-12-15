@@ -30,6 +30,7 @@ import analytics_engine
 import ai_coach
 import perf_monitor
 import plan_config
+import athlete_state
 
 # ── ExerciseDB RapidAPI (AscendAPI) ──────────────────────────────────────────
 EXERCISEDB_KEY  = os.getenv("EXERCISEDB_KEY", "")
@@ -2739,6 +2740,7 @@ def _construir_plan_semanal(
     history: List[dict],
     carrera_obj: Optional[dict],
     goal_cfg: Optional[dict] = None,
+    user_id: str = "aaron",
 ) -> dict:
     from datetime import date, datetime, timedelta
     today = date.today()
@@ -2753,6 +2755,12 @@ def _construir_plan_semanal(
     if plan_type not in plan_config.DISCIPLINE_CATALOG:
         plan_type = "mantenimiento"
     spec = plan_config.DISCIPLINE_CATALOG[plan_type]
+
+    state_profile = athlete_state.compute_athlete_state(
+        user_id=user_id,
+        ref_date=today,
+        goal_cfg=cfg,
+    )
 
     effective_carrera = carrera_obj
     if cfg.get("race_date") and (not isinstance(effective_carrera, dict) or not effective_carrera.get("activo")):
@@ -2852,8 +2860,38 @@ def _construir_plan_semanal(
     # Asignación determinista por días disponibles (respetando long_run_day, descanso y lesión)
     other_days = [i for i in sorted(avail_set) if i != long_day]
     slot_by_day: dict = {}
+    no_history_onboarding = bool(state_profile.get("no_history") and not cfg.get("manual_run_km") and plan_type != "ciclismo")
 
-    if plan_type == "ciclismo":
+    if no_history_onboarding:
+        # Regla #3: Sin historial -> no aplicar porcentajes sobre cero.
+        # Empezar con 3 sesiones suaves de 20-30 min (caminar-correr), sin objetivo de D+, y preguntar antes de subir.
+        effective_weekly_km = 9.0
+        base_weekly_km = 9.0
+        avail_sorted = sorted(avail_set)
+        if len(avail_sorted) >= 3:
+            step_idxs = [avail_sorted[0], avail_sorted[len(avail_sorted) // 2], avail_sorted[-1]]
+        else:
+            step_idxs = list(avail_sorted)
+        for s_idx in step_idxs:
+            dur_walk = min(25, max(20, max_min_day))
+            slot_by_day[s_idx] = {
+                "tipo": "Carrera",
+                "titulo": "Inicio Suave Caminar-Correr (25 min)",
+                "detalle": "Sin historial reciente: alterna 2 min trote muy suave + 2 min caminar cómodo (sin D+ objetivo).",
+                "opcional": False,
+                "duracion_min": dur_walk,
+                "distancia_km": 3.0,
+                "zona_objetivo": "Z1–Z2 Suave (RPE 3-4)",
+                "phases": [
+                    {"name": "Caminar Activación", "type": "WARMUP", "duration_seconds": 300, "target_zone": "RPE 2-3"},
+                    {"name": "Bloque Caminar-Correr Suave", "type": "BASE", "duration_seconds": max(600, (dur_walk - 10) * 60), "target_zone": "RPE 3-4"},
+                    {"name": "Vuelta a la Calma Caminando", "type": "COOLDOWN", "duration_seconds": 300, "target_zone": "RPE 2"},
+                ],
+            }
+        for q_msg in state_profile.get("onboarding_questions") or []:
+            if q_msg not in warnings:
+                warnings.append(q_msg)
+    elif plan_type == "ciclismo":
         slot_by_day[long_day] = {
             "tipo": "Ciclismo",
             "titulo": f"Gran Fondo en Ruta ({bici_larga_km} km)",
@@ -3081,6 +3119,9 @@ def _construir_plan_semanal(
         "objetivo_km_carrera": effective_weekly_km,
         "deload_applied": is_taper,
         "warnings": warnings,
+        "athlete_state": state_profile,
+        "elevation_gain_target_m": 0 if no_history_onboarding else None,
+        "threshold_proposal": state_profile["threshold_pace"] if (state_profile.get("threshold_pace") or {}).get("needs_confirmation") else None,
         "goal_config": cfg,
         "goals": {
             "plan_type": plan_type,
