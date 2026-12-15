@@ -2524,9 +2524,11 @@ function renderTrainingTab(plan) {
   const goals = plan.goals || {};
   const prog = plan.week_progress || {};
   const gRun = Number(goals.goal_run_km ?? plan.objetivo_km_carrera ?? 20);
+  const gElev = Number(goals.goal_elevation_gain_m ?? plan.elevation_gain_target_m ?? 0);
   const gBike = Number(goals.goal_bike_km ?? 35);
   const gStr = Number(goals.goal_strength_sessions ?? 2);
   const pRun = Number(prog.run_km || 0);
+  const pElev = Number(prog.elev_gain_m || 0);
   const pBike = Number(prog.bike_km || 0);
   const pStr = Number(prog.strength_sessions || 0);
 
@@ -2536,7 +2538,10 @@ function renderTrainingTab(plan) {
     if (l) l.textContent = txt;
     if (b) b.style.width = `${Math.min(100, Math.max(0, Math.round(pct)))}%`;
   };
-  setBar("goal-run-progress-label", "goal-run-bar", `${pRun.toFixed(1)} / ${gRun} km`, gRun > 0 ? (pRun / gRun) * 100 : 0);
+  const runBarLabel = gElev > 0
+    ? `${pRun.toFixed(1)} / ${gRun} km · D+ ${Math.round(pElev)} / ${Math.round(gElev)} m`
+    : `${pRun.toFixed(1)} / ${gRun} km`;
+  setBar("goal-run-progress-label", "goal-run-bar", runBarLabel, gRun > 0 ? (pRun / gRun) * 100 : 0);
   setBar("goal-bike-progress-label", "goal-bike-bar", `${pBike.toFixed(1)} / ${gBike} km`, gBike > 0 ? (pBike / gBike) * 100 : 0);
   setBar("goal-strength-progress-label", "goal-strength-bar", `${pStr} / ${gStr} ses`, gStr > 0 ? (pStr / gStr) * 100 : 0);
   if (window.AaronCharts) {
@@ -2766,7 +2771,8 @@ function renderTrainingTab(plan) {
     const badgeCls = isFuerza ? "orange" : isBici ? "cyan" : "";
     const isCancelled = !!d.cancelado;
     const hasActions = !isRest;
-    const distInfo = d.distancia_km > 0 ? `${d.distancia_km} km` : (d.duracion_min > 0 ? `${d.duracion_min} min` : "Descanso");
+    const elevTag = Number(d.desnivel_objetivo_m || 0) > 0 ? ` · +${Math.round(d.desnivel_objetivo_m)} m D+` : "";
+    const distInfo = d.distancia_km > 0 ? `${d.distancia_km} km${elevTag}` : (d.duracion_min > 0 ? `${d.duracion_min} min${elevTag}` : "Descanso");
     const matchedLabel = Array.isArray(d.garmin_actividades) && d.garmin_actividades.length > 0
       ? `✓ Garmin (${d.garmin_actividades[0]})`
       : "✓ Garmin";
@@ -2956,7 +2962,9 @@ function renderAthleteStateCard(plan) {
     chgEl.style.marginBottom = "4px";
     chgEl.style.fontWeight = "600";
     chgEl.style.color = "var(--on-surface)";
-    chgEl.textContent = `Objetivo: ${tr.km_objetivo ?? plan.objetivo_km_carrera ?? 0} km/sem · ${tr.cambios_respecto_semana_anterior}`;
+    const dPlusSuffix = Number(tr.elevation_gain_target_m || 0) > 0 ? ` · D+ obj: ${Math.round(tr.elevation_gain_target_m)} m` : "";
+    const reajSuffix = tr.reajuste_desnivel ? ` · ${tr.reajuste_desnivel}` : "";
+    chgEl.textContent = `Objetivo: ${tr.km_objetivo ?? plan.objetivo_km_carrera ?? 0} km/sem${dPlusSuffix} · ${tr.cambios_respecto_semana_anterior}${reajSuffix}`;
     box.appendChild(chgEl);
   }
 

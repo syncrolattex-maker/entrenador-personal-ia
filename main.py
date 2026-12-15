@@ -2832,6 +2832,7 @@ def _construir_plan_semanal(
     week_run_km = 0.0
     week_bike_km = 0.0
     week_strength_sessions = 0
+    week_elev_gain_m = 0.0
     for act in history:
         f_str = (act.get("fecha") or "")[:10]
         if f_str:
@@ -2840,6 +2841,7 @@ def _construir_plan_semanal(
                 tipo_a = act.get("tipo", "")
                 if tipo_a == "Carrera":
                     week_run_km += float(act.get("distancia_km") or 0)
+                    week_elev_gain_m += float(act.get("elevation_gain") or 0)
                 elif tipo_a == "Ciclismo":
                     week_bike_km += float(act.get("distancia_km") or 0)
                 elif tipo_a == "Fuerza":
@@ -2920,6 +2922,27 @@ def _construir_plan_semanal(
         warnings.append(
             "Molestia o lesión activa registrada: se han suprimido series, cuestas y bajadas. Consulta a un profesional antes de retomar intensidad."
         )
+
+    is_mountain = bool(spec.get("is_mountain"))
+    mtn_plan = plan_config.compute_mountain_elevation_plan(
+        discipline=plan_type,
+        race_elev_gain_m=cfg.get("elevation_gain_m"),
+        recent_elev_4w_avg_m=float(base_vol.get("elev_gain_weekly_avg_4w_m") or 0.0),
+        recent_elev_8w_avg_m=float(base_vol.get("elev_gain_weekly_avg_8w_m") or 0.0),
+        phase=phase,
+        is_deload=is_deload,
+        fatigue_level=fat_estado,
+        has_injury=has_injury,
+        no_running_base=bool(state_profile.get("no_running_base") or state_profile.get("no_history")),
+        accessible_terrain=list(cfg.get("accessible_terrain") or ["monte", "cuestas"]),
+        last_load_week_elev_m=cfg.get("last_load_week_elev_m"),
+        real_elev_this_week_m=week_elev_gain_m,
+    )
+    for mw in (mtn_plan.get("warnings") or []):
+        if mw not in warnings:
+            warnings.append(mw)
+    if is_mountain and not is_deload and phase != "post_carrera" and mtn_plan.get("base_load_elev_m"):
+        cfg["last_load_week_elev_m"] = mtn_plan["base_load_elev_m"]
 
     goal_bike_km = float(cfg.get("goal_bike_km") if cfg.get("goal_bike_km") is not None else spec["default_bike_km"])
     goal_strength_sessions = int(cfg.get("goal_strength_sessions") if cfg.get("goal_strength_sessions") is not None else 2)
@@ -3036,56 +3059,147 @@ def _construir_plan_semanal(
                 }
                 str_left -= 1
     else:
+        # En montaña se prescribe por tiempo, esfuerzo/pulso (RPE) y D+, nunca por ritmo
+        session_thresh_sec = None if is_mountain else threshold_sec
+
         def _zone_lbl(zone_key: str, default_lbl: str) -> str:
-            p_rng = plan_config.compute_zone_pace_range(threshold_sec, zone_key)
+            p_rng = plan_config.compute_zone_pace_range(session_thresh_sec, zone_key)
             return f"{p_rng['pace_range_str']} /km" if p_rng else f"{default_lbl} (RPE/Pulso)"
 
         long_cap = int(spec.get("max_long_min") or max(max_min_day, 150))
         long_dur, larga_adj_km = _estimate_session_duration_min(
             larga_km,
             "suave",
-            threshold_sec,
+            session_thresh_sec,
             fallback_pace_sec,
             max_min_cap=(45 if has_injury else (40 if is_deload or phase == "post_carrera" else long_cap)),
         )
-        slot_by_day[long_day] = {
-            "tipo": "Carrera",
-            "titulo": f"Rodaje Suave Controlado ({larga_adj_km} km)" if (has_injury or phase == "post_carrera") else f"Tirada Larga {plan_tag} ({larga_adj_km} km)",
-            "detalle": "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación." if (has_injury or phase == "post_carrera") else f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']}).",
-            "opcional": False,
-            "duracion_min": long_dur,
-            "distancia_km": larga_adj_km,
-            "zona_objetivo": _zone_lbl("suave", "Z1–Z2 Suave" if has_injury else "Z2–Z3 Fondo"),
-            "phases": _build_cardio_phases("base" if (has_injury or phase == "post_carrera") else "larga", long_dur, threshold_sec=threshold_sec),
-        }
+        if is_mountain:
+            long_elev_m = int(mtn_plan.get("long_run_elev_m") or 0)
+            if has_injury or phase == "post_carrera":
+                long_title = f"Rodaje Suave Controlado ({long_dur} min)"
+                long_detail = "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación."
+                long_elev_m = 0
+            elif mtn_plan.get("has_outdoor_hills", True):
+                long_title = f"Tirada Montaña {plan_tag} ({long_dur} min · +{long_elev_m} m D+)"
+                long_detail = (
+                    f"Subidas largas con caminar rápido en pendiente fuerte y bajada técnica progresiva · "
+                    f"{spec['label']} ({cycle_info['phase_label']})."
+                )
+            else:
+                alt_lbl = (
+                    "Cinta/Escaleras"
+                    if mtn_plan.get("terrain_mode") == "cinta_escaleras"
+                    else ("Escaleras" if mtn_plan.get("terrain_mode") == "escaleras" else "Cinta Inclinada")
+                )
+                long_title = f"Tirada D+ en {alt_lbl} ({long_dur} min · +{long_elev_m} m D+)"
+                long_detail = (
+                    "Bloques de subida continua con caminar rápido en pendiente. "
+                    "Nota: este trabajo no sustituye el entrenamiento de bajada."
+                )
+            long_zone = (
+                f"Z2–Z3 Esfuerzo / Pulso (RPE 5-6) · +{long_elev_m} m D+"
+                if long_elev_m > 0
+                else "Z1–Z2 Suave (RPE 3-4)"
+            )
+            slot_by_day[long_day] = {
+                "tipo": "Carrera",
+                "titulo": long_title,
+                "detalle": long_detail,
+                "opcional": False,
+                "duracion_min": long_dur,
+                "distancia_km": larga_adj_km,
+                "desnivel_objetivo_m": long_elev_m,
+                "zona_objetivo": long_zone,
+                "phases": _build_cardio_phases("base" if (has_injury or phase == "post_carrera") else "larga", long_dur, threshold_sec=None),
+            }
+        else:
+            slot_by_day[long_day] = {
+                "tipo": "Carrera",
+                "titulo": f"Rodaje Suave Controlado ({larga_adj_km} km)" if (has_injury or phase == "post_carrera") else f"Tirada Larga {plan_tag} ({larga_adj_km} km)",
+                "detalle": "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación." if (has_injury or phase == "post_carrera") else f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']}).",
+                "opcional": False,
+                "duracion_min": long_dur,
+                "distancia_km": larga_adj_km,
+                "desnivel_objetivo_m": 0,
+                "zona_objetivo": _zone_lbl("suave", "Z1–Z2 Suave" if has_injury else "Z2–Z3 Fondo"),
+                "phases": _build_cardio_phases("base" if (has_injury or phase == "post_carrera") else "larga", long_dur, threshold_sec=session_thresh_sec),
+            }
 
         if len(other_days) >= 1:
             idx_q = other_days[-1] if len(other_days) >= 2 else other_days[0]
             if has_injury or phase == "post_carrera" or fat_estado == "alta":
                 q_km = round(calidad_km * 0.85, 1)
-                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "suave", threshold_sec, fallback_pace_sec, max_min_cap=_cap_dur(40))
+                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(40))
                 slot_by_day[idx_q] = {
                     "tipo": "Carrera",
-                    "titulo": f"Rodaje Suave Regenerativo ({q_adj_km} km)",
-                    "detalle": "Series y cuestas suprimidas por recuperación/molestia · Ritmo muy cómodo.",
+                    "titulo": f"Rodaje Suave Regenerativo ({q_dur} min)" if is_mountain else f"Rodaje Suave Regenerativo ({q_adj_km} km)",
+                    "detalle": "Series y cuestas suprimidas por recuperación/molestia · Esfuerzo muy cómodo.",
                     "opcional": False,
                     "duracion_min": q_dur,
                     "distancia_km": q_adj_km,
+                    "desnivel_objetivo_m": 0,
                     "zona_objetivo": _zone_lbl("suave", "Z1–Z2 Suave"),
-                    "phases": _build_cardio_phases("base", q_dur, threshold_sec=threshold_sec),
+                    "phases": _build_cardio_phases("base", q_dur, threshold_sec=session_thresh_sec),
                 }
             elif is_deload:
                 q_km = round(calidad_km * 0.70, 1)
-                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "media", threshold_sec, fallback_pace_sec, max_min_cap=_cap_dur(35))
+                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "media", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(35))
+                mtn_deload_elev = int(mtn_plan.get("hill_session_elev_m") or 0) if is_mountain else 0
                 slot_by_day[idx_q] = {
                     "tipo": "Carrera",
-                    "titulo": f"Activación Pre-Carrera ({q_adj_km} km)" if is_taper else f"Rodaje Descarga con Cambios ({q_adj_km} km)",
+                    "titulo": (
+                        f"Activación Montaña ({q_dur} min · +{mtn_deload_elev} m D+)"
+                        if is_mountain
+                        else (f"Activación Pre-Carrera ({q_adj_km} km)" if is_taper else f"Rodaje Descarga con Cambios ({q_adj_km} km)")
+                    ),
                     "detalle": "Cambios cortos controlados para mantener chispa sin acumular fatiga.",
                     "opcional": False,
                     "duracion_min": q_dur,
                     "distancia_km": q_adj_km,
-                    "zona_objetivo": _zone_lbl("media", "Z3 Activación"),
-                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=threshold_sec, quality_zone="media"),
+                    "desnivel_objetivo_m": mtn_deload_elev,
+                    "zona_objetivo": (
+                        f"Z3 Activación (RPE 5-6) · +{mtn_deload_elev} m D+"
+                        if is_mountain and mtn_deload_elev > 0
+                        else _zone_lbl("media", "Z3 Activación")
+                    ),
+                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone="media"),
+                }
+            elif is_mountain:
+                hill_elev_m = int(mtn_plan.get("hill_session_elev_m") or 0)
+                q_zone = "umbral" if phase == "especifica" else "media"
+                q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, None, fallback_pace_sec, max_min_cap=max_min_day)
+                if mtn_plan.get("has_outdoor_hills", True):
+                    if phase == "base":
+                        q_title = f"Cuestas Cortas & Fuerza ({q_dur} min · +{hill_elev_m} m D+)"
+                        q_detail = "Cuestas cortas explosivas (8–10 × 20–30 s) con bajada suave controlada + caminar rápido en pendiente."
+                    elif phase == "construccion":
+                        q_title = f"Subidas Largas & Bajada Progresiva ({q_dur} min · +{hill_elev_m} m D+)"
+                        q_detail = "Series de subida sostenida en Z3–Z4 (por pulso/RPE) + técnica de bajada progresiva."
+                    else:
+                        q_title = f"Simulación Montaña & Bajada Técnica ({q_dur} min · +{hill_elev_m} m D+)"
+                        q_detail = "Subidas largas en pendiente + caminar rápido en tramos duros + bloques de bajada progresiva."
+                else:
+                    alt_lbl = (
+                        "Cinta Inclinada / Escaleras"
+                        if mtn_plan.get("terrain_mode") == "cinta_escaleras"
+                        else ("Escaleras" if mtn_plan.get("terrain_mode") == "escaleras" else "Cinta Inclinada")
+                    )
+                    q_title = f"Desnivel en {alt_lbl} ({q_dur} min · +{hill_elev_m} m D+)"
+                    q_detail = (
+                        f"Intervalos de subida en {alt_lbl.lower()} (pendiente 8–12 %, caminar rápido si sube pulso) · "
+                        "No sustituye el entrenamiento de bajada."
+                    )
+                slot_by_day[idx_q] = {
+                    "tipo": "Carrera",
+                    "titulo": q_title,
+                    "detalle": q_detail,
+                    "opcional": False,
+                    "duracion_min": q_dur,
+                    "distancia_km": q_adj_km,
+                    "desnivel_objetivo_m": hill_elev_m,
+                    "zona_objetivo": f"Z3–Z4 Esfuerzo / Pulso (RPE 7-8) · +{hill_elev_m} m D+",
+                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=None, quality_zone=q_zone),
                 }
             else:
                 # Calidad según disciplina, fase y puntos débiles
@@ -3100,7 +3214,7 @@ def _construir_plan_semanal(
                     q_zone = "series_10k" if "10k" in plan_type else ("umbral" if "21k" in plan_type else "maraton")
                     q_title_prefix = "Series Específicas 10K" if q_zone == "series_10k" else ("Bloques Umbral" if q_zone == "umbral" else "Bloques Ritmo Maratón")
 
-                q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, threshold_sec, fallback_pace_sec, max_min_cap=max_min_day)
+                q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
                 slot_by_day[idx_q] = {
                     "tipo": "Carrera",
                     "titulo": f"{q_title_prefix} ({q_adj_km} km)",
@@ -3108,23 +3222,34 @@ def _construir_plan_semanal(
                     "opcional": False,
                     "duracion_min": q_dur,
                     "distancia_km": q_adj_km,
+                    "desnivel_objetivo_m": 0,
                     "zona_objetivo": _zone_lbl(q_zone, "Z3–Z4 Calidad"),
-                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=threshold_sec, quality_zone=q_zone),
+                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone=q_zone),
                 }
 
         remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
         if remaining_other and rodaje_km >= 1.5:
             idx_r = remaining_other[0]
-            r_dur, r_adj_km = _estimate_session_duration_min(rodaje_km, "suave", threshold_sec, fallback_pace_sec, max_min_cap=max_min_day)
+            r_dur, r_adj_km = _estimate_session_duration_min(rodaje_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
+            easy_elev_m = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
             slot_by_day[idx_r] = {
                 "tipo": "Carrera",
-                "titulo": f"Rodaje {plan_tag} Suave ({r_adj_km} km)",
-                "detalle": "Construcción aeróbica continua en zona cómoda.",
+                "titulo": (
+                    f"Rodaje Montaña Suave ({r_dur} min · +{easy_elev_m} m D+)"
+                    if is_mountain and easy_elev_m > 0
+                    else (f"Rodaje {plan_tag} Suave ({r_dur} min)" if is_mountain else f"Rodaje {plan_tag} Suave ({r_adj_km} km)")
+                ),
+                "detalle": "Construcción aeróbica continua en terreno ondulado cómodo." if is_mountain else "Construcción aeróbica continua en zona cómoda.",
                 "opcional": False,
                 "duracion_min": r_dur,
                 "distancia_km": r_adj_km,
-                "zona_objetivo": _zone_lbl("suave", "Z2 Base"),
-                "phases": _build_cardio_phases("base", r_dur, threshold_sec=threshold_sec),
+                "desnivel_objetivo_m": easy_elev_m,
+                "zona_objetivo": (
+                    f"Z2 Esfuerzo / Pulso (RPE 4-5) · +{easy_elev_m} m D+"
+                    if is_mountain and easy_elev_m > 0
+                    else _zone_lbl("suave", "Z2 Base")
+                ),
+                "phases": _build_cardio_phases("base", r_dur, threshold_sec=session_thresh_sec),
             }
             remaining_other = remaining_other[1:]
 
@@ -3147,10 +3272,10 @@ def _construir_plan_semanal(
         for idx_s in remaining_other:
             if str_left <= 0:
                 break
-            focus = "core_pierna" if str_left == 1 else "upper"
+            focus = "core_pierna" if (is_mountain or str_left == 1) else "upper"
             slot_by_day[idx_s] = {
                 "tipo": "Fuerza",
-                "titulo": "Fuerza Core & Pierna (Opcional)" if focus == "core_pierna" else "Fuerza Express (Opcional)",
+                "titulo": "Fuerza Pierna & Montaña (Opcional)" if (is_mountain and focus == "core_pierna") else ("Fuerza Core & Pierna (Opcional)" if focus == "core_pierna" else "Fuerza Express (Opcional)"),
                 "detalle": "25–30 min • Mancuernas 5 kg y cintas elásticas (opcional).",
                 "opcional": True,
                 "duracion_min": min(30 if focus == "upper" else 25, max_min_day),
@@ -3202,6 +3327,7 @@ def _construir_plan_semanal(
             "opcional": False if is_race_day else item["opcional"],
             "duracion_min": item["duracion_min"],
             "distancia_km": float(effective_carrera["distancia_km"]) if is_race_day else item["distancia_km"],
+            "desnivel_objetivo_m": int(effective_carrera.get("elevation_gain_m") or 0) if is_race_day else int(item.get("desnivel_objetivo_m") or 0),
             "zona_objetivo": "Competición" if is_race_day else item["zona_objetivo"],
             "completado": ev["completado"],
             "estado_dia": ev["estado_dia"],
@@ -3243,6 +3369,13 @@ def _construir_plan_semanal(
     else:
         change_txt = "Semana base inicial."
 
+    elev_target_out = 0 if no_history_onboarding else mtn_plan.get("weekly_elev_target_m")
+    elev_pct_out = (
+        min(100, round((week_elev_gain_m / elev_target_out) * 100))
+        if (elev_target_out and elev_target_out > 0)
+        else None
+    )
+
     return {
         "semana_inicio": monday.isoformat(),
         "semana_fin": (monday + timedelta(days=6)).isoformat(),
@@ -3275,8 +3408,10 @@ def _construir_plan_semanal(
             "delta_pct_vs_anterior": delta_vs_prev,
             "cambios_respecto_semana_anterior": change_txt,
             "preparacion_insuficiente": cycle_info["insufficient_prep"],
+            "elevation_gain_target_m": elev_target_out,
+            "reajuste_desnivel": mtn_plan.get("reajuste_desnivel"),
         },
-        "elevation_gain_target_m": 0 if no_history_onboarding else None,
+        "elevation_gain_target_m": elev_target_out,
         "threshold_proposal": state_profile["threshold_pace"] if (state_profile.get("threshold_pace") or {}).get("needs_confirmation") else None,
         "goal_config": cfg,
         "goals": {
@@ -3284,6 +3419,7 @@ def _construir_plan_semanal(
             "discipline": plan_type,
             "base_run_km": base_weekly_km,
             "goal_run_km": effective_weekly_km,
+            "goal_elevation_gain_m": elev_target_out,
             "deload_applied": is_deload,
             "goal_bike_km": goal_bike_km,
             "goal_strength_sessions": goal_strength_sessions,
@@ -3292,11 +3428,13 @@ def _construir_plan_semanal(
             "run_km": round(week_run_km, 1),
             "bike_km": round(week_bike_km, 1),
             "strength_sessions": week_strength_sessions,
+            "elev_gain_m": round(week_elev_gain_m),
         },
         "weekly_compliance": {
             "run_pct": run_pct,
             "bike_pct": bike_pct,
             "strength_pct": str_pct,
+            "elev_pct": elev_pct_out,
             "overall_pct": overall_pct,
             "status_label": comp_label,
         },
@@ -3326,6 +3464,7 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
     week_run_km = 0.0
     week_bike_km = 0.0
     week_strength_sessions = 0
+    week_elev_gain_m = 0.0
     week_total_min = 0.0
     for act in history:
         f_str = (act.get("fecha") or "")[:10]
@@ -3336,6 +3475,7 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
                 week_total_min += float(act.get("duracion_minutos") or 0)
                 if tipo_a == "Carrera":
                     week_run_km += float(act.get("distancia_km") or 0)
+                    week_elev_gain_m += float(act.get("elevation_gain") or 0)
                 elif tipo_a == "Ciclismo":
                     week_bike_km += float(act.get("distancia_km") or 0)
                 elif tipo_a == "Fuerza":
@@ -3373,10 +3513,12 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
     base_weekly_km = float(goals.get("goal_run_km") or plan.get("objetivo_km_carrera") or 20.0)
     goal_bike_km = float(goals.get("goal_bike_km") or 35.0)
     goal_strength_sessions = int(float(goals.get("goal_strength_sessions") or 2))
+    goal_elev_m = float(goals.get("goal_elevation_gain_m") or plan.get("elevation_gain_target_m") or 0)
 
     run_pct = min(100, round((week_run_km / base_weekly_km) * 100)) if base_weekly_km > 0 else 100
     bike_pct = min(100, round((week_bike_km / goal_bike_km) * 100)) if goal_bike_km > 0 else 100
     str_pct = min(100, round((week_strength_sessions / goal_strength_sessions) * 100)) if goal_strength_sessions > 0 else 100
+    elev_pct = min(100, round((week_elev_gain_m / goal_elev_m) * 100)) if goal_elev_m > 0 else None
     overall_pct = round((run_pct * 0.55) + (bike_pct * 0.25) + (str_pct * 0.20))
     if overall_pct >= 90:
         comp_label = "Objetivo semanal cumplido"
@@ -3389,11 +3531,13 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         "run_km": round(week_run_km, 1),
         "bike_km": round(week_bike_km, 1),
         "strength_sessions": week_strength_sessions,
+        "elev_gain_m": round(week_elev_gain_m),
     }
     plan["weekly_compliance"] = {
         "run_pct": run_pct,
         "bike_pct": bike_pct,
         "strength_pct": str_pct,
+        "elev_pct": elev_pct,
         "overall_pct": overall_pct,
         "status_label": comp_label,
     }
@@ -3945,8 +4089,44 @@ async def get_plan_semanal():
     return plan
 
 
+@app.get("/api/training/sync-cleanup-preview")
+async def get_sync_cleanup_preview(owner: str = Depends(require_owner_session)):
+    """Simulación (dry-run) de eventos futuros creados por AaronFit que se eliminarían en remoto."""
+    import device_providers
+    from datetime import date, timedelta
+
+    today = date.today()
+    monday_str = (today - timedelta(days=today.weekday())).isoformat()
+    raw_locked = database.get_setting("locked_weekly_plan")
+    plan = None
+    if raw_locked:
+        try:
+            lp = json.loads(raw_locked)
+            if lp.get("semana_inicio") == monday_str and len(lp.get("dias", [])) == 7:
+                plan = lp
+        except Exception:
+            plan = None
+    if plan is None:
+        state_data = _load_plan_state()
+        history = await get_intervals_history()
+        plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
+
+    if device_providers.has_intervals_write_bridge(owner):
+        return device_providers.preview_intervals_cleanup(owner, plan)
+    return {
+        "dry_run": True,
+        "provider": "none",
+        "candidates": [],
+        "count": 0,
+        "message": "No hay puente Intervals.icu conectado para este usuario.",
+    }
+
+
 @app.post("/api/training/sync-garmin-calendar")
-async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)):
+async def post_sync_weekly_to_garmin(
+    delete_obsolete: bool = False,
+    owner: str = Depends(require_owner_session),
+):
     import device_providers
 
     if garmin_client.is_garmin_readonly():
@@ -4018,7 +4198,7 @@ async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)
             plan = built_plan
 
     if use_intervals_bridge:
-        result = device_providers.sync_weekly_plan_via_intervals(owner, plan)
+        result = device_providers.sync_weekly_plan_via_intervals(owner, plan, delete_obsolete=delete_obsolete)
     else:
         result = _sync_weekly_plan_sessions(plan)
     plan = result["plan"]
@@ -4026,14 +4206,21 @@ async def post_sync_weekly_to_garmin(owner: str = Depends(require_owner_session)
     errors = sm["errors"]
     scheduled_count = sm["already_scheduled_count"] + sm["scheduled_new_count"]
     mig_blocked = int(sm.get("migration_blocked_count") or 0)
+    cand_del = len(sm.get("obsolete_delete_candidates") or [])
+    deleted_cnt = int(sm.get("deleted_count") or 0)
 
     summary_msg = (
         f"Comprobados: {sm['checked_count']} · "
         f"Ya existentes: {sm['already_exists_count']} · "
+        f"Actualizados: {sm.get('updated_count', 0)} · "
         f"Nuevos subidos: {sm['uploaded_count']} · "
         f"Ya programados: {sm['already_scheduled_count']} · "
         f"Nuevas programaciones: {sm['scheduled_new_count']}"
     )
+    if deleted_cnt > 0:
+        summary_msg += f" · Obsoletos eliminados: {deleted_cnt}"
+    elif cand_del > 0 and sm.get("delete_dry_run", True):
+        summary_msg += f" · Candidatos a borrar (simulación): {cand_del}"
     if mig_blocked > 0:
         summary_msg += f" · Bloqueados (ID antiguo): {mig_blocked}"
     if sm["needs_review_count"] > 0:

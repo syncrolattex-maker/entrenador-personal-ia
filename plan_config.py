@@ -252,6 +252,135 @@ def compute_cycle_phase_and_readiness_warnings(
         "warnings": warnings,
     }
 
+
+def compute_mountain_elevation_plan(
+    discipline: str,
+    race_elev_gain_m: Optional[int],
+    recent_elev_4w_avg_m: float,
+    recent_elev_8w_avg_m: float,
+    phase: str,
+    is_deload: bool,
+    fatigue_level: str,
+    has_injury: bool,
+    no_running_base: bool,
+    accessible_terrain: List[str],
+    last_load_week_elev_m: Optional[float] = None,
+    real_elev_this_week_m: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Calcula el objetivo semanal de D+, reparto por sesión (larga vs cuestas/subidas) y
+    adaptación al terreno para disciplinas de montaña (10k_mtn, 21k_mtn, 25k_mtn).
+    """
+    spec = DISCIPLINE_CATALOG.get(discipline, {})
+    if not spec.get("is_mountain"):
+        return {
+            "is_mountain": False,
+            "weekly_elev_target_m": None,
+            "base_load_elev_m": None,
+            "long_run_elev_m": 0,
+            "hill_session_elev_m": 0,
+            "easy_run_elev_m": 0,
+            "terrain_mode": "road",
+            "warnings": [],
+            "reajuste_desnivel": None,
+        }
+
+    warnings: List[str] = []
+    terrain_set = {str(t or "").strip().lower() for t in (accessible_terrain or [])}
+    has_outdoor_hills = bool(terrain_set & {"monte", "cuestas"})
+    has_indoor_alt = bool(terrain_set & {"cinta", "escaleras"})
+    if has_outdoor_hills:
+        terrain_mode = "monte_cuestas"
+    elif "escaleras" in terrain_set and "cinta" in terrain_set:
+        terrain_mode = "cinta_escaleras"
+    elif "escaleras" in terrain_set:
+        terrain_mode = "escaleras"
+    elif "cinta" in terrain_set:
+        terrain_mode = "cinta"
+    else:
+        terrain_mode = "cinta_escaleras" if has_indoor_alt else "monte_cuestas"
+
+    if not has_outdoor_hills and not no_running_base and not has_injury:
+        warnings.append(
+            "Sin acceso a monte ni cuestas: el D+ se trabaja en cinta inclinada o escaleras. "
+            "Recuerda que la cinta y las escaleras NO sustituyen el entrenamiento de bajada."
+        )
+
+    if no_running_base or has_injury or phase == "post_carrera":
+        return {
+            "is_mountain": True,
+            "weekly_elev_target_m": 0,
+            "base_load_elev_m": 0,
+            "long_run_elev_m": 0,
+            "hill_session_elev_m": 0,
+            "easy_run_elev_m": 0,
+            "terrain_mode": terrain_mode,
+            "has_outdoor_hills": has_outdoor_hills,
+            "warnings": warnings,
+            "reajuste_desnivel": None,
+        }
+
+    race_d = max(100, int(race_elev_gain_m or 600))
+    recent_d = recent_elev_4w_avg_m if recent_elev_4w_avg_m > 0 else recent_elev_8w_avg_m
+    prev_load_d = float(last_load_week_elev_m) if last_load_week_elev_m else None
+
+    # Progresión segura del D+: parte del D+ real reciente y sube máx 10-15 % semanal
+    if is_deload and prev_load_d:
+        base_load_d = prev_load_d
+    elif prev_load_d and recent_d > 0 and prev_load_d > recent_d:
+        base_load_d = round(prev_load_d * (0.85 if fatigue_level == "alta" else 1.12))
+    elif recent_d > 0:
+        base_load_d = round(recent_d * (0.80 if fatigue_level == "alta" else 1.13))
+    else:
+        # Tiene base de carrera en llano pero 0 m de D+ reciente: inicio prudente proporcional al objetivo
+        base_load_d = max(120, min(280, round(race_d * 0.18)))
+
+    # Referencia de pico: 100-150% del D+ de la carrera solo si la base progresiva ya llega cerca
+    peak_ceiling = round(race_d * 1.35)
+    if phase == "especifica" and base_load_d < race_d and recent_d < race_d * 0.45:
+        warnings.append(
+            f"Base de desnivel insuficiente ({round(recent_d)} m/sem vs {race_d} m de la prueba): "
+            f"subimos el D+ un máximo seguro (+13 %, hasta {base_load_d} m) sin forzar el 100–150 % de pico."
+        )
+    base_load_d = min(peak_ceiling, max(100, int(round(base_load_d))))
+
+    if is_deload:
+        weekly_target = max(80, int(round(base_load_d * 0.65)))
+    else:
+        weekly_target = base_load_d
+
+    # Comparación D+ real realizado vs planificado y reajuste suave si hay exceso acumulado
+    reajuste_msg: Optional[str] = None
+    if real_elev_this_week_m > weekly_target * 1.25 and weekly_target > 0:
+        reajuste_msg = (
+            f"D+ realizado esta semana ({round(real_elev_this_week_m)} m) supera el objetivo ({weekly_target} m): "
+            "evita añadir desnivel extra en las sesiones restantes."
+        )
+    elif real_elev_this_week_m > 0:
+        reajuste_msg = f"Progreso D+ semanal: {round(real_elev_this_week_m)} / {weekly_target} m."
+
+    # Reparto por sesión: tirada larga ~55-65% (o 60-80% en pico si base permite), cuestas ~30%, rodaje ~10-15%
+    long_share = 0.65 if (phase == "especifica" and weekly_target >= race_d) else 0.55
+    long_elev = int(round(weekly_target * long_share))
+    if phase == "especifica" and weekly_target >= race_d:
+        long_elev = min(int(round(race_d * 0.80)), max(int(round(race_d * 0.60)), long_elev))
+    rem_elev = max(0, weekly_target - long_elev)
+    hill_elev = int(round(rem_elev * 0.72))
+    easy_elev = max(0, rem_elev - hill_elev)
+
+    return {
+        "is_mountain": True,
+        "weekly_elev_target_m": weekly_target,
+        "base_load_elev_m": base_load_d,
+        "long_run_elev_m": long_elev,
+        "hill_session_elev_m": hill_elev,
+        "easy_run_elev_m": easy_elev,
+        "terrain_mode": terrain_mode,
+        "has_outdoor_hills": has_outdoor_hills,
+        "warnings": warnings,
+        "reajuste_desnivel": reajuste_msg,
+    }
+
 VALID_TERRAIN_OPTIONS = ("monte", "cuestas", "cinta", "escaleras")
 
 _CANONICAL_WEEKLY_ID_RE = re.compile(
@@ -364,6 +493,71 @@ def check_legacy_date_sync_conflict(
             f"({', '.join(legacy_ids)}). Bloqueado para evitar duplicados hasta ejecutar la migración (Fase 5)."
         ),
     }
+
+
+def is_app_managed_weekly_id(raw_id: Optional[str]) -> bool:
+    """True únicamente para IDs creados por AaronFit (canónicos o legacy weekly)."""
+    raw = str(raw_id or "").strip()
+    if not raw:
+        return False
+    return bool(_CANONICAL_WEEKLY_ID_RE.match(raw) or is_legacy_weekly_session_id(raw))
+
+
+def classify_remote_intervals_cleanup(
+    remote_events: List[Dict[str, Any]],
+    plan_dias: List[Dict[str, Any]],
+    today_str: str,
+) -> List[Dict[str, Any]]:
+    """
+    Identifica eventos futuros en Intervals.icu creados por AaronFit que deben eliminarse
+    (IDs legacy weekly:{fecha}:{tipo} o sesiones futuras obsoletas tras cambiar el plan).
+    Nunca toca días pasados (< today_str), días completados ni eventos externos sin ID AaronFit.
+    """
+    completed_dates = {
+        str(d.get("fecha") or "")[:10]
+        for d in (plan_dias or [])
+        if isinstance(d, dict) and d.get("completado")
+    }
+    active_ids = set()
+    for d in (plan_dias or []):
+        if not isinstance(d, dict):
+            continue
+        f_str = str(d.get("fecha") or "")[:10]
+        if not f_str or f_str < today_str:
+            continue
+        if d.get("tipo") == "Descanso" or d.get("cancelado") or d.get("completado"):
+            continue
+        franja = str(d.get("franja") or "s1")
+        canon_id, _ = normalize_weekly_session_id(d.get("local_session_id"), f_str, franja)
+        active_ids.add(canon_id)
+
+    candidates: List[Dict[str, Any]] = []
+    for ev in (remote_events or []):
+        if not isinstance(ev, dict):
+            continue
+        ext_id = str(ev.get("external_id") or "").strip()
+        if not is_app_managed_weekly_id(ext_id):
+            continue
+        d_str = str(ev.get("start_date_local") or ev.get("date") or "")[:10]
+        if not d_str or d_str < today_str or d_str in completed_dates:
+            continue
+
+        if is_legacy_weekly_session_id(ext_id):
+            reason = "legacy_id_migration"
+        elif ext_id not in active_ids:
+            reason = "obsolete_plan_session"
+        else:
+            continue
+
+        candidates.append({
+            "provider": "intervals_icu",
+            "event_id": ev.get("id"),
+            "external_id": ext_id,
+            "fecha": d_str,
+            "name": str(ev.get("name") or ""),
+            "reason": reason,
+        })
+    return candidates
 
 
 def default_goal_config(discipline: str = "mantenimiento") -> Dict[str, Any]:
@@ -556,4 +750,5 @@ def validate_and_normalize_goal_config(
         "goal_strength_sessions": goal_strength_sessions,
         "manual_run_km": manual_run_km,
         "last_load_week_km": prev.get("last_load_week_km") if not discipline_changed else None,
+        "last_load_week_elev_m": prev.get("last_load_week_elev_m") if not discipline_changed else None,
     }
