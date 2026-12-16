@@ -236,6 +236,8 @@ class TestPhase4MountainElevation(unittest.TestCase):
         plan = main._construir_plan_semanal(
             history, None, goal_cfg=self._base_mtn_cfg(days_to_race=63, elev_m=1400), user_id="aaron"
         )
+        avg_4w = plan["athlete_state"]["base_volumen"]["run_weekly_avg_4w_km"]
+        self.assertLessEqual(plan["objetivo_km_carrera"], round(avg_4w * 1.10, 1))
         long_day = [d for d in plan["dias"] if "Tirada" in d["titulo"]][0]
         self.assertGreaterEqual(long_day["duracion_min"], 85)
 

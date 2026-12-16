@@ -2964,29 +2964,37 @@ def _construir_plan_semanal(
     prev_load_long_km = float(cfg.get("last_load_long_km") or 0.0)
     prev_load_long_min = float(cfg.get("last_load_long_min") or 0.0)
 
+    # Regla: el +10 % semanal manda sobre el 45 %. Si la larga reciente ya supera el 45 %,
+    # se relaja el límite al porcentaje real (máx. 60 %) y se avisa sin inflar el volumen semanal.
+    effective_long_pct = 0.45
+    if effective_weekly_km > 0 and recent_longest_km > 0:
+        recent_long_share = recent_longest_km / effective_weekly_km
+        if recent_long_share > 0.45:
+            effective_long_pct = min(0.60, recent_long_share)
+            if not is_deload and phase != "post_carrera" and not has_injury:
+                warnings.append(
+                    f"Tu tirada larga reciente ({recent_longest_km:.1f} km) supone el {round(recent_long_share * 100)}% "
+                    f"del volumen semanal (>45 %): relajamos ese tope al {round(effective_long_pct * 100)}% (máx. 60 %) "
+                    "para respetar el límite de +10 % semanal."
+                )
+    max_long_by_pct = round(effective_weekly_km * effective_long_pct, 1)
+
     if cycle_info["is_periodic_deload"] or (is_taper and (dias_carrera is None or dias_carrera > 7)):
         ref_long = prev_load_long_km if prev_load_long_km > 0 else max(recent_longest_km, round(base_weekly_km * 0.38, 1))
         target_deload_long = round(ref_long * 0.75, 1)
         floor_recent = round(recent_longest_km * 0.70, 1) if recent_longest_km > 0 else 0.0
         ceil_load = round(ref_long * 0.80, 1) if prev_load_long_km > 0 else max_long_cap
-        larga_km = min(max_long_cap, max(floor_recent, min(ceil_load, target_deload_long)))
-        if not cfg.get("manual_run_km") and larga_km > round(effective_weekly_km * 0.45, 1) and effective_weekly_km > 0:
-            effective_weekly_km = min(max_wk_km, round(max(effective_weekly_km, larga_km / 0.45), 1))
-        if effective_weekly_km > 0 and larga_km > round(effective_weekly_km * 0.45, 1):
-            larga_km = round(effective_weekly_km * 0.45, 1)
+        larga_km = min(max_long_cap, max_long_by_pct, max(floor_recent, min(ceil_load, target_deload_long)))
     elif not is_deload and phase != "post_carrera" and not has_injury:
         if recent_longest_km > 0:
+            max_long_10pct = round(recent_longest_km * 1.10, 1)
             target_long = round(recent_longest_km * (0.90 if fat_estado == "alta" else 1.02), 1)
-            larga_km = min(max_long_cap, target_long)
-            if not cfg.get("manual_run_km") and larga_km > round(effective_weekly_km * 0.45, 1):
-                effective_weekly_km = min(max_wk_km, round(max(effective_weekly_km, larga_km / 0.45), 1))
-            if larga_km > round(effective_weekly_km * 0.45, 1):
-                larga_km = round(effective_weekly_km * 0.45, 1)
+            larga_km = min(max_long_cap, max_long_by_pct, max_long_10pct, target_long)
         else:
-            larga_km = min(max_long_cap, round(effective_weekly_km * 0.45, 1), round(effective_weekly_km * 0.38, 1))
+            larga_km = min(max_long_cap, max_long_by_pct, round(effective_weekly_km * 0.38, 1))
         cfg["last_load_long_km"] = larga_km
     else:
-        larga_km = min(max_long_cap, round(effective_weekly_km * 0.45, 1), round(effective_weekly_km * 0.38, 1))
+        larga_km = min(max_long_cap, max_long_by_pct, round(effective_weekly_km * 0.38, 1))
     rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
     rodaje_km = round(rem_km * 0.50, 1)
     calidad_km = round(max(0.0, rem_km - rodaje_km), 1)

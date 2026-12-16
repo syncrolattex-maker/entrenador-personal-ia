@@ -272,8 +272,8 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
     def test_07_long_run_anchored_to_10km_95min_and_consecutive_load_weeks_rules(self):
         today = date.today()
         monday = today - timedelta(days=today.weekday())
-        # Semanas w=2,3,4 de carga (>= 2 salidas, >= 70% media 4w), w=1 floja (1 salida de 3 km)
-        # y una tirada larga reciente de 10 km / 95 min
+        # Semanas w=2,3,4 de carga (>= 2 salidas, >= 70% media 4w), w=1 floja (1 salida de 9 km)
+        # y tirada larga reciente de 10 km / 95 min
         acts = []
         for w in (2, 3, 4):
             w_mon = monday - timedelta(days=7 * w)
@@ -283,8 +283,8 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
                 "tipo": "Carrera",
                 "nombre": "Rodaje",
                 "fecha": f"{(w_mon + timedelta(days=1)).isoformat()}T08:00:00",
-                "distancia_km": 6.0,
-                "duracion_min": 40.0,
+                "distancia_km": 9.0,
+                "duracion_min": 55.0,
             })
             acts.append({
                 "id": f"lw_{w}_2",
@@ -295,15 +295,15 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
                 "distancia_km": 10.0,
                 "duracion_min": 95.0,
             })
-        # w=1 floja (no pone a 0 porque w=2,3,4 fueron de carga)
+        # w=1 floja (1 sola salida -> no cuenta como carga, pero no pone a 0 porque w=2,3,4 fueron de carga)
         acts.append({
             "id": "lw_1_weak",
             "fuente": "Garmin Connect",
             "tipo": "Carrera",
             "nombre": "Suave",
             "fecha": f"{(monday - timedelta(days=5)).isoformat()}T08:00:00",
-            "distancia_km": 3.0,
-            "duracion_min": 22.0,
+            "distancia_km": 9.0,
+            "duracion_min": 55.0,
         })
         database.upsert_activities(acts, user_id="aaron")
 
@@ -316,6 +316,70 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         long_day = [d for d in p["dias"] if "Tirada" in d["titulo"]][0]
         self.assertGreaterEqual(long_day["distancia_km"], 9.0)
         self.assertGreaterEqual(long_day["duracion_min"], 85)
+
+    def test_08_weekly_10pct_cap_overrides_45pct_for_16km_10km_and_40km_14km(self):
+        today = date.today()
+        # A. Base exacta 16.0 km/sem en ventana de 28 días y larga reciente 10.1 km
+        acts_a = []
+        for w in range(4):
+            d1 = today - timedelta(days=2 + w * 7)
+            d2 = today - timedelta(days=6 + w * 7)
+            acts_a.append({
+                "id": f"a16_{w}_1",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje",
+                "fecha": f"{d1.isoformat()}T08:00:00",
+                "distancia_km": 5.9,
+                "duracion_min": 38.0,
+            })
+            acts_a.append({
+                "id": f"a16_{w}_2",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Larga",
+                "fecha": f"{d2.isoformat()}T08:00:00",
+                "distancia_km": 10.1,
+                "duracion_min": 95.0,
+            })
+        database.upsert_activities(acts_a, user_id="aaron")
+        cfg_a = plan_config.validate_and_normalize_goal_config({"discipline": "mantenimiento"})
+        p_a = main._construir_plan_semanal([], None, goal_cfg=cfg_a)
+        self.assertGreaterEqual(p_a["objetivo_km_carrera"], 16.0)
+        self.assertLessEqual(p_a["objetivo_km_carrera"], 18.0)
+        self.assertTrue(any("45 %" in w and "60 %" in w for w in p_a["warnings"]))
+        long_a = [d for d in p_a["dias"] if "Tirada" in d["titulo"]][0]
+        self.assertLessEqual(long_a["distancia_km"], round(10.1 * 1.10, 1))
+        self.assertGreaterEqual(long_a["distancia_km"], 9.0)
+
+        # B. Corredor de 40 km/sem en ventana de 28 días y larga de 14 km -> límite normal del 45 % sigue activo
+        conn = database._get_conn()
+        conn.cursor().execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+        acts_b = []
+        for w in range(4):
+            for idx, (off, km, mins) in enumerate([(1, 13.0, 75.0), (3, 13.0, 75.0), (6, 14.0, 82.0)]):
+                d_b = today - timedelta(days=off + w * 7)
+                acts_b.append({
+                    "id": f"b40_{w}_{idx}",
+                    "fuente": "Garmin Connect",
+                    "tipo": "Carrera",
+                    "nombre": "Run",
+                    "fecha": f"{d_b.isoformat()}T08:00:00",
+                    "distancia_km": km,
+                    "duracion_min": mins,
+                })
+        database.upsert_activities(acts_b, user_id="aaron")
+        cfg_b = plan_config.validate_and_normalize_goal_config({
+            "discipline": "21k",
+            "race_date": (today + timedelta(days=70)).isoformat(),
+        })
+        p_b = main._construir_plan_semanal([], None, goal_cfg=cfg_b)
+        self.assertLessEqual(p_b["objetivo_km_carrera"], round(40.0 * 1.10, 1))
+        self.assertFalse(any("relajamos ese tope" in w for w in p_b["warnings"]))
+        long_b = [d for d in p_b["dias"] if "Tirada" in d["titulo"]][0]
+        self.assertLessEqual(long_b["distancia_km"], round(p_b["objetivo_km_carrera"] * 0.45, 1))
 
 
 if __name__ == "__main__":
