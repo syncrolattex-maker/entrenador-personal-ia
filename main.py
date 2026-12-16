@@ -2959,8 +2959,8 @@ def _construir_plan_semanal(
         if spec.get("max_long_km")
         else round(max_wk_km * 0.45, 1)
     )
-    recent_longest_km = float(base_vol.get("longest_run_km_8w") or 0.0)
-    recent_longest_min = float(base_vol.get("longest_run_min_8w") or 0.0)
+    recent_longest_km = float(base_vol.get("ref_long_run_km_8w") or base_vol.get("longest_run_km_8w") or 0.0)
+    recent_longest_min = float(base_vol.get("ref_long_run_min_8w") or base_vol.get("longest_run_min_8w") or 0.0)
     prev_load_long_km = float(cfg.get("last_load_long_km") or 0.0)
     prev_load_long_min = float(cfg.get("last_load_long_min") or 0.0)
 
@@ -2995,12 +2995,6 @@ def _construir_plan_semanal(
         cfg["last_load_long_km"] = larga_km
     else:
         larga_km = min(max_long_cap, max_long_by_pct, round(effective_weekly_km * 0.38, 1))
-    rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
-    rodaje_km = round(rem_km * 0.50, 1)
-    calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
-    bici_media_km = max(15.0, round(goal_bike_km * 0.45, 1)) if goal_bike_km > 0 else 0.0
-    bici_larga_km = max(20.0, round(goal_bike_km * 0.55, 1)) if goal_bike_km > 0 else 0.0
-
     avail_set = {int(d) for d in (cfg.get("available_days") or [0, 1, 2, 3, 4, 5]) if 0 <= int(d) <= 6}
     if not avail_set:
         avail_set = {0, 1, 2, 3, 4, 5}
@@ -3008,6 +3002,26 @@ def _construir_plan_semanal(
     if long_day not in avail_set:
         long_day = max(avail_set)
     max_min_day = int(cfg.get("max_minutes_per_day") or 60)
+
+    rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
+    use_four_runs = (
+        plan_type != "ciclismo"
+        and len(avail_set) >= 4
+        and rem_km >= 4.5
+        and not has_injury
+        and phase != "post_carrera"
+        and not (is_taper and dias_carrera is not None and dias_carrera <= 7)
+    )
+    if use_four_runs:
+        calidad_km = round(rem_km * 0.36, 1)
+        rodaje_km = round(rem_km * 0.34, 1)
+        rodaje2_km = round(max(1.5, rem_km - calidad_km - rodaje_km), 1)
+    else:
+        rodaje_km = round(rem_km * 0.50, 1)
+        calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
+        rodaje2_km = 0.0
+    bici_media_km = max(15.0, round(goal_bike_km * 0.45, 1)) if goal_bike_km > 0 else 0.0
+    bici_larga_km = max(20.0, round(goal_bike_km * 0.55, 1)) if goal_bike_km > 0 else 0.0
 
     def _cap_dur(val: int) -> int:
         return max(20, min(max_min_day, int(val)))
@@ -3318,10 +3332,11 @@ def _construir_plan_semanal(
                 }
 
         remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
+        total_easy_elev = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
         if remaining_other and rodaje_km >= 1.5:
             idx_r = remaining_other[0]
             r_dur, r_adj_km = _estimate_session_duration_min(rodaje_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_m = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
+            easy_elev_m = (total_easy_elev // 2) if (use_four_runs and rodaje2_km >= 1.5) else total_easy_elev
             slot_by_day[idx_r] = {
                 "tipo": "Carrera",
                 "titulo": (
@@ -3340,6 +3355,31 @@ def _construir_plan_semanal(
                     else _zone_lbl("suave", "Z2 Base")
                 ),
                 "phases": _build_cardio_phases("base", r_dur, threshold_sec=session_thresh_sec),
+            }
+            remaining_other = remaining_other[1:]
+
+        if remaining_other and use_four_runs and rodaje2_km >= 1.5:
+            idx_r2 = remaining_other[0]
+            r2_dur, r2_adj_km = _estimate_session_duration_min(rodaje2_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
+            easy_elev_2 = max(0, total_easy_elev - (total_easy_elev // 2))
+            slot_by_day[idx_r2] = {
+                "tipo": "Carrera",
+                "titulo": (
+                    f"Rodaje Suave Regenerativo ({r2_dur} min · +{easy_elev_2} m D+)"
+                    if is_mountain and easy_elev_2 > 0
+                    else (f"Rodaje Suave Regenerativo ({r2_dur} min)" if is_mountain else f"Rodaje Suave Regenerativo ({r2_adj_km} km)")
+                ),
+                "detalle": "4.ª salida aeróbica para repartir el volumen semanal sin sobrecargar.",
+                "opcional": False,
+                "duracion_min": r2_dur,
+                "distancia_km": r2_adj_km,
+                "desnivel_objetivo_m": easy_elev_2,
+                "zona_objetivo": (
+                    f"Z1–Z2 Esfuerzo / Pulso (RPE 3-4) · +{easy_elev_2} m D+"
+                    if is_mountain and easy_elev_2 > 0
+                    else _zone_lbl("suave", "Z1–Z2 Base")
+                ),
+                "phases": _build_cardio_phases("base", r2_dur, threshold_sec=session_thresh_sec),
             }
             remaining_other = remaining_other[1:]
 

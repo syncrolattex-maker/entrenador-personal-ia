@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import athlete_state
 import auth
 import database
 import device_providers
@@ -380,6 +381,82 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         self.assertFalse(any("relajamos ese tope" in w for w in p_b["warnings"]))
         long_b = [d for d in p_b["dias"] if "Tirada" in d["titulo"]][0]
         self.assertLessEqual(long_b["distancia_km"], round(p_b["objetivo_km_carrera"] * 0.45, 1))
+
+    def test_09_median_long_run_ignores_outlier_lt3_uses_095_and_4_runs_on_4plus_days(self):
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+
+        # A. 4 semanas con un pico atípico de 18 km: la mediana de [9.5, 10.0, 10.2, 18.0] = 10.1 km
+        acts_4 = []
+        for idx, long_km in enumerate([10.0, 10.2, 9.5, 18.0], start=1):
+            w_mon = monday - timedelta(days=7 * idx)
+            acts_4.append({
+                "id": f"med_{idx}_easy",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje",
+                "fecha": f"{(w_mon + timedelta(days=1)).isoformat()}T08:00:00",
+                "distancia_km": 10.0,
+                "duracion_min": 60.0,
+            })
+            acts_4.append({
+                "id": f"med_{idx}_long",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Larga",
+                "fecha": f"{(w_mon + timedelta(days=5)).isoformat()}T08:00:00",
+                "distancia_km": long_km,
+                "duracion_min": long_km * 6.0,
+            })
+        database.upsert_activities(acts_4, user_id="aaron")
+        st_4 = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertEqual(st_4["base_volumen"]["ref_long_run_km_8w"], 10.1)
+
+        # Con >= 4 días disponibles -> 4 salidas de carrera; con 3 días -> 3 salidas
+        cfg_6d = plan_config.validate_and_normalize_goal_config({
+            "discipline": "21k",
+            "race_date": (today + timedelta(days=70)).isoformat(),
+            "available_days": [0, 1, 2, 3, 4, 5],
+            "long_run_day": 5,
+        })
+        p_4runs = main._construir_plan_semanal([], None, goal_cfg=cfg_6d)
+        run_days_4 = [d for d in p_4runs["dias"] if d["tipo"] == "Carrera"]
+        self.assertEqual(len(run_days_4), 4)
+        self.assertLessEqual(
+            round(sum(d["distancia_km"] for d in run_days_4), 1),
+            p_4runs["objetivo_km_carrera"] + 0.5,
+        )
+
+        cfg_3d = plan_config.validate_and_normalize_goal_config({
+            "discipline": "21k",
+            "race_date": (today + timedelta(days=70)).isoformat(),
+            "available_days": [0, 2, 5],
+            "long_run_day": 5,
+        })
+        p_3runs = main._construir_plan_semanal([], None, goal_cfg=cfg_3d)
+        self.assertEqual(len([d for d in p_3runs["dias"] if d["tipo"] == "Carrera"]), 3)
+
+        # B. Menos de 3 largas (solo 2 semanas): usa 0.95 x máximo
+        conn = database._get_conn()
+        conn.cursor().execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+        acts_2 = []
+        for idx in (1, 2):
+            w_mon = monday - timedelta(days=7 * idx)
+            acts_2.append({
+                "id": f"lt3_{idx}",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Larga",
+                "fecha": f"{(w_mon + timedelta(days=5)).isoformat()}T08:00:00",
+                "distancia_km": 12.0 if idx == 1 else 8.0,
+                "duracion_min": 100.0 if idx == 1 else 60.0,
+            })
+        database.upsert_activities(acts_2, user_id="aaron")
+        st_2 = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertEqual(st_2["base_volumen"]["ref_long_run_km_8w"], 11.4)
+        self.assertEqual(st_2["base_volumen"]["ref_long_run_min_8w"], 95.0)
 
 
 if __name__ == "__main__":
