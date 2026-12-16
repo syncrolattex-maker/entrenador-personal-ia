@@ -3698,6 +3698,8 @@ def _sync_weekly_plan_sessions(plan: dict, delete_obsolete: bool = False) -> dic
         "obsolete_delete_candidates": [],
         "deleted_count": 0,
         "deleted_events": [],
+        "local_migrated_count": 0,
+        "local_migrated_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -3737,21 +3739,29 @@ def _sync_weekly_plan_sessions(plan: dict, delete_obsolete: bool = False) -> dic
     from datetime import date as _date_cls
     today_str = _date_cls.today().isoformat()
     db_legacy_rows = database.find_legacy_garmin_sync_rows_for_dates(dates, garmin_account_id=acct)
+    cal_readable = garmin_client._is_valid_calendar_cache_schema(calendar_cache)
     obsolete_candidates = garmin_client.classify_garmin_cleanup(
-        dias, today_str, db_legacy_rows, calendar_cache=calendar_cache
+        dias, today_str, db_legacy_rows, calendar_cache=calendar_cache, calendar_readable=cal_readable
     )
     summary["obsolete_delete_candidates"] = obsolete_candidates
+    if not cal_readable and obsolete_candidates:
+        summary["errors_count"] += 1
+        summary["errors"].append(
+            "El calendario devuelto por Garmin tiene un formato inesperado: estado desconocido, no se borra ni migra ningún registro."
+        )
 
     if delete_obsolete and obsolete_candidates:
         migrated_ids: List[str] = []
         removed_sched_ids = set()
         for cand in obsolete_candidates:
+            if cand.get("can_delete") is False or cand.get("status") == "desconocido":
+                continue
             ext_sid = str(cand.get("external_id") or "").strip()
             if cand.get("local_only"):
                 if ext_sid:
                     migrated_ids.append(ext_sid)
-                summary["deleted_count"] += 1
-                summary["deleted_events"].append(cand)
+                summary["local_migrated_count"] += 1
+                summary["local_migrated_events"].append(cand)
                 continue
             sched_id = cand.get("schedule_id")
             try:
@@ -4386,6 +4396,7 @@ async def post_sync_weekly_to_garmin(
     mig_blocked = int(sm.get("migration_blocked_count") or 0)
     cand_del = len(sm.get("obsolete_delete_candidates") or [])
     deleted_cnt = int(sm.get("deleted_count") or 0)
+    local_mig_cnt = int(sm.get("local_migrated_count") or 0)
 
     summary_msg = (
         f"Comprobados: {sm['checked_count']} · "
@@ -4397,7 +4408,9 @@ async def post_sync_weekly_to_garmin(
     )
     if deleted_cnt > 0:
         summary_msg += f" · Obsoletos eliminados: {deleted_cnt}"
-    elif cand_del > 0 and sm.get("delete_dry_run", True):
+    if local_mig_cnt > 0:
+        summary_msg += f" · Registros locales migrados: {local_mig_cnt}"
+    elif cand_del > 0 and sm.get("delete_dry_run", True) and deleted_cnt == 0:
         summary_msg += f" · Candidatos a borrar (simulación): {cand_del}"
     if mig_blocked > 0:
         summary_msg += f" · Bloqueados (ID antiguo): {mig_blocked}"

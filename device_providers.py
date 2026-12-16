@@ -1693,6 +1693,8 @@ def sync_weekly_plan_via_intervals(
         "obsolete_delete_candidates": [],
         "deleted_count": 0,
         "deleted_events": [],
+        "local_migrated_count": 0,
+        "local_migrated_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -1741,8 +1743,8 @@ def sync_weekly_plan_via_intervals(
             if cand.get("local_only"):
                 if cand.get("external_id"):
                     local_ids_to_migrate.append(str(cand["external_id"]))
-                    summary["deleted_count"] += 1
-                    summary["deleted_events"].append(cand)
+                    summary["local_migrated_count"] += 1
+                    summary["local_migrated_events"].append(cand)
                 continue
             ev_id = cand.get("event_id")
             if not ev_id:

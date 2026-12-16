@@ -3359,7 +3359,8 @@ function _renderSyncCleanupPreviewPanel(data) {
     const reasonLabels = {
       legacy_id_migration: "ID antiguo (se migrará sin duplicar)",
       legacy_local_sync_cleanup: "Registro local antiguo (se marcará migrado)",
-      obsolete_plan_session: "Sesión futura obsoleta de la app"
+      obsolete_plan_session: "Sesión futura obsoleta de la app",
+      garmin_calendar_unreadable: "Estado desconocido (calendario Garmin no legible; no se borra ni migra)"
     };
     const ul = document.createElement("ul");
     ul.style.margin = "0 0 10px 16px";
@@ -3373,7 +3374,16 @@ function _renderSyncCleanupPreviewPanel(data) {
       ul.appendChild(li);
     });
     panel.appendChild(ul);
-  } else if (data?.message) {
+  }
+  if (data?.warning) {
+    const warnEl = document.createElement("div");
+    warnEl.className = "body-xs";
+    warnEl.style.color = "#B91C1C";
+    warnEl.style.fontWeight = "600";
+    warnEl.style.marginBottom = "8px";
+    warnEl.textContent = data.warning;
+    panel.appendChild(warnEl);
+  } else if (candidates.length === 0 && data?.message) {
     const msg = document.createElement("div");
     msg.className = "body-xs";
     msg.style.marginBottom = "8px";
@@ -3386,7 +3396,8 @@ function _renderSyncCleanupPreviewPanel(data) {
   actions.style.gap = "8px";
   actions.style.flexWrap = "wrap";
 
-  if (candidates.length > 0) {
+  const hasDeletable = candidates.some((c) => c.can_delete !== false && c.status !== "desconocido");
+  if (candidates.length > 0 && hasDeletable) {
     const btnDel = document.createElement("button");
     btnDel.type = "button";
     btnDel.id = "btn-confirm-delete-and-sync";
@@ -3453,8 +3464,9 @@ async function confirmDeleteAndSyncWeeklyPlan() {
     }
     if (typeof sm.checked_count === "number") {
       const errDetail = Array.isArray(sm.errors) && sm.errors.length > 0 ? ` · ❌ ${sm.errors[0]}` : "";
+      const localMig = sm.local_migrated_count ? ` · ${sm.local_migrated_count} locales migrados` : "";
       showSuccessBanner(
-        `📅 Limpieza y envío: ${sm.deleted_count || 0} limpiados · ${sm.uploaded_count || 0} nuevos · ` +
+        `📅 Limpieza y envío: ${sm.deleted_count || 0} borrados en remoto${localMig} · ${sm.uploaded_count || 0} nuevos · ` +
         `${sm.updated_count || 0} actualizados · ${sm.scheduled_new_count || 0} programados` +
         (sm.migration_blocked_count ? ` · 🛑 ${sm.migration_blocked_count} aún bloqueados` : "") +
         errDetail
