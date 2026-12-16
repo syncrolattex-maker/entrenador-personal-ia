@@ -334,5 +334,115 @@ class TestPhase5RemoteSyncAndCleanup(unittest.TestCase):
             self.assertEqual(mock_del.call_count, 0)
 
 
+    def test_06_local_db_legacy_block_resolved_for_intervals_without_remote_event(self):
+        _, today, f_active, _, _ = self._seed_week_plan()
+        if f_active < today.isoformat():
+            self.skipTest("Sin días futuros disponibles en la semana")
+
+        # Insertar bloqueo legacy solo en la tabla local garmin_workout_sync (sin evento remoto en Intervals)
+        database.upsert_garmin_workout_sync(
+            local_session_id=f"weekly:{f_active}:carrera",
+            garmin_account_id="default",
+            workout_fingerprint="leg_fp_1",
+            content_hash="leg_hash_1",
+            garmin_workout_id="7701",
+            garmin_schedule_id="7702",
+            scheduled_date=f_active,
+            upload_status="uploaded",
+            schedule_status="scheduled",
+        )
+
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+
+        with patch.object(device_providers.IntervalsIcuOAuthProvider, "fetch_events", return_value=[]), \
+             patch.object(device_providers.IntervalsIcuOAuthProvider, "push_workouts_bulk", return_value=[{"id": "991", "external_id": f"aaronfit:weekly:{f_active}:s1"}]) as mock_push:
+            # 1. Bloqueado inicialmente
+            r1 = client.post("/api/training/sync-garmin-calendar")
+            self.assertEqual(r1.status_code, 200)
+            sm1 = r1.json()["sync_summary"]
+            self.assertEqual(sm1["migration_blocked_count"], 1)
+            self.assertEqual(sm1["sessions"][0]["status"], "migration_blocked")
+            self.assertEqual(mock_push.call_count, 0)
+
+            # 2. Preview lista el bloqueo local
+            prev = client.get("/api/training/sync-cleanup-preview")
+            self.assertEqual(prev.status_code, 200)
+            self.assertEqual(prev.json()["count"], 1)
+            self.assertTrue(prev.json()["candidates"][0]["local_only"])
+
+            # 3. Confirmar limpieza -> marca migrado en local y envía sin duplicados
+            r2 = client.post("/api/training/sync-garmin-calendar?delete_obsolete=true")
+            self.assertEqual(r2.status_code, 200)
+            sm2 = r2.json()["sync_summary"]
+            self.assertEqual(sm2["deleted_count"], 1)
+            self.assertEqual(sm2["migration_blocked_count"], 0)
+            self.assertEqual(sm2["uploaded_count"], 1)
+            self.assertEqual(sm2["scheduled_new_count"], 1)
+            mock_push.assert_called_once()
+
+    def test_07_garmin_direct_legacy_block_preview_delete_and_failure_protection(self):
+        import garmin_client
+
+        _, today, f_active, _, _ = self._seed_week_plan()
+        if f_active < today.isoformat():
+            self.skipTest("Sin días futuros disponibles en la semana")
+
+        database.upsert_garmin_workout_sync(
+            local_session_id=f"weekly:{f_active}:carrera",
+            garmin_account_id="default",
+            workout_fingerprint="leg_garmin_fp_1",
+            content_hash="leg_garmin_1",
+            garmin_workout_id="8801",
+            garmin_schedule_id="88801",
+            scheduled_date=f_active,
+            upload_status="uploaded",
+            schedule_status="scheduled",
+        )
+
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+
+        fake_adapter = {"kind": "garth", "client": object()}
+        fake_cal = [{"workout_id": "8801", "schedule_id": "88801", "date": f_active}]
+
+        with patch.object(device_providers, "has_intervals_write_bridge", return_value=False), \
+             patch.object(garmin_client, "has_garmin_write_session", return_value=True), \
+             patch.object(garmin_client, "_get_active_write_adapter", return_value=fake_adapter), \
+             patch.object(garmin_client, "_get_garmin_account_id", return_value="default"), \
+             patch.object(garmin_client, "list_garmin_workouts_paginated", return_value=[]), \
+             patch.object(garmin_client, "get_garmin_scheduled_workouts", return_value=fake_cal):
+            # 1. Bloqueado en modo normal
+            r_blk = client.post("/api/training/sync-garmin-calendar")
+            self.assertEqual(r_blk.status_code, 200)
+            self.assertEqual(r_blk.json()["sync_summary"]["migration_blocked_count"], 1)
+
+            # 2. Si falla el borrado remoto, informa el error y mantiene protegido (no marca migrado)
+            with patch.object(garmin_client, "delete_garmin_scheduled_workout", side_effect=RuntimeError("Garmin 503")):
+                r_fail = client.post("/api/training/sync-garmin-calendar?delete_obsolete=true")
+                self.assertEqual(r_fail.status_code, 200)
+                sm_f = r_fail.json()["sync_summary"]
+                self.assertGreaterEqual(sm_f["errors_count"], 1)
+                self.assertEqual(sm_f["migration_blocked_count"], 1)
+
+            # 3. Cuando el borrado remoto tiene éxito, limpia y envía la nueva sesión sin duplicados
+            with patch.object(garmin_client, "delete_garmin_scheduled_workout", return_value=True) as mock_del, \
+                 patch.object(garmin_client, "sync_workout_to_garmin_idempotent", return_value={
+                     "status": "sent",
+                     "workout_id": "9901",
+                     "schedule_id": "99901",
+                     "upload_status": "uploaded",
+                     "schedule_status": "scheduled",
+                 }) as mock_sync:
+                r_ok = client.post("/api/training/sync-garmin-calendar?delete_obsolete=true")
+                self.assertEqual(r_ok.status_code, 200)
+                sm_ok = r_ok.json()["sync_summary"]
+                self.assertEqual(sm_ok["deleted_count"], 1)
+                self.assertEqual(sm_ok["migration_blocked_count"], 0)
+                self.assertEqual(sm_ok["scheduled_new_count"], 1)
+                mock_del.assert_called_once_with(fake_adapter, "88801")
+                mock_sync.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

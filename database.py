@@ -4178,6 +4178,84 @@ def find_legacy_garmin_syncs_for_dates(
     return out
 
 
+def find_legacy_garmin_sync_rows_for_dates(
+    dates: List[str],
+    garmin_account_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Devuelve filas completas de garmin_workout_sync con ID antiguo para las fechas dadas."""
+    import plan_config
+
+    clean_dates = sorted({str(d or "")[:10] for d in (dates or []) if str(d or "").strip()})
+    if not clean_dates:
+        return []
+    init_db()
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        placeholders = ",".join([p] * len(clean_dates))
+        clauses = [
+            f"scheduled_date IN ({placeholders})",
+            "(schedule_status IN ('scheduled', 'already_scheduled', 'unknown') OR (garmin_schedule_id IS NOT NULL AND garmin_schedule_id <> ''))",
+        ]
+        params: List[Any] = list(clean_dates)
+        if garmin_account_id:
+            clauses.append(f"garmin_account_id = {p}")
+            params.append(str(garmin_account_id))
+        cur.execute(
+            f"""
+            SELECT local_session_id, scheduled_date, garmin_workout_id, garmin_schedule_id, schedule_status
+            FROM garmin_workout_sync
+            WHERE {' AND '.join(clauses)}
+            """,
+            tuple(params),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
+
+    return [
+        r for r in rows
+        if plan_config.is_legacy_weekly_session_id(str(r.get("local_session_id") or "").strip())
+    ]
+
+
+def mark_legacy_garmin_syncs_migrated(
+    legacy_session_ids: List[str],
+    garmin_account_id: Optional[str] = None,
+) -> int:
+    """Marca filas legacy en garmin_workout_sync como migradas tras el borrado para que no bloqueen futuras sincronizaciones."""
+    clean_ids = sorted({str(s or "").strip() for s in (legacy_session_ids or []) if str(s or "").strip()})
+    if not clean_ids:
+        return 0
+    init_db()
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        p = _ph(conn)
+        placeholders = ",".join([p] * len(clean_ids))
+        clauses = [f"local_session_id IN ({placeholders})"]
+        params: List[Any] = list(clean_ids)
+        if garmin_account_id:
+            clauses.append(f"garmin_account_id = {p}")
+            params.append(str(garmin_account_id))
+        cur.execute(
+            f"""
+            UPDATE garmin_workout_sync
+            SET schedule_status = 'migrated',
+                garmin_schedule_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE {' AND '.join(clauses)}
+            """,
+            tuple(params),
+        )
+        updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+        return int(updated)
+    finally:
+        conn.close()
+
+
 def get_data_health_report() -> Dict[str, Any]:
     """
     Returns a read-only, non-sensitive summary of database health and data

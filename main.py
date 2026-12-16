@@ -3677,12 +3677,12 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
     return plan
 
 
-def _sync_weekly_plan_sessions(plan: dict) -> dict:
+def _sync_weekly_plan_sessions(plan: dict, delete_obsolete: bool = False) -> dict:
     """
     Sincroniza de forma idempotente las sesiones del plan semanal con Garmin Connect:
     1. Consulta la biblioteca y el calendario de Garmin una sola vez por lote.
     2. Reutiliza plantillas existentes (por fingerprint) y sesiones ya programadas.
-    3. Devuelve el plan actualizado y un resumen detallado de operaciones reales.
+    3. Con delete_obsolete=False (por defecto), simula la limpieza de IDs legacy; con True, borra/migra y reenvía.
     """
     summary = {
         "checked_count": 0,
@@ -3694,6 +3694,10 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         "needs_review_count": 0,
         "migration_blocked_count": 0,
         "migration_blocked_dates": [],
+        "delete_dry_run": not bool(delete_obsolete),
+        "obsolete_delete_candidates": [],
+        "deleted_count": 0,
+        "deleted_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -3730,6 +3734,45 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         return {"plan": plan, "summary": summary, "needs_login": False}
 
     acct = garmin_client._get_garmin_account_id()
+    from datetime import date as _date_cls
+    today_str = _date_cls.today().isoformat()
+    db_legacy_rows = database.find_legacy_garmin_sync_rows_for_dates(dates, garmin_account_id=acct)
+    obsolete_candidates = garmin_client.classify_garmin_cleanup(
+        dias, today_str, db_legacy_rows, calendar_cache=calendar_cache
+    )
+    summary["obsolete_delete_candidates"] = obsolete_candidates
+
+    if delete_obsolete and obsolete_candidates:
+        migrated_ids: List[str] = []
+        removed_sched_ids = set()
+        for cand in obsolete_candidates:
+            ext_sid = str(cand.get("external_id") or "").strip()
+            if cand.get("local_only"):
+                if ext_sid:
+                    migrated_ids.append(ext_sid)
+                summary["deleted_count"] += 1
+                summary["deleted_events"].append(cand)
+                continue
+            sched_id = cand.get("schedule_id")
+            try:
+                if sched_id and garmin_client.delete_garmin_scheduled_workout(adapter, sched_id):
+                    if ext_sid:
+                        migrated_ids.append(ext_sid)
+                    removed_sched_ids.add(str(sched_id))
+                    summary["deleted_count"] += 1
+                    summary["deleted_events"].append(cand)
+            except Exception as del_err:
+                # Si el borrado remoto falla, informamos y NO marcamos la fila como migrada ni dejamos la fecha sin sesión
+                summary["errors_count"] += 1
+                summary["errors"].append(f"No se pudo eliminar {ext_sid or sched_id} en Garmin: {del_err}")
+        if migrated_ids:
+            database.mark_legacy_garmin_syncs_migrated(migrated_ids, garmin_account_id=acct)
+        if removed_sched_ids:
+            calendar_cache = [
+                it for it in calendar_cache
+                if str(it.get("schedule_id") or "") not in removed_sched_ids
+            ]
+
     db_legacy = database.find_legacy_garmin_syncs_for_dates(dates, garmin_account_id=acct)
 
     changed = False
@@ -4243,14 +4286,17 @@ async def get_sync_cleanup_preview(owner: str = Depends(require_owner_session)):
         history = await get_intervals_history()
         plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
 
-    if device_providers.has_intervals_write_bridge(owner):
+    use_intervals_bridge = (not bool(garmin_client._get_official_oauth2_token(user_id=owner))) and device_providers.has_intervals_write_bridge(owner)
+    if use_intervals_bridge:
         return device_providers.preview_intervals_cleanup(owner, plan)
+    if garmin_client.has_garmin_write_session(user_id=owner):
+        return garmin_client.preview_garmin_cleanup(plan, user_id=owner)
     return {
         "dry_run": True,
         "provider": "none",
         "candidates": [],
         "count": 0,
-        "message": "No hay puente Intervals.icu conectado para este usuario.",
+        "message": "No hay conexión Garmin ni puente Intervals.icu activo para este usuario.",
     }
 
 
@@ -4332,7 +4378,7 @@ async def post_sync_weekly_to_garmin(
     if use_intervals_bridge:
         result = device_providers.sync_weekly_plan_via_intervals(owner, plan, delete_obsolete=delete_obsolete)
     else:
-        result = _sync_weekly_plan_sessions(plan)
+        result = _sync_weekly_plan_sessions(plan, delete_obsolete=delete_obsolete)
     plan = result["plan"]
     sm = result["summary"]
     errors = sm["errors"]
