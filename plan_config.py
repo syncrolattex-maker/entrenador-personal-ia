@@ -162,6 +162,9 @@ def compute_cycle_phase_and_readiness_warnings(
     race_date_str: Optional[str],
     recent_weekly_km: float,
     last_load_week_km: Optional[float] = None,
+    consecutive_load_weeks: Optional[int] = None,
+    fatigue_level: str = "baja",
+    tsb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Determina la fase del ciclo (base, construccion, especifica, descarga, post_carrera)
@@ -203,7 +206,19 @@ def compute_cycle_phase_and_readiness_warnings(
                     deload_reason = "taper_pre_carrera"
                 else:
                     weeks_before_taper = max(0, weeks_to_race - taper_weeks)
-                    if weeks_before_taper >= 4 and (weeks_before_taper % 4 == 0):
+                    has_enough_load_history = (consecutive_load_weeks is None or consecutive_load_weeks >= 3)
+                    low_fatigue_far_race = bool(
+                        fatigue_level == "baja"
+                        and tsb is not None
+                        and float(tsb) > 0.0
+                        and weeks_to_race > max(taper_weeks + 6, 8)
+                    )
+                    if (
+                        weeks_before_taper >= 4
+                        and (weeks_before_taper % 4 == 0)
+                        and has_enough_load_history
+                        and not low_fatigue_far_race
+                    ):
                         phase = "descarga"
                         phase_label = "Descarga Estratégica (Ciclo 4 semanas)"
                         is_periodic_deload = True
@@ -266,6 +281,8 @@ def compute_mountain_elevation_plan(
     accessible_terrain: List[str],
     last_load_week_elev_m: Optional[float] = None,
     real_elev_this_week_m: float = 0.0,
+    weeks_to_race: Optional[int] = None,
+    taper_weeks: int = 0,
 ) -> Dict[str, Any]:
     """
     Calcula el objetivo semanal de D+, reparto por sesión (larga vs cuestas/subidas) y
@@ -337,7 +354,22 @@ def compute_mountain_elevation_plan(
 
     # Referencia de pico: 100-150% del D+ de la carrera solo si la base progresiva ya llega cerca
     peak_ceiling = round(race_d * 1.35)
-    if phase == "especifica" and base_load_d < race_d and recent_d < race_d * 0.45:
+    load_wks = max(0, int(weeks_to_race) - int(taper_weeks or 0) - (int(weeks_to_race) // 4)) if weeks_to_race is not None else None
+    projected_peak_elev_m = (
+        round(max(recent_d, 100.0) * (1.13 ** load_wks))
+        if load_wks is not None
+        else None
+    )
+    elev_insufficient = False
+    if projected_peak_elev_m is not None and projected_peak_elev_m < race_d:
+        elev_insufficient = True
+        warnings.append(
+            f"Base de desnivel insuficiente para {race_d} m D+: con tu base actual ({round(recent_d)} m/sem) y progresión segura "
+            f"(+13 %/sem en {load_wks} sem de carga) proyectas ~{projected_peak_elev_m} m/sem frente al 100 % de la carrera ({race_d} m). "
+            f"Subimos hasta {base_load_d} m sin forzar."
+        )
+    elif phase == "especifica" and base_load_d < race_d and recent_d < race_d * 0.45:
+        elev_insufficient = True
         warnings.append(
             f"Base de desnivel insuficiente ({round(recent_d)} m/sem vs {race_d} m de la prueba): "
             f"subimos el D+ un máximo seguro (+13 %, hasta {base_load_d} m) sin forzar el 100–150 % de pico."
@@ -372,6 +404,11 @@ def compute_mountain_elevation_plan(
         "is_mountain": True,
         "weekly_elev_target_m": weekly_target,
         "base_load_elev_m": base_load_d,
+        "peak_elev_target_m": race_d,
+        "peak_elev_range_m": [race_d, peak_ceiling],
+        "projected_peak_elev_m": projected_peak_elev_m,
+        "elev_insufficient": elev_insufficient,
+        "race_elev_gain_m": race_d,
         "long_run_elev_m": long_elev,
         "hill_session_elev_m": hill_elev,
         "easy_run_elev_m": easy_elev,

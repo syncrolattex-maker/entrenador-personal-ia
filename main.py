@@ -2872,6 +2872,9 @@ def _construir_plan_semanal(
         race_date_str=(effective_carrera.get("fecha") if isinstance(effective_carrera, dict) else None),
         recent_weekly_km=recent_weekly,
         last_load_week_km=cfg.get("last_load_week_km"),
+        consecutive_load_weeks=base_vol.get("consecutive_load_weeks"),
+        fatigue_level=fat_estado,
+        tsb=(state_profile.get("fatiga") or {}).get("tsb"),
     )
     phase = cycle_info["phase"]
     is_taper = bool(cycle_info["is_taper"])
@@ -2937,6 +2940,8 @@ def _construir_plan_semanal(
         accessible_terrain=list(cfg.get("accessible_terrain") or ["monte", "cuestas"]),
         last_load_week_elev_m=cfg.get("last_load_week_elev_m"),
         real_elev_this_week_m=week_elev_gain_m,
+        weeks_to_race=cycle_info.get("weeks_to_race"),
+        taper_weeks=int(spec.get("taper_weeks") or 0),
     )
     for mw in (mtn_plan.get("warnings") or []):
         if mw not in warnings:
@@ -2949,7 +2954,19 @@ def _construir_plan_semanal(
 
     max_long_pct = round(effective_weekly_km * 0.45, 1)
     max_long_cap = float(spec["max_long_km"]) if spec.get("max_long_km") else max_long_pct
-    larga_km = min(max_long_cap, max_long_pct, round(effective_weekly_km * 0.38, 1))
+    recent_longest_km = float(base_vol.get("longest_run_km_8w") or 0.0)
+    prev_load_long_km = float(cfg.get("last_load_long_km") or 0.0)
+    if cycle_info["is_periodic_deload"] or (is_taper and (dias_carrera is None or dias_carrera > 7)):
+        ref_long = prev_load_long_km if prev_load_long_km > 0 else max(recent_longest_km, round(base_weekly_km * 0.38, 1))
+        target_deload_long = round(ref_long * 0.75, 1)
+        floor_recent = round(recent_longest_km * 0.70, 1) if recent_longest_km > 0 else 0.0
+        ceil_load = round(ref_long * 0.80, 1) if prev_load_long_km > 0 else max_long_cap
+        larga_km = max(floor_recent, min(ceil_load, target_deload_long))
+        larga_km = min(max_long_cap, round(effective_weekly_km * 0.65, 1), larga_km) if effective_weekly_km > 0 else 0.0
+    else:
+        larga_km = min(max_long_cap, max_long_pct, round(effective_weekly_km * 0.38, 1))
+        if not is_deload and phase != "post_carrera" and not has_injury:
+            cfg["last_load_long_km"] = larga_km
     rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
     rodaje_km = round(rem_km * 0.50, 1)
     calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
@@ -3067,13 +3084,23 @@ def _construir_plan_semanal(
             return f"{p_rng['pace_range_str']} /km" if p_rng else f"{default_lbl} (RPE/Pulso)"
 
         long_cap = int(spec.get("max_long_min") or max(max_min_day, 150))
+        if has_injury:
+            long_cap_eff = 45
+        elif phase == "post_carrera" or (is_taper and dias_carrera is not None and dias_carrera <= 7):
+            long_cap_eff = 40
+        elif is_deload:
+            long_cap_eff = max(60, int(round(long_cap * 0.80)))
+        else:
+            long_cap_eff = long_cap
         long_dur, larga_adj_km = _estimate_session_duration_min(
             larga_km,
             "suave",
             session_thresh_sec,
             fallback_pace_sec,
-            max_min_cap=(45 if has_injury else (40 if is_deload or phase == "post_carrera" else long_cap)),
+            max_min_cap=long_cap_eff,
         )
+        race_elev_target = int(mtn_plan.get("race_elev_gain_m") or cfg.get("elevation_gain_m") or 600)
+        high_elev_trail = race_elev_target >= 1000
         if is_mountain:
             long_elev_m = int(mtn_plan.get("long_run_elev_m") or 0)
             if has_injury or phase == "post_carrera":
@@ -3081,11 +3108,18 @@ def _construir_plan_semanal(
                 long_detail = "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación."
                 long_elev_m = 0
             elif mtn_plan.get("has_outdoor_hills", True):
-                long_title = f"Tirada Montaña {plan_tag} ({long_dur} min · +{long_elev_m} m D+)"
-                long_detail = (
-                    f"Subidas largas con caminar rápido en pendiente fuerte y bajada técnica progresiva · "
-                    f"{spec['label']} ({cycle_info['phase_label']})."
-                )
+                if high_elev_trail:
+                    long_title = f"Tirada Alta Montaña {plan_tag} ({long_dur} min · +{long_elev_m} m D+)"
+                    long_detail = (
+                        f"Subidas largas sostenidas con caminar rápido en pendiente fuerte (power-hiking) "
+                        f"y bajada técnica prolongada · Pico carrera {race_elev_target} m D+."
+                    )
+                else:
+                    long_title = f"Tirada Trail Corrible {plan_tag} ({long_dur} min · +{long_elev_m} m D+)"
+                    long_detail = (
+                        f"Terreno ondulado ágil con transiciones subida-llano y bajada fluida controlada · "
+                        f"Pico carrera {race_elev_target} m D+."
+                    )
             else:
                 alt_lbl = (
                     "Cinta/Escaleras"
@@ -3171,14 +3205,26 @@ def _construir_plan_semanal(
                 q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, None, fallback_pace_sec, max_min_cap=max_min_day)
                 if mtn_plan.get("has_outdoor_hills", True):
                     if phase == "base":
-                        q_title = f"Cuestas Cortas & Fuerza ({q_dur} min · +{hill_elev_m} m D+)"
-                        q_detail = "Cuestas cortas explosivas (8–10 × 20–30 s) con bajada suave controlada + caminar rápido en pendiente."
+                        if high_elev_trail:
+                            q_title = f"Cuestas Sostenidas & Power-Hiking ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Subidas continuas en pendiente media-fuerte alternando trote y caminar rápido + bajada controlada."
+                        else:
+                            q_title = f"Cuestas Cortas & Agilidad ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Cuestas cortas explosivas (8–10 × 20–30 s) con bajada suave y transiciones rápidas al llano."
                     elif phase == "construccion":
-                        q_title = f"Subidas Largas & Bajada Progresiva ({q_dur} min · +{hill_elev_m} m D+)"
-                        q_detail = "Series de subida sostenida en Z3–Z4 (por pulso/RPE) + técnica de bajada progresiva."
+                        if high_elev_trail:
+                            q_title = f"Subidas Largas & Power-Hiking ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Bloques largos de subida sostenida en Z3–Z4 (RPE/pulso) + técnica de bajada prolongada."
+                        else:
+                            q_title = f"Cambios en Terreno Ondulado ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Repeticiones en cuestas corribles (Z3–Z4 por pulso/RPE) + bajadas fluidas."
                     else:
-                        q_title = f"Simulación Montaña & Bajada Técnica ({q_dur} min · +{hill_elev_m} m D+)"
-                        q_detail = "Subidas largas en pendiente + caminar rápido en tramos duros + bloques de bajada progresiva."
+                        if high_elev_trail:
+                            q_title = f"Simulación Alta Montaña & Bajada Técnica ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Subidas largas en pendiente dura + caminar rápido en tramos >15 % + bloques de bajada técnica."
+                        else:
+                            q_title = f"Simulación Trail Corrible ({q_dur} min · +{hill_elev_m} m D+)"
+                            q_detail = "Ritmo sostenido en subidas moderadas + transiciones rápidas en llano y bajada."
                 else:
                     alt_lbl = (
                         "Cinta Inclinada / Escaleras"
@@ -3409,6 +3455,8 @@ def _construir_plan_semanal(
             "cambios_respecto_semana_anterior": change_txt,
             "preparacion_insuficiente": cycle_info["insufficient_prep"],
             "elevation_gain_target_m": elev_target_out,
+            "pico_desnivel_objetivo_m": mtn_plan.get("peak_elev_target_m"),
+            "desnivel_proyectado_m": mtn_plan.get("projected_peak_elev_m"),
             "reajuste_desnivel": mtn_plan.get("reajuste_desnivel"),
         },
         "elevation_gain_target_m": elev_target_out,

@@ -217,6 +217,22 @@ def compute_athlete_state(
     bike_km_weekly_avg_4w = round(sum(float(a.get("distance_km") or 0.0) for a in bikes_28d) / 4.0, 1)
     strength_weekly_avg_4w = round(len(strength_28d) / 4.0, 2)
 
+    # Semanas consecutivas reales de carga previas (bloques de 7 días hacia atrás desde ayer)
+    consecutive_load_weeks = 0
+    for w_idx in range(8):
+        w_end = (today - timedelta(days=1 + w_idx * 7)).isoformat()
+        w_start = (today - timedelta(days=7 + w_idx * 7)).isoformat()
+        w_runs = [
+            a for a in runs_56d
+            if w_start <= str(a.get("start_date") or "")[:10] <= w_end
+        ]
+        w_run_km = sum(float(a.get("distance_km") or 0.0) for a in w_runs)
+        w_run_min = sum(float(a.get("duration_min") or 0.0) for a in w_runs)
+        if w_runs and (w_run_km >= 3.0 or w_run_min >= 20.0):
+            consecutive_load_weeks += 1
+        else:
+            break
+
     # 2. Carga CTL / ATL / TSB (EWMA) y eficiencia aeróbica
     summaries = database.get_daily_summaries(date_from=d_120d, date_to=today_str)
     ewma = analytics_engine.compute_training_load_ewma(summaries, ref_date=today, output_days=42)
@@ -410,6 +426,7 @@ def compute_athlete_state(
             "elev_gain_weekly_avg_8w_m": elev_weekly_avg_8w,
             "bike_weekly_avg_4w_km": bike_km_weekly_avg_4w,
             "strength_weekly_avg_4w": strength_weekly_avg_4w,
+            "consecutive_load_weeks": consecutive_load_weeks,
             "total_activities_8w": len(acts_56d),
         },
         "fatiga": {

@@ -218,6 +218,121 @@ class TestPhase5RemoteSyncAndCleanup(unittest.TestCase):
             self.assertEqual(mock_del.call_count, 0)
             self.assertEqual(mock_push.call_count, 0)
 
+    def test_05_intervals_simulated_integration_dry_run_no_network(self):
+        """Test de integración simulado (nivel HTTP requests, sin red):
+        - Evento obsoleto aaronfit:weekly futuro aparece en dry-run
+        - Evento manual (sin prefijo), evento pasado y día completado nunca aparecen
+        """
+        from unittest.mock import MagicMock
+
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        today_str = today.isoformat()
+        past_str = (today - timedelta(days=2)).isoformat()
+        future_active = (today + timedelta(days=1)).isoformat() if today.weekday() < 6 else today_str
+        future_obsolete = (today + timedelta(days=2)).isoformat() if today.weekday() < 5 else today_str
+        if future_obsolete in (today_str, future_active):
+            self.skipTest("Requiere al menos 2 días futuros dentro de la semana actual")
+
+        # Actividad real completada hoy para que _refresh_locked_plan_progress mantenga completado=True
+        database.upsert_activities([{
+            "id": "p5_done_today",
+            "fuente": "Garmin Connect",
+            "tipo": "Carrera",
+            "nombre": "Rodaje Hoy",
+            "fecha": f"{today_str}T07:30:00",
+            "distancia_km": 6.0,
+            "duracion_min": 33.0,
+        }], user_id="aaron")
+
+        dias = []
+        for i in range(7):
+            d_str = (monday + timedelta(days=i)).isoformat()
+            if d_str == future_active:
+                dias.append({
+                    "dia": f"Dia {i+1}",
+                    "fecha": d_str,
+                    "franja": "s1",
+                    "local_session_id": plan_config.build_weekly_session_id(d_str, "s1"),
+                    "tipo": "Carrera",
+                    "titulo": "Sesión Activa",
+                    "detalle": "Z2",
+                    "duracion_min": 40,
+                    "completado": False,
+                    "cancelado": False,
+                    "phases": [{"name": "Z2", "type": "WORK", "duration_seconds": 2400}],
+                })
+            elif d_str == today_str:
+                dias.append({
+                    "dia": f"Dia {i+1}",
+                    "fecha": d_str,
+                    "franja": "s1",
+                    "local_session_id": plan_config.build_weekly_session_id(d_str, "s1"),
+                    "tipo": "Carrera",
+                    "titulo": "Sesión Hoy",
+                    "detalle": "Z2",
+                    "duracion_min": 33,
+                    "completado": True,
+                    "cancelado": False,
+                })
+            else:
+                dias.append({
+                    "dia": f"Dia {i+1}",
+                    "fecha": d_str,
+                    "franja": "s1",
+                    "local_session_id": plan_config.build_weekly_session_id(d_str, "s1"),
+                    "tipo": "Descanso",
+                    "titulo": "Descanso",
+                    "detalle": "",
+                    "duracion_min": 0,
+                    "completado": False,
+                    "cancelado": False,
+                })
+        database.set_setting("locked_weekly_plan", json.dumps({"semana_inicio": monday.isoformat(), "dias": dias}))
+
+        simulated_remote = [
+            # 1. Evento obsoleto aaronfit:weekly futuro (día ahora es Descanso) -> DEBE aparecer
+            {"id": 9001, "external_id": f"aaronfit:weekly:{future_obsolete}:s1", "start_date_local": f"{future_obsolete}T08:00:00", "name": "Obsoleto Futuro"},
+            # 2. Evento activo aaronfit:weekly futuro -> NO aparece
+            {"id": 9002, "external_id": f"aaronfit:weekly:{future_active}:s1", "start_date_local": f"{future_active}T08:00:00", "name": "Activo"},
+            # 3. Evento manual sin prefijo aaronfit -> NUNCA aparece
+            {"id": 9003, "external_id": "", "start_date_local": f"{future_obsolete}T18:00:00", "name": "Entreno Manual"},
+            # 4. Evento pasado aaronfit:weekly -> NUNCA aparece
+            {"id": 9004, "external_id": f"aaronfit:weekly:{past_str}:s1", "start_date_local": f"{past_str}T08:00:00", "name": "Pasado"},
+            # 5. Día completado hoy -> NUNCA aparece
+            {"id": 9005, "external_id": f"aaronfit:weekly:{today_str}:s1", "start_date_local": f"{today_str}T08:00:00", "name": "Completado Hoy"},
+        ]
+
+        def _fake_resp(payload):
+            r = MagicMock()
+            r.ok = True
+            r.status_code = 200
+            r.content = b"1"
+            r.json.return_value = payload
+            return r
+
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+
+        with patch("device_providers.requests.get", return_value=_fake_resp(simulated_remote)) as mock_get, \
+             patch("device_providers.requests.post", return_value=_fake_resp([{"id": "9002", "external_id": f"aaronfit:weekly:{future_active}:s1"}])) as mock_post, \
+             patch("device_providers.requests.delete") as mock_del:
+            prev = client.get("/api/training/sync-cleanup-preview")
+            self.assertEqual(prev.status_code, 200)
+            pdata = prev.json()
+            self.assertTrue(pdata["dry_run"])
+            self.assertEqual([c["event_id"] for c in pdata["candidates"]], [9001])
+
+            sync_resp = client.post("/api/training/sync-garmin-calendar")
+            self.assertEqual(sync_resp.status_code, 200)
+            sm = sync_resp.json()["sync_summary"]
+            self.assertTrue(sm["delete_dry_run"])
+            self.assertEqual(sm["deleted_count"], 0)
+            self.assertEqual([c["event_id"] for c in sm["obsolete_delete_candidates"]], [9001])
+            self.assertGreaterEqual(mock_get.call_count, 2)
+            self.assertEqual(mock_post.call_count, 1)
+            self.assertEqual(mock_del.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

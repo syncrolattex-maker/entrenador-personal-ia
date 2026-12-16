@@ -155,12 +155,12 @@ class TestPhase4MountainElevation(unittest.TestCase):
         self.assertTrue("Cinta" in run_titles or "Escaleras" in run_titles)
 
     def test_05_real_elevation_gain_compared_and_adjusted(self):
-        _seed_running_history(weeks=6, weekly_km=28.0, weekly_elev_m=400.0, this_week_elev_m=700.0)
+        _seed_running_history(weeks=6, weekly_km=28.0, weekly_elev_m=400.0, this_week_elev_m=900.0)
         history = main._load_activities_history_window(days=60, user_id="aaron")
         plan = main._construir_plan_semanal(
             history, None, goal_cfg=self._base_mtn_cfg(days_to_race=63, elev_m=900), user_id="aaron"
         )
-        self.assertEqual(plan["week_progress"]["elev_gain_m"], 700)
+        self.assertEqual(plan["week_progress"]["elev_gain_m"], 900)
         self.assertEqual(plan["weekly_compliance"]["elev_pct"], 100)
         self.assertIsNotNone(plan["transparency"]["reajuste_desnivel"])
         self.assertIn("supera el objetivo", plan["transparency"]["reajuste_desnivel"])
@@ -176,6 +176,33 @@ class TestPhase4MountainElevation(unittest.TestCase):
             self.assertEqual(d.get("desnivel_objetivo_m", 0), 0)
             self.assertNotIn("Cuestas", d["titulo"])
             self.assertNotIn("Bajada", d["titulo"])
+
+    def test_07_same_low_base_600_vs_1400_differs_in_warning_peak_and_session_type_from_base(self):
+        # Misma base baja (200 m/sem) en fase BASE (16 semanas = 112 días para 21k_mtn)
+        _seed_running_history(weeks=6, weekly_km=26.0, weekly_elev_m=200.0)
+        history = main._load_activities_history_window(days=60, user_id="aaron")
+
+        p600 = main._construir_plan_semanal(
+            history, None, goal_cfg=self._base_mtn_cfg(days_to_race=112, elev_m=600), user_id="aaron"
+        )
+        p1400 = main._construir_plan_semanal(
+            history, None, goal_cfg=self._base_mtn_cfg(days_to_race=112, elev_m=1400), user_id="aaron"
+        )
+
+        self.assertEqual(p600["phase"], "base")
+        self.assertEqual(p1400["phase"], "base")
+        # 1. Aviso desde fase base para 1400 m (200 * 1.13^10 ~ 679 < 1400), no para 600 m (679 >= 600)
+        self.assertFalse(any("Base de desnivel insuficiente" in w for w in p600["warnings"]))
+        self.assertTrue(any("Base de desnivel insuficiente" in w for w in p1400["warnings"]))
+        # 2. Objetivo de pico distinto
+        self.assertEqual(p600["transparency"]["pico_desnivel_objetivo_m"], 600)
+        self.assertEqual(p1400["transparency"]["pico_desnivel_objetivo_m"], 1400)
+        # 3. Tipo de sesión distinto incluso con la misma subida semanal limitada
+        titles_600 = " | ".join(d["titulo"] for d in p600["dias"] if d["tipo"] == "Carrera")
+        titles_1400 = " | ".join(d["titulo"] for d in p1400["dias"] if d["tipo"] == "Carrera")
+        self.assertNotEqual(titles_600, titles_1400)
+        self.assertIn("Trail Corrible", titles_600)
+        self.assertIn("Alta Montaña", titles_1400)
 
 
 if __name__ == "__main__":

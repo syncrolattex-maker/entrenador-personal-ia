@@ -194,6 +194,81 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
             self.assertNotIn("series", d["titulo"].lower())
             self.assertNotIn("umbral", d["titulo"].lower())
 
+    def test_06_periodic_deload_prerequisites_positive_tsb_and_long_run_floor(self):
+        today = date.today()
+        # A. < 3 semanas de carga reales -> NO aplica descarga periódica (pero SÍ mantiene taper)
+        self._seed_weekly_km(24.0, weeks=2)
+        cfg_49 = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=49)).isoformat(),
+        })
+        p_no_hist_deload = main._construir_plan_semanal([], None, goal_cfg=cfg_49)
+        self.assertFalse(p_no_hist_deload["deload_applied"])
+        self.assertNotEqual(p_no_hist_deload["phase"], "descarga")
+
+        cfg_taper = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=14)).isoformat(),
+        })
+        p_taper = main._construir_plan_semanal([], None, goal_cfg=cfg_taper)
+        self.assertTrue(p_taper["deload_applied"])
+        self.assertEqual(p_taper["phase"], "descarga")
+
+        # B. >= 3 semanas de carga + TSB positivo + fecha lejana -> NO aplica descarga periódica
+        self._seed_weekly_km(28.0, weeks=6)
+        conn = database._get_conn()
+        try:
+            cur = conn.cursor()
+            for i in range(42):
+                d_s = (today - timedelta(days=i)).isoformat()
+                # Carga alta hace 3-6 semanas y muy baja últimos 7 días -> TSB positivo
+                tss = 80.0 if i >= 10 else 10.0
+                cur.execute(
+                    "INSERT OR REPLACE INTO daily_summaries (date, relative_effort) VALUES (?, ?)",
+                    (d_s, tss),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 42k: taper=3, 11 semanas (77d) -> weeks_before_taper=8 (%4==0) pero lejos y TSB > 0
+        cfg_far = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=77)).isoformat(),
+        })
+        p_far = main._construir_plan_semanal([], None, goal_cfg=cfg_far)
+        self.assertGreater(p_far["athlete_state"]["fatiga"]["tsb"], 0.0)
+        self.assertFalse(p_far["deload_applied"])
+
+        # C. Descarga periódica válida (TSB <= 0, >= 3 sem carga): recorte 15-25% y larga >= 70% de reciente/carga
+        conn = database._get_conn()
+        try:
+            cur = conn.cursor()
+            for i in range(14):
+                d_s = (today - timedelta(days=i)).isoformat()
+                cur.execute(
+                    "INSERT OR REPLACE INTO daily_summaries (date, relative_effort) VALUES (?, ?)",
+                    (d_s, 95.0),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        cfg_del = plan_config.validate_and_normalize_goal_config({
+            "discipline": "42k",
+            "race_date": (today + timedelta(days=49)).isoformat(),
+        })
+        cfg_del["last_load_week_km"] = 36.0
+        cfg_del["last_load_long_km"] = 14.0
+        p_del = main._construir_plan_semanal([], None, goal_cfg=cfg_del)
+        self.assertTrue(p_del["deload_applied"])
+        ratio = p_del["objetivo_km_carrera"] / 36.0
+        self.assertGreaterEqual(ratio, 0.75)
+        self.assertLessEqual(ratio, 0.85)
+        long_day = [d for d in p_del["dias"] if "Tirada" in d["titulo"]][0]
+        # 70% de 14.0 km = 9.8 km (y nunca < 70% de longest_run_km_8w = 14.0)
+        self.assertGreaterEqual(long_day["distancia_km"], round(14.0 * 0.70, 1) - 0.2)
+        self.assertLessEqual(long_day["distancia_km"], round(14.0 * 0.80, 1) + 0.2)
+
 
 if __name__ == "__main__":
     unittest.main()
