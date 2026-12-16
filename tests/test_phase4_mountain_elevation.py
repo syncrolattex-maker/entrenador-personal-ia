@@ -204,6 +204,41 @@ class TestPhase4MountainElevation(unittest.TestCase):
         self.assertIn("Trail Corrible", titles_600)
         self.assertIn("Alta Montaña", titles_1400)
 
+    def test_08_21k_mtn_long_run_never_below_85min_when_recent_is_95min(self):
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        acts = []
+        for w in range(1, 5):
+            w_mon = monday - timedelta(days=7 * w)
+            acts.append({
+                "id": f"mtn95_{w}_1",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje",
+                "fecha": f"{(w_mon + timedelta(days=2)).isoformat()}T08:00:00",
+                "distancia_km": 6.0,
+                "duracion_min": 42.0,
+                "desnivel_m": 150.0,
+            })
+            acts.append({
+                "id": f"mtn95_{w}_2",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Larga Trail",
+                "fecha": f"{(w_mon + timedelta(days=5)).isoformat()}T08:00:00",
+                "distancia_km": 10.0,
+                "duracion_min": 95.0,
+                "desnivel_m": 300.0,
+            })
+        database.upsert_activities(acts, user_id="aaron")
+
+        history = main._load_activities_history_window(days=60, user_id="aaron")
+        plan = main._construir_plan_semanal(
+            history, None, goal_cfg=self._base_mtn_cfg(days_to_race=63, elev_m=1400), user_id="aaron"
+        )
+        long_day = [d for d in plan["dias"] if "Tirada" in d["titulo"]][0]
+        self.assertGreaterEqual(long_day["duracion_min"], 85)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2510,6 +2510,7 @@ def _save_unified_goal_config(cfg: dict) -> dict:
 
 
 def _calcular_fase_y_tendencia(history: List[dict], carrera_obj: Optional[dict]) -> dict:
+    import math
     from datetime import date, datetime, timedelta
     today = date.today()
     d14 = today - timedelta(days=14)
@@ -2794,6 +2795,7 @@ def _construir_plan_semanal(
     goal_cfg: Optional[dict] = None,
     user_id: str = "aaron",
 ) -> dict:
+    import math
     from datetime import date, datetime, timedelta
     today = date.today()
     today_str = today.isoformat()
@@ -2952,21 +2954,39 @@ def _construir_plan_semanal(
     goal_bike_km = float(cfg.get("goal_bike_km") if cfg.get("goal_bike_km") is not None else spec["default_bike_km"])
     goal_strength_sessions = int(cfg.get("goal_strength_sessions") if cfg.get("goal_strength_sessions") is not None else 2)
 
-    max_long_pct = round(effective_weekly_km * 0.45, 1)
-    max_long_cap = float(spec["max_long_km"]) if spec.get("max_long_km") else max_long_pct
+    max_long_cap = (
+        float(spec["max_long_km"])
+        if spec.get("max_long_km")
+        else round(max_wk_km * 0.45, 1)
+    )
     recent_longest_km = float(base_vol.get("longest_run_km_8w") or 0.0)
+    recent_longest_min = float(base_vol.get("longest_run_min_8w") or 0.0)
     prev_load_long_km = float(cfg.get("last_load_long_km") or 0.0)
+    prev_load_long_min = float(cfg.get("last_load_long_min") or 0.0)
+
     if cycle_info["is_periodic_deload"] or (is_taper and (dias_carrera is None or dias_carrera > 7)):
         ref_long = prev_load_long_km if prev_load_long_km > 0 else max(recent_longest_km, round(base_weekly_km * 0.38, 1))
         target_deload_long = round(ref_long * 0.75, 1)
         floor_recent = round(recent_longest_km * 0.70, 1) if recent_longest_km > 0 else 0.0
         ceil_load = round(ref_long * 0.80, 1) if prev_load_long_km > 0 else max_long_cap
-        larga_km = max(floor_recent, min(ceil_load, target_deload_long))
-        larga_km = min(max_long_cap, round(effective_weekly_km * 0.65, 1), larga_km) if effective_weekly_km > 0 else 0.0
+        larga_km = min(max_long_cap, max(floor_recent, min(ceil_load, target_deload_long)))
+        if not cfg.get("manual_run_km") and larga_km > round(effective_weekly_km * 0.45, 1) and effective_weekly_km > 0:
+            effective_weekly_km = min(max_wk_km, round(max(effective_weekly_km, larga_km / 0.45), 1))
+        if effective_weekly_km > 0 and larga_km > round(effective_weekly_km * 0.45, 1):
+            larga_km = round(effective_weekly_km * 0.45, 1)
+    elif not is_deload and phase != "post_carrera" and not has_injury:
+        if recent_longest_km > 0:
+            target_long = round(recent_longest_km * (0.90 if fat_estado == "alta" else 1.02), 1)
+            larga_km = min(max_long_cap, target_long)
+            if not cfg.get("manual_run_km") and larga_km > round(effective_weekly_km * 0.45, 1):
+                effective_weekly_km = min(max_wk_km, round(max(effective_weekly_km, larga_km / 0.45), 1))
+            if larga_km > round(effective_weekly_km * 0.45, 1):
+                larga_km = round(effective_weekly_km * 0.45, 1)
+        else:
+            larga_km = min(max_long_cap, round(effective_weekly_km * 0.45, 1), round(effective_weekly_km * 0.38, 1))
+        cfg["last_load_long_km"] = larga_km
     else:
-        larga_km = min(max_long_cap, max_long_pct, round(effective_weekly_km * 0.38, 1))
-        if not is_deload and phase != "post_carrera" and not has_injury:
-            cfg["last_load_long_km"] = larga_km
+        larga_km = min(max_long_cap, round(effective_weekly_km * 0.45, 1), round(effective_weekly_km * 0.38, 1))
     rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
     rodaje_km = round(rem_km * 0.50, 1)
     calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
@@ -3099,6 +3119,22 @@ def _construir_plan_semanal(
             fallback_pace_sec,
             max_min_cap=long_cap_eff,
         )
+        if not is_deload and phase != "post_carrera" and not has_injury and recent_longest_min > 0:
+            min_floor_90 = int(math.ceil(recent_longest_min * 0.90))
+            min_ceil_110 = int(math.floor(recent_longest_min * 1.10))
+            if is_mountain:
+                target_mtn_min = int(round(recent_longest_min * (0.90 if fat_estado == "alta" else 1.05)))
+                long_dur = min(long_cap_eff, max(min(long_cap_eff, min_floor_90), min(min_ceil_110, max(long_dur, target_mtn_min))))
+            else:
+                long_dur = min(long_cap_eff, max(long_dur, min(long_cap_eff, min_floor_90)))
+            cfg["last_load_long_min"] = long_dur
+        elif (cycle_info["is_periodic_deload"] or (is_taper and (dias_carrera is None or dias_carrera > 7))) and (recent_longest_min > 0 or prev_load_long_min > 0):
+            ref_min = prev_load_long_min if prev_load_long_min > 0 else recent_longest_min
+            deload_min_target = int(round(ref_min * 0.75))
+            deload_min_floor = int(round(recent_longest_min * 0.70)) if recent_longest_min > 0 else 0
+            deload_min_ceil = int(round(ref_min * 0.80))
+            if is_mountain:
+                long_dur = min(long_cap_eff, max(deload_min_floor, min(deload_min_ceil, deload_min_target)))
         race_elev_target = int(mtn_plan.get("race_elev_gain_m") or cfg.get("elevation_gain_m") or 600)
         high_elev_trail = race_elev_target >= 1000
         if is_mountain:

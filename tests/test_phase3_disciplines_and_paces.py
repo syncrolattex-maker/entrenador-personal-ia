@@ -269,6 +269,54 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         self.assertGreaterEqual(long_day["distancia_km"], round(14.0 * 0.70, 1) - 0.2)
         self.assertLessEqual(long_day["distancia_km"], round(14.0 * 0.80, 1) + 0.2)
 
+    def test_07_long_run_anchored_to_10km_95min_and_consecutive_load_weeks_rules(self):
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        # Semanas w=2,3,4 de carga (>= 2 salidas, >= 70% media 4w), w=1 floja (1 salida de 3 km)
+        # y una tirada larga reciente de 10 km / 95 min
+        acts = []
+        for w in (2, 3, 4):
+            w_mon = monday - timedelta(days=7 * w)
+            acts.append({
+                "id": f"lw_{w}_1",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje",
+                "fecha": f"{(w_mon + timedelta(days=1)).isoformat()}T08:00:00",
+                "distancia_km": 6.0,
+                "duracion_min": 40.0,
+            })
+            acts.append({
+                "id": f"lw_{w}_2",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Tirada Larga",
+                "fecha": f"{(w_mon + timedelta(days=5)).isoformat()}T08:00:00",
+                "distancia_km": 10.0,
+                "duracion_min": 95.0,
+            })
+        # w=1 floja (no pone a 0 porque w=2,3,4 fueron de carga)
+        acts.append({
+            "id": "lw_1_weak",
+            "fuente": "Garmin Connect",
+            "tipo": "Carrera",
+            "nombre": "Suave",
+            "fecha": f"{(monday - timedelta(days=5)).isoformat()}T08:00:00",
+            "distancia_km": 3.0,
+            "duracion_min": 22.0,
+        })
+        database.upsert_activities(acts, user_id="aaron")
+
+        cfg = plan_config.validate_and_normalize_goal_config({
+            "discipline": "21k",
+            "race_date": (today + timedelta(days=70)).isoformat(),
+        })
+        p = main._construir_plan_semanal([], None, goal_cfg=cfg)
+        self.assertGreaterEqual(p["athlete_state"]["base_volumen"]["consecutive_load_weeks"], 3)
+        long_day = [d for d in p["dias"] if "Tirada" in d["titulo"]][0]
+        self.assertGreaterEqual(long_day["distancia_km"], 9.0)
+        self.assertGreaterEqual(long_day["duracion_min"], 85)
+
 
 if __name__ == "__main__":
     unittest.main()

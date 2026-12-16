@@ -217,21 +217,39 @@ def compute_athlete_state(
     bike_km_weekly_avg_4w = round(sum(float(a.get("distance_km") or 0.0) for a in bikes_28d) / 4.0, 1)
     strength_weekly_avg_4w = round(len(strength_28d) / 4.0, 2)
 
-    # Semanas consecutivas reales de carga previas (bloques de 7 días hacia atrás desde ayer)
-    consecutive_load_weeks = 0
-    for w_idx in range(8):
-        w_end = (today - timedelta(days=1 + w_idx * 7)).isoformat()
-        w_start = (today - timedelta(days=7 + w_idx * 7)).isoformat()
+    # Semanas consecutivas reales de carga previas (semanas lunes-domingo, igual que el plan)
+    # Cuenta como carga si llega al >= 70 % de la media de 4 semanas y tiene >= 2 salidas.
+    # Una semana floja (w=1) no pone a 0 el contador si las 3 anteriores (w=2,3,4) eran de carga.
+    monday = today - timedelta(days=today.weekday())
+    min_load_km = round(run_weekly_avg_4w * 0.70, 2) if run_weekly_avg_4w > 0 else 3.0
+
+    def _is_load_week(week_offset: int) -> bool:
+        w_mon = monday - timedelta(days=7 * week_offset)
+        w_sun = w_mon + timedelta(days=6)
         w_runs = [
             a for a in runs_56d
-            if w_start <= str(a.get("start_date") or "")[:10] <= w_end
+            if w_mon.isoformat() <= str(a.get("start_date") or "")[:10] <= w_sun.isoformat()
         ]
-        w_run_km = sum(float(a.get("distance_km") or 0.0) for a in w_runs)
-        w_run_min = sum(float(a.get("duration_min") or 0.0) for a in w_runs)
-        if w_runs and (w_run_km >= 3.0 or w_run_min >= 20.0):
+        w_km = sum(float(a.get("distance_km") or 0.0) for a in w_runs)
+        return len(w_runs) >= 2 and w_km >= min_load_km
+
+    consecutive_load_weeks = 0
+    if _is_load_week(1):
+        for w_idx in range(1, 8):
+            if _is_load_week(w_idx):
+                consecutive_load_weeks += 1
+            else:
+                break
+        if _is_load_week(0):
             consecutive_load_weeks += 1
-        else:
-            break
+    else:
+        # Semana floja en w=1: si las 3 anteriores (w=2,3,4) eran de carga, no se pone a 0
+        if _is_load_week(2) and _is_load_week(3) and _is_load_week(4):
+            for w_idx in range(2, 8):
+                if _is_load_week(w_idx):
+                    consecutive_load_weeks += 1
+                else:
+                    break
 
     # 2. Carga CTL / ATL / TSB (EWMA) y eficiencia aeróbica
     summaries = database.get_daily_summaries(date_from=d_120d, date_to=today_str)
