@@ -458,6 +458,37 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         self.assertEqual(st_2["base_volumen"]["ref_long_run_km_8w"], 11.4)
         self.assertEqual(st_2["base_volumen"]["ref_long_run_min_8w"], 95.0)
 
+    def test_10_ref_long_run_excludes_current_in_progress_week(self):
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        acts = [
+            # Semana en curso (w_off=0): solo un rodaje de 3.6 km
+            {
+                "id": "cur_wk_easy",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Rodaje Hoy",
+                "fecha": f"{monday.isoformat()}T08:00:00",
+                "distancia_km": 3.6,
+                "duracion_min": 23.0,
+            }
+        ]
+        # 3 semanas previas completas (w_off=1,2,3) con largas de 10, 10 y 9 km
+        for idx, l_km in enumerate([10.0, 10.0, 9.0], start=1):
+            w_mon = monday - timedelta(days=7 * idx)
+            acts.append({
+                "id": f"prev_l_{idx}",
+                "fuente": "Garmin Connect",
+                "tipo": "Carrera",
+                "nombre": "Tirada Larga",
+                "fecha": f"{(w_mon + timedelta(days=5)).isoformat()}T08:00:00",
+                "distancia_km": l_km,
+                "duracion_min": l_km * 6.0,
+            })
+        database.upsert_activities(acts, user_id="aaron")
+        st = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
+        self.assertEqual(st["base_volumen"]["ref_long_run_km_8w"], 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

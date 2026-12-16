@@ -209,12 +209,12 @@ def compute_athlete_state(
     longest_run_km_8w = round(max((float(a.get("distance_km") or 0.0) for a in runs_56d), default=0.0), 1)
     longest_run_min_8w = round(max((float(a.get("duration_min") or 0.0) for a in runs_56d), default=0.0), 1)
 
-    # Larga de referencia: mediana de las últimas 3-4 largas semanales (últimas 8 sem); si < 3, 0.95 x máximo
+    # Larga de referencia: mediana de las últimas 3-4 largas semanales completas (w_off 1..8, sin semana en curso); si < 3, 0.95 x máximo
     import statistics as _stats
     monday_ref = today - timedelta(days=today.weekday())
     weekly_long_kms: List[float] = []
     weekly_long_mins: List[float] = []
-    for w_off in range(8):
+    for w_off in range(1, 9):
         w_m = (monday_ref - timedelta(days=7 * w_off)).isoformat()
         w_s = (monday_ref - timedelta(days=7 * w_off) + timedelta(days=6)).isoformat()
         w_r = [a for a in runs_56d if w_m <= str(a.get("start_date") or "")[:10] <= w_s]
@@ -225,8 +225,10 @@ def compute_athlete_state(
         ref_long_run_km_8w = round(float(_stats.median(weekly_long_kms[:4])), 1)
         ref_long_run_min_8w = round(float(_stats.median(weekly_long_mins[:4])), 1)
     else:
-        ref_long_run_km_8w = round(longest_run_km_8w * 0.95, 1)
-        ref_long_run_min_8w = round(longest_run_min_8w * 0.95, 1)
+        max_km_comp = max(weekly_long_kms) if weekly_long_kms else longest_run_km_8w
+        max_min_comp = max(weekly_long_mins) if weekly_long_mins else longest_run_min_8w
+        ref_long_run_km_8w = round(max_km_comp * 0.95, 1)
+        ref_long_run_min_8w = round(max_min_comp * 0.95, 1)
 
     elev_4w = round(sum(float(a.get("elevation_gain") or 0.0) for a in runs_28d), 1)
     elev_8w = round(sum(float(a.get("elevation_gain") or 0.0) for a in runs_56d), 1)
