@@ -3015,6 +3015,78 @@ function renderAthleteStateCard(plan) {
     propRow.appendChild(btn);
     box.appendChild(propRow);
   }
+  renderPlanRoadmapCard(plan);
+}
+
+function renderPlanRoadmapCard(plan) {
+  const card = document.getElementById("plan-roadmap-card");
+  if (!card) return;
+  const rm = plan && plan.roadmap;
+  const wks = rm && Array.isArray(rm.weeks) ? rm.weeks : [];
+  if (wks.length === 0) {
+    card.style.display = "none";
+    card.innerHTML = "";
+    return;
+  }
+  card.innerHTML = "";
+  card.style.display = "block";
+
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.className = "body-xs tabular-num";
+  summary.style.cursor = "pointer";
+  summary.style.fontWeight = "700";
+  const peakElevTxt = rm.projected_peak_elev_m ? ` · Pico D+: ${rm.projected_peak_elev_m} m` : "";
+  const viableTxt = rm.viable === false ? " · ⚠️ Viabilidad ajustada" : "";
+  summary.textContent = `🗺️ Hoja de ruta (${wks.length} semanas) · Pico proyectado: ${rm.projected_peak_km} km/sem (larga ${rm.projected_peak_long_km} km)${peakElevTxt}${viableTxt}`;
+  details.appendChild(summary);
+
+  const table = document.createElement("table");
+  table.className = "body-xs tabular-num";
+  table.style.width = "100%";
+  table.style.marginTop = "8px";
+  table.style.borderCollapse = "collapse";
+
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["Sem", "Fase", "Volumen", "Larga", "D+", "Salidas", "Tipo"].forEach((col) => {
+    const th = document.createElement("th");
+    th.style.textAlign = "left";
+    th.style.padding = "4px 6px";
+    th.style.borderBottom = "1px solid #ECECEA";
+    th.textContent = col;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  wks.forEach((w) => {
+    const tr = document.createElement("tr");
+    const largaTxt = w.phase === "carrera"
+      ? `🏁 Carrera ${w.race_km || w.target_km} km`
+      : `${w.target_long_km} km`;
+    const cells = [
+      `S${w.week_num} (${String(w.semana_inicio || "").slice(5)})`,
+      w.phase_label || w.phase || "—",
+      `${w.target_km} km`,
+      largaTxt,
+      w.target_elev_m != null ? `${w.target_elev_m} m` : "—",
+      String(w.sessions_count || "—"),
+      w.note || (w.is_taper ? "Taper" : (w.is_deload ? "Descarga" : "Carga"))
+    ];
+    cells.forEach((val) => {
+      const td = document.createElement("td");
+      td.style.padding = "4px 6px";
+      td.style.borderBottom = "1px solid #F5F5F4";
+      td.textContent = val;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  details.appendChild(table);
+  card.appendChild(details);
 }
 
 const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);
@@ -3339,6 +3411,151 @@ async function toggleCancelPlannedDay(fecha, cancel = true) {
   } catch (e) {}
 }
 
+function _renderSyncCleanupPreviewPanel(data) {
+  const panel = document.getElementById("sync-cleanup-preview-panel");
+  if (!panel) return;
+  panel.innerHTML = "";
+  const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+
+  const title = document.createElement("div");
+  title.className = "body-xs";
+  title.style.fontWeight = "700";
+  title.style.color = "#9A3412";
+  title.style.marginBottom = "6px";
+  title.textContent = candidates.length > 0
+    ? `🧹 Revisar y limpiar antes de enviar (${candidates.length} ${candidates.length === 1 ? "evento" : "eventos"} de la app)`
+    : "✅ Revisión completada: no hay eventos antiguos ni obsoletos pendientes";
+  panel.appendChild(title);
+
+  if (candidates.length > 0) {
+    const reasonLabels = {
+      legacy_id_migration: "ID antiguo (se migrará sin duplicar)",
+      legacy_local_sync_cleanup: "Registro local antiguo (se marcará migrado)",
+      obsolete_plan_session: "Sesión futura obsoleta de la app",
+      garmin_calendar_unreadable: "Estado desconocido (calendario Garmin no legible; no se borra ni migra)"
+    };
+    const ul = document.createElement("ul");
+    ul.style.margin = "0 0 10px 16px";
+    ul.style.padding = "0";
+    ul.className = "body-xs";
+    candidates.forEach((c) => {
+      const li = document.createElement("li");
+      li.style.marginBottom = "3px";
+      const rTxt = reasonLabels[c.reason] || c.reason || "Pendiente de limpieza";
+      li.textContent = `${c.fecha || "—"} · ${c.name || c.external_id || "Sesión"} — ${rTxt}`;
+      ul.appendChild(li);
+    });
+    panel.appendChild(ul);
+  }
+  if (data?.warning) {
+    const warnEl = document.createElement("div");
+    warnEl.className = "body-xs";
+    warnEl.style.color = "#B91C1C";
+    warnEl.style.fontWeight = "600";
+    warnEl.style.marginBottom = "8px";
+    warnEl.textContent = data.warning;
+    panel.appendChild(warnEl);
+  } else if (candidates.length === 0 && data?.message) {
+    const msg = document.createElement("div");
+    msg.className = "body-xs";
+    msg.style.marginBottom = "8px";
+    msg.textContent = data.message;
+    panel.appendChild(msg);
+  }
+
+  const actions = document.createElement("div");
+  actions.style.display = "flex";
+  actions.style.gap = "8px";
+  actions.style.flexWrap = "wrap";
+
+  const hasDeletable = candidates.some((c) => c.can_delete !== false && c.status !== "desconocido");
+  if (candidates.length > 0 && hasDeletable) {
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.id = "btn-confirm-delete-and-sync";
+    btnDel.className = "btn btn-primary";
+    btnDel.style.fontSize = "0.74rem";
+    btnDel.style.padding = "6px 12px";
+    btnDel.textContent = "🗑️ Borrar y enviar";
+    btnDel.onclick = confirmDeleteAndSyncWeeklyPlan;
+    actions.appendChild(btnDel);
+  }
+
+  const btnClose = document.createElement("button");
+  btnClose.type = "button";
+  btnClose.className = "strava-chip-btn";
+  btnClose.style.fontSize = "0.74rem";
+  btnClose.style.padding = "5px 10px";
+  btnClose.textContent = "Cerrar";
+  btnClose.onclick = () => { panel.style.display = "none"; };
+  actions.appendChild(btnClose);
+
+  panel.appendChild(actions);
+  panel.style.display = "block";
+}
+
+async function previewSyncCleanup() {
+  const btn = document.getElementById("btn-preview-sync-cleanup");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Revisando...";
+  }
+  try {
+    const res = await aaronfitAuthFetch("/api/training/sync-cleanup-preview");
+    const data = await res.json();
+    _renderSyncCleanupPreviewPanel(data);
+  } catch (e) {
+    showSuccessBanner("❌ No se pudo consultar la simulación de limpieza.");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🧹 Revisar y limpiar antes de enviar";
+    }
+  }
+}
+
+async function confirmDeleteAndSyncWeeklyPlan() {
+  if (isGarminReadonlyActive()) {
+    showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
+    syncGarminReadonlyButtons();
+    return;
+  }
+  const btn = document.getElementById("btn-confirm-delete-and-sync");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Limpiando y enviando...";
+  }
+  try {
+    const res = await aaronfitAuthFetch("/api/training/sync-garmin-calendar?delete_obsolete=true", { method: "POST" });
+    const data = await res.json();
+    if (data.plan) renderWeeklyPlan(data.plan);
+    const sm = data.sync_summary || {};
+    const panel = document.getElementById("sync-cleanup-preview-panel");
+    if (panel && (!sm.errors_count || sm.errors_count === 0) && (!sm.migration_blocked_count || sm.migration_blocked_count === 0)) {
+      panel.style.display = "none";
+    }
+    if (typeof sm.checked_count === "number") {
+      const errDetail = Array.isArray(sm.errors) && sm.errors.length > 0 ? ` · ❌ ${sm.errors[0]}` : "";
+      const localMig = sm.local_migrated_count ? ` · ${sm.local_migrated_count} locales migrados` : "";
+      showSuccessBanner(
+        `📅 Limpieza y envío: ${sm.deleted_count || 0} borrados en remoto${localMig} · ${sm.uploaded_count || 0} nuevos · ` +
+        `${sm.updated_count || 0} actualizados · ${sm.scheduled_new_count || 0} programados` +
+        (sm.migration_blocked_count ? ` · 🛑 ${sm.migration_blocked_count} aún bloqueados` : "") +
+        errDetail
+      );
+    } else {
+      showSuccessBanner(data.message || "⚠️ No se pudo completar la limpieza y el envío.");
+    }
+  } catch (e) {
+    showSuccessBanner("❌ Error ejecutando limpieza y envío.");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🗑️ Borrar y enviar";
+    }
+  }
+}
+
 async function syncWeeklyPlanToGarmin() {
   if (isGarminReadonlyActive()) {
     showSuccessBanner("Garmin está en modo solo lectura. No se pueden enviar entrenamientos");
@@ -3356,6 +3573,9 @@ async function syncWeeklyPlanToGarmin() {
     if (data.plan) renderWeeklyPlan(data.plan);
     const sm = data.sync_summary;
     if (sm && typeof sm.checked_count === "number") {
+      if ((sm.migration_blocked_count || 0) > 0 || (Array.isArray(sm.obsolete_delete_candidates) && sm.obsolete_delete_candidates.length > 0)) {
+        _renderSyncCleanupPreviewPanel({ dry_run: true, candidates: sm.obsolete_delete_candidates || [] });
+      }
       showSuccessBanner(
         `📅 Garmin: ${sm.checked_count} comprobados · ${sm.already_exists_count} existentes · ` +
         `${sm.uploaded_count} nuevos · ${sm.already_scheduled_count} ya programados · ` +

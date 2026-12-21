@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=148">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=148">
-  <link rel="stylesheet" href="/theme-stitch.css?v=148">
+  <link rel="stylesheet" href="/style.css?v=150">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=150">
+  <link rel="stylesheet" href="/theme-stitch.css?v=150">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -1233,11 +1233,14 @@
             <h2 class="headline-sm" style="margin:0;">Calendario Semanal (L–D)</h2>
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <button type="button" id="btn-sync-week-garmin" class="btn btn-primary" style="font-size:0.74rem; padding:6px 12px;" onclick="syncWeeklyPlanToGarmin()">📅 Enviar a Garmin</button>
+              <button type="button" id="btn-preview-sync-cleanup" class="strava-chip-btn" style="font-size:0.74rem; padding:5px 11px;" onclick="previewSyncCleanup()">🧹 Revisar y limpiar antes de enviar</button>
               <button type="button" id="btnDiaGris" class="strava-chip-btn" style="font-size:0.74rem; padding:5px 11px;" aria-label="Generar rutina suave de 10 minutos">🔋 Día Gris (10 min)</button>
             </div>
           </div>
+          <div id="sync-cleanup-preview-panel" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#FFF7ED; border:1px solid #FED7AA;"></div>
           <div id="plan-warnings-banner" style="display:none; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
           <div id="plan-athlete-state-card" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#F5F5F4; border:1px solid #ECECEA;"></div>
+          <div id="plan-roadmap-card" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#FFFFFF; border:1px solid #ECECEA;"></div>
           <div id="training-weekly-calendar" class="training-weekly-calendar">
             <div class="skeleton-shimmer" style="height:90px;"></div>
           </div>
@@ -2476,8 +2479,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=148"></script>
-  <script src="/chart-animations.js?v=148"></script>
-  <script src="/app.js?v=148"></script>
+  <script src="/shadcn-charts.js?v=150"></script>
+  <script src="/chart-animations.js?v=150"></script>
+  <script src="/app.js?v=150"></script>
 </body>
 </html>

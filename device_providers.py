@@ -1605,8 +1605,48 @@ def has_intervals_write_bridge(user_id: str) -> bool:
     return bool(row and row.get("status") == "connected" and row.get("access_token_enc"))
 
 
+def _merge_local_legacy_candidates(
+    remote_candidates: List[Dict[str, Any]],
+    dias: List[Dict[str, Any]],
+    today_str: str,
+) -> List[Dict[str, Any]]:
+    """Añade candidatos de bloqueo local (garmin_workout_sync) que no tengan evento remoto en Intervals."""
+    import database
+    import plan_config
+
+    out = list(remote_candidates or [])
+    future_dates = sorted({
+        str(d.get("fecha") or "")[:10]
+        for d in (dias or [])
+        if isinstance(d, dict) and d.get("fecha") and str(d.get("fecha"))[:10] >= today_str and not d.get("completado")
+    })
+    if not future_dates:
+        return out
+    day_by_date = {str(d.get("fecha") or "")[:10]: d for d in (dias or []) if isinstance(d, dict) and d.get("fecha")}
+    seen_ext = {str(c.get("external_id") or "").strip() for c in out}
+    for r in database.find_legacy_garmin_sync_rows_for_dates(future_dates):
+        sid = str(r.get("local_session_id") or "").strip()
+        d_str = str(r.get("scheduled_date") or "")[:10]
+        if not sid or not d_str or sid in seen_ext or not plan_config.is_legacy_weekly_session_id(sid):
+            continue
+        day_info = day_by_date.get(d_str) or {}
+        if day_info.get("completado"):
+            continue
+        seen_ext.add(sid)
+        out.append({
+            "provider": "local_garmin_sync",
+            "event_id": sid,
+            "external_id": sid,
+            "fecha": d_str,
+            "name": str(day_info.get("titulo") or sid),
+            "reason": "legacy_local_sync_cleanup",
+            "local_only": True,
+        })
+    return out
+
+
 def preview_intervals_cleanup(user_id: str, plan: Dict[str, Any]) -> Dict[str, Any]:
-    """Dry-run read-only: lista los eventos futuros de Intervals.icu creados por AaronFit que se borrarían."""
+    """Dry-run read-only: lista los eventos futuros de Intervals.icu y bloqueos legacy locales que se limpiarían."""
     import plan_config
     uid = str(user_id or "aaron").strip() or "aaron"
     dias = [d for d in (plan.get("dias") or []) if isinstance(d, dict)]
@@ -1620,6 +1660,7 @@ def preview_intervals_cleanup(user_id: str, plan: Dict[str, Any]) -> Dict[str, A
     token = ensure_valid_access_token(uid, "intervals_icu")
     remote_events = prov.fetch_events(token, min(all_dates), max(all_dates))
     candidates = plan_config.classify_remote_intervals_cleanup(remote_events, dias, today_str)
+    candidates = _merge_local_legacy_candidates(candidates, dias, today_str)
     return {
         "dry_run": True,
         "provider": "intervals_icu",
@@ -1652,6 +1693,8 @@ def sync_weekly_plan_via_intervals(
         "obsolete_delete_candidates": [],
         "deleted_count": 0,
         "deleted_events": [],
+        "local_migrated_count": 0,
+        "local_migrated_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -1688,11 +1731,21 @@ def sync_weekly_plan_via_intervals(
 
     today_str = datetime.now(timezone.utc).date().isoformat()
     obsolete_candidates = plan_config.classify_remote_intervals_cleanup(remote_events, dias, today_str)
+    obsolete_candidates = _merge_local_legacy_candidates(obsolete_candidates, dias, today_str)
     summary["obsolete_delete_candidates"] = obsolete_candidates
 
     if delete_obsolete and obsolete_candidates:
         deleted_ext_ids = set()
+        failed_dates = set()
+        cleared_dates = set()
+        local_ids_to_migrate: List[str] = []
         for cand in obsolete_candidates:
+            if cand.get("local_only"):
+                if cand.get("external_id"):
+                    local_ids_to_migrate.append(str(cand["external_id"]))
+                    summary["local_migrated_count"] += 1
+                    summary["local_migrated_events"].append(cand)
+                continue
             ev_id = cand.get("event_id")
             if not ev_id:
                 continue
@@ -1702,11 +1755,22 @@ def sync_weekly_plan_via_intervals(
                     summary["deleted_events"].append(cand)
                     if cand.get("external_id"):
                         deleted_ext_ids.add(str(cand["external_id"]))
+                    if cand.get("fecha"):
+                        cleared_dates.add(str(cand["fecha"])[:10])
             except Exception as del_err:
                 summary["errors_count"] += 1
+                if cand.get("fecha"):
+                    failed_dates.add(str(cand["fecha"])[:10])
                 summary["errors"].append(
                     f"Error eliminando {cand.get('external_id')}: {_sanitize_provider_error(str(del_err))}"
                 )
+        # Marcar filas legacy locales como migradas solo si no hubo fallo en el borrado remoto de esa fecha
+        safe_cleared_dates = sorted(d for d in cleared_dates if d not in failed_dates)
+        if safe_cleared_dates:
+            for r in database.find_legacy_garmin_sync_rows_for_dates(safe_cleared_dates):
+                local_ids_to_migrate.append(str(r.get("local_session_id") or ""))
+        if local_ids_to_migrate:
+            database.mark_legacy_garmin_syncs_migrated(local_ids_to_migrate)
         if deleted_ext_ids:
             remote_events = [
                 ev for ev in remote_events

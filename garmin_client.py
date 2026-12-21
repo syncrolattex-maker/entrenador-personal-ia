@@ -2079,7 +2079,9 @@ def _official_oauth2_request(
     if resp.status_code == 404 and url_path == "/training-api/workout/v2/workouts" and m == "GET":
         return []
     if not resp.ok:
-        raise RuntimeError(f"Garmin Training API error: HTTP {resp.status_code}")
+        err = RuntimeError(f"Garmin Training API error: HTTP {resp.status_code}")
+        err.status_code = resp.status_code  # type: ignore[attr-defined]
+        raise err
     if not resp.content:
         return {}
     return resp.json()
@@ -2305,6 +2307,185 @@ def _find_scheduled_entry(
         if str(it.get("workout_id")) == wid_str and str(it.get("date"))[:10] == d_str:
             return it
     return None
+
+
+def _is_http_404(exc: Exception) -> bool:
+    """Comprueba el código HTTP exacto 404 en excepciones requests/garth/Garmin, sin buscar subcadenas."""
+    if getattr(exc, "status_code", None) == 404 or getattr(exc, "code", None) == 404:
+        return True
+    resp = getattr(exc, "response", None)
+    if getattr(resp, "status_code", None) == 404:
+        return True
+    inner = getattr(exc, "error", None)
+    if inner is not None:
+        if getattr(inner, "status_code", None) == 404:
+            return True
+        if getattr(getattr(inner, "response", None), "status_code", None) == 404:
+            return True
+    return False
+
+
+def delete_garmin_scheduled_workout(adapter: Dict[str, Any], schedule_id: Any) -> bool:
+    """Elimina una programación concreta en Garmin Connect Calendar."""
+    clean_id = str(schedule_id or "").strip()
+    if not clean_id:
+        return False
+    if adapter.get("kind") == "official_oauth2":
+        try:
+            _api_call(adapter, f"/training-api/schedule/{clean_id}", method="DELETE")
+            return True
+        except Exception as exc:
+            if _is_http_404(exc):
+                return True
+            raise
+    try:
+        _api_call(adapter, f"/workout-service/schedule/{clean_id}", method="DELETE")
+        return True
+    except Exception as exc:
+        if _is_http_404(exc):
+            return True
+        raise
+
+
+def _is_valid_calendar_cache_schema(calendar_cache: Any) -> bool:
+    if not isinstance(calendar_cache, list):
+        return False
+    for it in calendar_cache:
+        if not isinstance(it, dict):
+            return False
+        if not str(it.get("workout_id") or "").strip() or not str(it.get("date") or "").strip():
+            return False
+    return True
+
+
+def classify_garmin_cleanup(
+    plan_dias: List[Dict[str, Any]],
+    today_str: str,
+    db_legacy_rows: List[Dict[str, Any]],
+    calendar_cache: Optional[List[Dict[str, Any]]] = None,
+    calendar_readable: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Identifica sesiones futuras de Garmin Connect creadas por AaronFit con ID antiguo
+    o pendientes de migración local (garmin_workout_sync) para revisar/limpiar antes de enviar.
+    Si el calendario de Garmin no se puede leer o tiene campos inesperados, marca 'desconocido'
+    (nunca local_only) y no permite borrar ni migrar nada.
+    """
+    import plan_config
+
+    schema_ok = bool(calendar_readable and _is_valid_calendar_cache_schema(calendar_cache))
+
+    day_by_date: Dict[str, Dict[str, Any]] = {}
+    for d in (plan_dias or []):
+        if isinstance(d, dict) and d.get("fecha"):
+            day_by_date[str(d["fecha"])[:10]] = d
+
+    cal_by_sched: Dict[str, Dict[str, Any]] = {}
+    cal_by_wid_date: Dict[tuple, Dict[str, Any]] = {}
+    if schema_ok:
+        for it in (calendar_cache or []):
+            sc_id = str(it.get("schedule_id") or "").strip()
+            w_id = str(it.get("workout_id") or "").strip()
+            dt_s = str(it.get("date") or "")[:10]
+            if sc_id:
+                cal_by_sched[sc_id] = it
+            if w_id and dt_s:
+                cal_by_wid_date[(w_id, dt_s)] = it
+
+    candidates: List[Dict[str, Any]] = []
+    seen_sids = set()
+    for r in (db_legacy_rows or []):
+        sid = str(r.get("local_session_id") or "").strip()
+        d_str = str(r.get("scheduled_date") or "")[:10]
+        if not sid or not d_str or d_str < today_str or sid in seen_sids:
+            continue
+        if not plan_config.is_legacy_weekly_session_id(sid):
+            continue
+        day_info = day_by_date.get(d_str) or {}
+        if day_info.get("completado"):
+            continue
+        seen_sids.add(sid)
+
+        if not schema_ok:
+            candidates.append({
+                "provider": "garmin",
+                "event_id": str(r.get("garmin_schedule_id") or sid),
+                "schedule_id": str(r.get("garmin_schedule_id") or "").strip() or None,
+                "external_id": sid,
+                "fecha": d_str,
+                "name": str(day_info.get("titulo") or sid),
+                "status": "desconocido",
+                "reason": "garmin_calendar_unreadable",
+                "local_only": False,
+                "can_delete": False,
+            })
+            continue
+
+        sc_id = str(r.get("garmin_schedule_id") or "").strip()
+        w_id = str(r.get("garmin_workout_id") or "").strip()
+        matched_cal = cal_by_sched.get(sc_id) or (cal_by_wid_date.get((w_id, d_str)) if w_id else None)
+        remote_sc_id = str((matched_cal or {}).get("schedule_id") or sc_id or "").strip()
+        has_remote = bool(matched_cal and remote_sc_id)
+
+        candidates.append({
+            "provider": "garmin",
+            "event_id": remote_sc_id or sid,
+            "schedule_id": remote_sc_id or None,
+            "external_id": sid,
+            "fecha": d_str,
+            "name": str(day_info.get("titulo") or sid),
+            "status": "pendiente_limpieza",
+            "reason": "legacy_id_migration" if has_remote else "legacy_local_sync_cleanup",
+            "local_only": not has_remote,
+            "can_delete": True,
+        })
+    return candidates
+
+
+def preview_garmin_cleanup(plan: Dict[str, Any], user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Dry-run read-only: lista eventos futuros/locales legacy de Garmin que se limpiarían antes de enviar."""
+    import database
+    from datetime import date
+
+    dias = [d for d in (plan.get("dias") or []) if isinstance(d, dict)]
+    today_str = date.today().isoformat()
+    dates = sorted({str(d.get("fecha") or "")[:10] for d in dias if d.get("fecha") and str(d.get("fecha"))[:10] >= today_str})
+    if not dates:
+        return {"dry_run": True, "provider": "garmin", "calendar_readable": True, "candidates": [], "count": 0}
+
+    acct = _get_garmin_account_id(user_id=user_id)
+    db_legacy_rows = database.find_legacy_garmin_sync_rows_for_dates(dates, garmin_account_id=acct)
+    calendar_cache: Optional[List[Dict[str, Any]]] = None
+    calendar_readable = False
+    adapter = _get_active_write_adapter(user_id=user_id)
+    if adapter:
+        try:
+            calendar_cache = get_garmin_scheduled_workouts(adapter, min(dates), max(dates))
+            calendar_readable = _is_valid_calendar_cache_schema(calendar_cache)
+        except Exception:
+            calendar_cache = None
+            calendar_readable = False
+
+    candidates = classify_garmin_cleanup(
+        dias,
+        today_str,
+        db_legacy_rows,
+        calendar_cache=calendar_cache,
+        calendar_readable=calendar_readable,
+    )
+    out: Dict[str, Any] = {
+        "dry_run": True,
+        "provider": "garmin",
+        "calendar_readable": calendar_readable,
+        "candidates": candidates,
+        "count": len(candidates),
+    }
+    if not calendar_readable and candidates:
+        out["warning"] = (
+            "No se pudo leer el calendario de Garmin Connect (o formato inesperado). "
+            "Estado desconocido: no se borrará ni migrará ningún registro."
+        )
+    return out
 
 
 def _get_garmin_account_id(user_id: Optional[str] = None) -> str:

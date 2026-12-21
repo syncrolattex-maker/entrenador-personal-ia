@@ -2622,10 +2622,10 @@ def _estimate_session_duration_min(
     """Calcula duración coherente (min) y distancia ajustada a partir del ritmo de la zona."""
     pace_info = plan_config.compute_zone_pace_range(threshold_sec, zone_key)
     pace_s = float(pace_info["mid_sec"]) if pace_info else max(240.0, min(540.0, float(fallback_pace_sec or 360.0)))
-    dur = max(20, int(round((max(1.0, float(dist_km)) * pace_s) / 60.0)))
+    dur = max(12, int(round((max(1.0, float(dist_km)) * pace_s) / 60.0)))
     adj_km = round(float(dist_km), 1)
     if max_min_cap is not None and dur > max_min_cap:
-        dur = max(20, int(max_min_cap))
+        dur = max(12, int(max_min_cap))
         adj_km = round((dur * 60.0) / pace_s, 1)
     return dur, adj_km
 
@@ -2868,15 +2868,21 @@ def _construir_plan_semanal(
     fallback_pace_sec = (sum(recent_paces) / len(recent_paces)) if recent_paces else 360.0
     fallback_pace_sec = max(270.0, min(480.0, fallback_pace_sec))
 
+    last_load_real = float(base_vol.get("last_load_week_km_real") or 0.0)
+    load_avg_4w = float(base_vol.get("load_weeks_avg_4w_km") or recent_weekly or 0.0)
+    prev_load_km = float(cfg["last_load_week_km"]) if cfg.get("last_load_week_km") else None
+
     cycle_info = plan_config.compute_cycle_phase_and_readiness_warnings(
         discipline=plan_type,
         today=today,
         race_date_str=(effective_carrera.get("fecha") if isinstance(effective_carrera, dict) else None),
-        recent_weekly_km=recent_weekly,
-        last_load_week_km=cfg.get("last_load_week_km"),
+        recent_weekly_km=(max(prev_load_km or 0.0, last_load_real) or recent_weekly),
+        last_load_week_km=prev_load_km or last_load_real or None,
         consecutive_load_weeks=base_vol.get("consecutive_load_weeks"),
         fatigue_level=fat_estado,
         tsb=(state_profile.get("fatiga") or {}).get("tsb"),
+        plan_start_date=cfg.get("plan_start_date"),
+        is_first_week=(False if prev_load_km is not None else None),
     )
     phase = cycle_info["phase"]
     is_taper = bool(cycle_info["is_taper"])
@@ -2885,30 +2891,68 @@ def _construir_plan_semanal(
     metrics["fase_actual"] = cycle_info["phase_label"]
     metrics["dias_para_carrera"] = dias_carrera
 
-    # Corrección 1 + Fase 3: volumen parte de athlete_state.base_volumen o última semana de carga tras descarga
-    max_wk_km = float(spec["max_weekly_km"])
-    prev_load_km = float(cfg["last_load_week_km"]) if cfg.get("last_load_week_km") else None
-    prev_ref_km = prev_load_km if prev_load_km is not None else (recent_weekly if recent_weekly > 0 else 0.0)
+    # Techo blando por disciplina: max(techo disciplina, 1.1 x media de carga) para no recortar corredores fuertes
+    recent_longest_km = float(base_vol.get("ref_long_run_km_8w") or base_vol.get("longest_run_km_8w") or 0.0)
+    recent_longest_min = float(base_vol.get("ref_long_run_min_8w") or base_vol.get("longest_run_min_8w") or 0.0)
+    soft_ceilings = plan_config.get_soft_discipline_ceilings(
+        plan_type, load_avg_4w_km=load_avg_4w, ref_long_km=recent_longest_km
+    )
+    max_wk_km = float(soft_ceilings["max_weekly_km"] or spec["max_weekly_km"])
+
+    # Base de progresión = última semana de CARGA completa (del plan o historial real), nunca media deprimida por descargas
+    anchor_km = max(prev_load_km or 0.0, last_load_real)
+    if anchor_km <= 0:
+        anchor_km = recent_weekly
+    prev_ref_km = prev_load_km if prev_load_km is not None else (last_load_real if last_load_real > 0 else recent_weekly)
+
+    if not cfg.get("cycle_base_km") and anchor_km > 0:
+        cfg["cycle_base_km"] = round(anchor_km, 1)
+    cycle_base_km = float(cfg.get("cycle_base_km") or anchor_km or 0.0)
+    low_10k_base = (plan_type == "10k" and cycle_base_km > 0.0 and cycle_base_km < 20.0)
+    if low_10k_base:
+        max_wk_km = min(max_wk_km, round(cycle_base_km * 1.8, 1))
+    load_growth_factor = 1.07 if low_10k_base else 1.09
+
+    _easy_p_info = plan_config.compute_zone_pace_range(None if bool(spec.get("is_mountain")) else threshold_sec, "suave")
+    easy_pace_sec = float(_easy_p_info["mid_sec"]) if _easy_p_info else float(fallback_pace_sec or 360.0)
+    _min_nl_km = max(3.0, round((20.0 * 60.0) / max(240.0, min(540.0, easy_pace_sec)), 2))
+    avail_set_pre = {int(d) for d in (cfg.get("available_days") or [0, 1, 2, 3, 4, 5]) if 0 <= int(d) <= 6}
+    if not avail_set_pre:
+        avail_set_pre = {0, 1, 2, 3, 4, 5}
+    prev_runs_count = cfg.get("last_load_runs_count")
+    _est_long_for_step = float(cfg.get("last_load_long_km") or recent_longest_km or round(anchor_km * 0.38, 1))
+    step_up_five = bool(
+        not is_deload
+        and phase not in ("post_carrera", "carrera")
+        and fat_estado != "alta"
+        and prev_runs_count == 4
+        and len(avail_set_pre) >= 5
+        and ((anchor_km - _est_long_for_step) / 4.0) >= _min_nl_km
+        and not cfg.get("manual_run_km")
+    )
 
     if cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
-    elif is_deload and prev_load_km:
-        base_weekly_km = min(max_wk_km, prev_load_km)
-    elif prev_load_km and recent_weekly > 0 and prev_load_km > recent_weekly:
-        # Si venimos de una semana de descarga, la progresión parte de la última semana de carga
+    elif is_deload and anchor_km > 0:
+        base_weekly_km = min(max_wk_km, anchor_km)
+    elif anchor_km > 0:
         if fat_estado == "alta":
-            base_weekly_km = min(max_wk_km, round(prev_load_km * 0.85, 1))
+            base_weekly_km = min(max_wk_km, round(anchor_km * 0.85, 1))
+        elif step_up_five:
+            # No subir salidas (4->5) y volumen a la vez: mantener km esta semana
+            base_weekly_km = min(max_wk_km, round(anchor_km, 1))
         else:
-            base_weekly_km = min(max_wk_km, round(prev_load_km * 1.07, 1))
-    elif recent_weekly > 0:
-        if fat_estado == "alta":
-            base_weekly_km = min(max_wk_km, round(recent_weekly * 0.80, 1))
-        else:
-            base_weekly_km = min(max_wk_km, round(recent_weekly * 1.08, 1))
+            base_weekly_km = min(max_wk_km, round(anchor_km * load_growth_factor, 1))
+            if prev_load_km is not None and load_avg_4w > 0:
+                safety_ceil = round(load_avg_4w * 1.25, 1)
+                base_weekly_km = min(base_weekly_km, safety_ceil)
+            elif prev_load_km is None and recent_weekly > 0:
+                safety_ceil = round(recent_weekly * 1.18, 1)
+                base_weekly_km = min(base_weekly_km, safety_ceil)
     else:
         base_weekly_km = min(max_wk_km, 9.0)
 
-    if not is_deload and phase != "post_carrera":
+    if not is_deload and phase not in ("post_carrera", "carrera"):
         cfg["last_load_week_km"] = base_weekly_km
 
     deload_factor = 1.0
@@ -2944,23 +2988,48 @@ def _construir_plan_semanal(
         real_elev_this_week_m=week_elev_gain_m,
         weeks_to_race=cycle_info.get("weeks_to_race"),
         taper_weeks=int(spec.get("taper_weeks") or 0),
+        last_load_week_elev_real=float(base_vol.get("last_load_week_elev_m_real") or 0.0),
+        deload_factor=deload_factor,
     )
     for mw in (mtn_plan.get("warnings") or []):
         if mw not in warnings:
             warnings.append(mw)
+    _start_elev_for_roadmap = max(
+        float(cfg.get("last_load_week_elev_m") or 0.0),
+        float(base_vol.get("last_load_week_elev_m_real") or 0.0),
+        float(base_vol.get("elev_gain_weekly_avg_4w_m") or 0.0),
+    )
     if is_mountain and not is_deload and phase != "post_carrera" and mtn_plan.get("base_load_elev_m"):
         cfg["last_load_week_elev_m"] = mtn_plan["base_load_elev_m"]
+
+    roadmap = plan_config.build_training_roadmap(
+        discipline=plan_type,
+        today=today,
+        race_date_str=(effective_carrera.get("fecha") if isinstance(effective_carrera, dict) else None),
+        start_load_km=(anchor_km if anchor_km > 0 else 9.0),
+        start_long_km=recent_longest_km,
+        load_avg_4w_km=load_avg_4w,
+        start_elev_m=_start_elev_for_roadmap,
+        race_elev_m=cfg.get("elevation_gain_m"),
+        available_days=list(cfg.get("available_days") or [0, 1, 2, 3, 4, 5]),
+        consecutive_load_weeks=int(base_vol.get("consecutive_load_weeks") or 0),
+        fatigue_level=fat_estado,
+        tsb=(state_profile.get("fatiga") or {}).get("tsb"),
+        no_running_base=bool(state_profile.get("no_running_base") or state_profile.get("no_history")),
+        has_injury=has_injury,
+        easy_pace_sec=easy_pace_sec,
+    )
+    if roadmap.get("viability_warning") and roadmap["viability_warning"] not in warnings:
+        warnings.append(roadmap["viability_warning"])
 
     goal_bike_km = float(cfg.get("goal_bike_km") if cfg.get("goal_bike_km") is not None else spec["default_bike_km"])
     goal_strength_sessions = int(cfg.get("goal_strength_sessions") if cfg.get("goal_strength_sessions") is not None else 2)
 
     max_long_cap = (
-        float(spec["max_long_km"])
-        if spec.get("max_long_km")
+        float(soft_ceilings["max_long_km"])
+        if soft_ceilings.get("max_long_km") is not None
         else round(max_wk_km * 0.45, 1)
     )
-    recent_longest_km = float(base_vol.get("ref_long_run_km_8w") or base_vol.get("longest_run_km_8w") or 0.0)
-    recent_longest_min = float(base_vol.get("ref_long_run_min_8w") or base_vol.get("longest_run_min_8w") or 0.0)
     prev_load_long_km = float(cfg.get("last_load_long_km") or 0.0)
     prev_load_long_min = float(cfg.get("last_load_long_min") or 0.0)
 
@@ -2986,9 +3055,10 @@ def _construir_plan_semanal(
         ceil_load = round(ref_long * 0.80, 1) if prev_load_long_km > 0 else max_long_cap
         larga_km = min(max_long_cap, max_long_by_pct, max(floor_recent, min(ceil_load, target_deload_long)))
     elif not is_deload and phase != "post_carrera" and not has_injury:
-        if recent_longest_km > 0:
-            max_long_10pct = round(recent_longest_km * 1.10, 1)
-            target_long = round(recent_longest_km * (0.90 if fat_estado == "alta" else 1.02), 1)
+        anchor_long_km = max(prev_load_long_km, recent_longest_km)
+        if anchor_long_km > 0:
+            max_long_10pct = round(anchor_long_km * 1.10, 1)
+            target_long = round(anchor_long_km * (0.90 if fat_estado == "alta" else 1.08), 1)
             larga_km = min(max_long_cap, max_long_by_pct, max_long_10pct, target_long)
         else:
             larga_km = min(max_long_cap, max_long_by_pct, round(effective_weekly_km * 0.38, 1))
@@ -3003,23 +3073,26 @@ def _construir_plan_semanal(
         long_day = max(avail_set)
     max_min_day = int(cfg.get("max_minutes_per_day") or 60)
 
-    rem_km = max(0.0, round(effective_weekly_km - larga_km, 1))
-    use_four_runs = (
-        plan_type != "ciclismo"
-        and len(avail_set) >= 4
-        and rem_km >= 4.5
-        and not has_injury
-        and phase != "post_carrera"
-        and not (is_taper and dias_carrera is not None and dias_carrera <= 7)
+    dist_info = plan_config.compute_run_session_distribution(
+        effective_weekly_km,
+        larga_km,
+        len(avail_set),
+        easy_pace_sec=easy_pace_sec,
+        has_injury=has_injury,
+        phase=phase,
+        is_taper=is_taper,
+        days_to_race=dias_carrera,
+        plan_type=plan_type,
+        allow_five_runs=(prev_runs_count is None or prev_runs_count >= 5 or step_up_five),
     )
-    if use_four_runs:
-        calidad_km = round(rem_km * 0.36, 1)
-        rodaje_km = round(rem_km * 0.34, 1)
-        rodaje2_km = round(max(1.5, rem_km - calidad_km - rodaje_km), 1)
-    else:
-        rodaje_km = round(rem_km * 0.50, 1)
-        calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
-        rodaje2_km = 0.0
+    use_five_runs = bool(dist_info["use_five_runs"])
+    use_four_runs = bool(dist_info["use_four_runs"])
+    if not is_deload and phase not in ("post_carrera", "carrera") and not has_injury and plan_type != "ciclismo":
+        cfg["last_load_runs_count"] = int(dist_info["runs_count"])
+    calidad_km = float(dist_info["calidad_km"])
+    rodaje_km = float(dist_info["rodaje_km"])
+    rodaje2_km = float(dist_info["rodaje2_km"])
+    rodaje3_km = float(dist_info["rodaje3_km"])
     bici_media_km = max(15.0, round(goal_bike_km * 0.45, 1)) if goal_bike_km > 0 else 0.0
     bici_larga_km = max(20.0, round(goal_bike_km * 0.55, 1)) if goal_bike_km > 0 else 0.0
 
@@ -3209,7 +3282,18 @@ def _construir_plan_semanal(
             slot_by_day[long_day] = {
                 "tipo": "Carrera",
                 "titulo": f"Rodaje Suave Controlado ({larga_adj_km} km)" if (has_injury or phase == "post_carrera") else f"Tirada Larga {plan_tag} ({larga_adj_km} km)",
-                "detalle": "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación." if (has_injury or phase == "post_carrera") else f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']}).",
+                "detalle": (
+                    "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación."
+                    if (has_injury or phase == "post_carrera")
+                    else (
+                        f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']})."
+                        + (
+                            f" ⚠️ Supone >45 % del volumen semanal ({round((larga_adj_km / effective_weekly_km) * 100)} %): se relaja ese tope para respetar el +10 % semanal."
+                            if (effective_weekly_km > 0 and (larga_adj_km / effective_weekly_km) > 0.45)
+                            else ""
+                        )
+                    )
+                ),
                 "opcional": False,
                 "duracion_min": long_dur,
                 "distancia_km": larga_adj_km,
@@ -3219,7 +3303,9 @@ def _construir_plan_semanal(
             }
 
         if len(other_days) >= 1:
-            idx_q = other_days[-1] if len(other_days) >= 2 else other_days[0]
+            # Respetar al menos 48h entre calidad y tirada larga cuando haya días disponibles
+            spaced_days = [d_i for d_i in other_days if min(abs(d_i - long_day), 7 - abs(d_i - long_day)) >= 2]
+            idx_q = spaced_days[-1] if spaced_days else (other_days[-1] if len(other_days) >= 2 else other_days[0])
             if has_injury or phase == "post_carrera" or fat_estado == "alta":
                 q_km = round(calidad_km * 0.85, 1)
                 q_dur, q_adj_km = _estimate_session_duration_min(q_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(40))
@@ -3235,8 +3321,11 @@ def _construir_plan_semanal(
                     "phases": _build_cardio_phases("base", q_dur, threshold_sec=session_thresh_sec),
                 }
             elif is_deload:
-                q_km = round(calidad_km * 0.70, 1)
+                q_km = min(calidad_km, max(_min_nl_km, round(calidad_km * 0.80, 1))) if calidad_km >= _min_nl_km else round(calidad_km * 0.70, 1)
                 q_dur, q_adj_km = _estimate_session_duration_min(q_km, "media", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(35))
+                if q_adj_km < 3.0 or q_dur < 20:
+                    q_adj_km = max(3.0, round(_min_nl_km, 1)) if calidad_km >= 3.0 else round(calidad_km, 1)
+                    q_dur, q_adj_km = _estimate_session_duration_min(q_adj_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(35))
                 mtn_deload_elev = int(mtn_plan.get("hill_session_elev_m") or 0) if is_mountain else 0
                 slot_by_day[idx_q] = {
                     "tipo": "Carrera",
@@ -3319,30 +3408,66 @@ def _construir_plan_semanal(
                     q_title_prefix = "Series Específicas 10K" if q_zone == "series_10k" else ("Bloques Umbral" if q_zone == "umbral" else "Bloques Ritmo Maratón")
 
                 q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-                slot_by_day[idx_q] = {
-                    "tipo": "Carrera",
-                    "titulo": f"{q_title_prefix} ({q_adj_km} km)",
-                    "detalle": f"Calidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}.",
-                    "opcional": False,
-                    "duracion_min": q_dur,
-                    "distancia_km": q_adj_km,
-                    "desnivel_objetivo_m": 0,
-                    "zona_objetivo": _zone_lbl(q_zone, "Z3–Z4 Calidad"),
-                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone=q_zone),
-                }
+                if q_adj_km < 3.0 and (state_profile.get("nivel") == "principiante" or phase == "base" or recent_weekly < 18.0):
+                    q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
+                    slot_by_day[idx_q] = {
+                        "tipo": "Carrera",
+                        "titulo": f"Rodaje con Progresivos Cortos ({q_adj_km} km)",
+                        "detalle": "Introducción a la intensidad: rodaje cómodo con 4–6 progresivos cortos de 15–20 s al final.",
+                        "opcional": False,
+                        "duracion_min": q_dur,
+                        "distancia_km": q_adj_km,
+                        "desnivel_objetivo_m": 0,
+                        "zona_objetivo": _zone_lbl("suave", "Z2 Base + Progresivos"),
+                        "phases": _build_cardio_phases("base", q_dur, threshold_sec=session_thresh_sec),
+                    }
+                else:
+                    q_title_final = (
+                        f"Introducción a la intensidad · {q_title_prefix} ({q_adj_km} km)"
+                        if q_adj_km < 3.0
+                        else f"{q_title_prefix} ({q_adj_km} km)"
+                    )
+                    q_detail_final = (
+                        f"Introducción a la intensidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}."
+                        if q_adj_km < 3.0
+                        else f"Calidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}."
+                    )
+                    slot_by_day[idx_q] = {
+                        "tipo": "Carrera",
+                        "titulo": q_title_final,
+                        "detalle": q_detail_final,
+                        "opcional": False,
+                        "duracion_min": q_dur,
+                        "distancia_km": q_adj_km,
+                        "desnivel_objetivo_m": 0,
+                        "zona_objetivo": _zone_lbl(q_zone, "Z3–Z4 Calidad"),
+                        "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone=q_zone),
+                    }
 
         remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
         total_easy_elev = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
+        if use_five_runs and rodaje3_km >= 1.5:
+            easy_elev_1 = total_easy_elev // 3
+            easy_elev_2 = total_easy_elev // 3
+            easy_elev_3 = max(0, total_easy_elev - easy_elev_1 - easy_elev_2)
+        elif (use_four_runs or use_five_runs) and rodaje2_km >= 1.5:
+            easy_elev_1 = total_easy_elev // 2
+            easy_elev_2 = max(0, total_easy_elev - easy_elev_1)
+            easy_elev_3 = 0
+        else:
+            easy_elev_1 = total_easy_elev
+            easy_elev_2 = 0
+            easy_elev_3 = 0
         if remaining_other and rodaje_km >= 1.5:
             idx_r = remaining_other[0]
             r_dur, r_adj_km = _estimate_session_duration_min(rodaje_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_m = (total_easy_elev // 2) if (use_four_runs and rodaje2_km >= 1.5) else total_easy_elev
+            easy_elev_m = easy_elev_1
             slot_by_day[idx_r] = {
                 "tipo": "Carrera",
                 "titulo": (
                     f"Rodaje Montaña Suave ({r_dur} min · +{easy_elev_m} m D+)"
                     if is_mountain and easy_elev_m > 0
-                    else (f"Rodaje {plan_tag} Suave ({r_dur} min)" if is_mountain else f"Rodaje {plan_tag} Suave ({r_adj_km} km)")
+                    else (f"Rodaje Suave ({r_dur} min)" if is_mountain else f"Rodaje Suave ({r_adj_km} km)")
                 ),
                 "detalle": "Construcción aeróbica continua en terreno ondulado cómodo." if is_mountain else "Construcción aeróbica continua en zona cómoda.",
                 "opcional": False,
@@ -3358,10 +3483,9 @@ def _construir_plan_semanal(
             }
             remaining_other = remaining_other[1:]
 
-        if remaining_other and use_four_runs and rodaje2_km >= 1.5:
+        if remaining_other and (use_four_runs or use_five_runs) and rodaje2_km >= 1.5:
             idx_r2 = remaining_other[0]
             r2_dur, r2_adj_km = _estimate_session_duration_min(rodaje2_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_2 = max(0, total_easy_elev - (total_easy_elev // 2))
             slot_by_day[idx_r2] = {
                 "tipo": "Carrera",
                 "titulo": (
@@ -3380,6 +3504,30 @@ def _construir_plan_semanal(
                     else _zone_lbl("suave", "Z1–Z2 Base")
                 ),
                 "phases": _build_cardio_phases("base", r2_dur, threshold_sec=session_thresh_sec),
+            }
+            remaining_other = remaining_other[1:]
+
+        if remaining_other and use_five_runs and rodaje3_km >= 1.5:
+            idx_r3 = remaining_other[0]
+            r3_dur, r3_adj_km = _estimate_session_duration_min(rodaje3_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
+            slot_by_day[idx_r3] = {
+                "tipo": "Carrera",
+                "titulo": (
+                    f"Rodaje Suave Aeróbico ({r3_dur} min · +{easy_elev_3} m D+)"
+                    if is_mountain and easy_elev_3 > 0
+                    else (f"Rodaje Suave Aeróbico ({r3_dur} min)" if is_mountain else f"Rodaje Suave Aeróbico ({r3_adj_km} km)")
+                ),
+                "detalle": "5.ª salida suave para mantener frecuencia alta con impacto bajo por sesión.",
+                "opcional": False,
+                "duracion_min": r3_dur,
+                "distancia_km": r3_adj_km,
+                "desnivel_objetivo_m": easy_elev_3,
+                "zona_objetivo": (
+                    f"Z1–Z2 Esfuerzo / Pulso (RPE 3-4) · +{easy_elev_3} m D+"
+                    if is_mountain and easy_elev_3 > 0
+                    else _zone_lbl("suave", "Z1–Z2 Base")
+                ),
+                "phases": _build_cardio_phases("base", r3_dur, threshold_sec=session_thresh_sec),
             }
             remaining_other = remaining_other[1:]
 
@@ -3472,6 +3620,99 @@ def _construir_plan_semanal(
             entry["ejercicios"] = item["ejercicios"]
         dias.append(entry)
 
+    # Reconciliar suma exacta de km de carrera = objetivo_km_carrera (incluida semana de carrera)
+    if plan_type != "ciclismo":
+        run_entries = [e for e in dias if e.get("tipo") in ("Carrera", "Carrera Objetivo")]
+        race_entries = [e for e in run_entries if e.get("tipo") == "Carrera Objetivo"]
+        if race_entries:
+            race_date_str = race_entries[0]["fecha"]
+            race_km_sum = round(sum(float(e.get("distancia_km") or 0.0) for e in race_entries), 1)
+            avail_for_other = round(max(0.0, effective_weekly_km - race_km_sum), 1)
+            non_race_runs = [e for e in run_entries if e.get("tipo") != "Carrera Objetivo"]
+            pre_runs = [e for e in non_race_runs if e["fecha"] < race_date_str]
+            post_runs = [e for e in non_race_runs if e["fecha"] > race_date_str]
+
+            def _convert_to_rest(entry: dict) -> None:
+                entry["tipo"] = "Descanso"
+                entry["titulo"] = "Descanso / Movilidad"
+                entry["detalle"] = "Asimilación y recuperación en semana de competición."
+                entry["duracion_min"] = 0
+                entry["distancia_km"] = 0.0
+                entry["desnivel_objetivo_m"] = 0
+                entry["zona_objetivo"] = "Recuperación"
+                entry.pop("phases", None)
+
+            for pr_post in post_runs:
+                _convert_to_rest(pr_post)
+
+            # En semana de carrera: rodajes previos mínimo 3.0 km / 20 min (nunca ~1 km), o al menos 1 trote de activación 1-2 días antes
+            max_pre = min(3, len(pre_runs), int(avail_for_other // 3.0)) if avail_for_other >= 3.0 else 0
+            kept_pre = pre_runs[:max_pre]
+            for dropped in pre_runs[max_pre:]:
+                _convert_to_rest(dropped)
+
+            if kept_pre:
+                per_km = round(avail_for_other / len(kept_pre), 1)
+                for idx_kp, kp in enumerate(kept_pre):
+                    d_km = round(avail_for_other - sum(float(x["distancia_km"]) for x in kept_pre[:idx_kp]), 1) if idx_kp == len(kept_pre) - 1 else per_km
+                    d_km = max(3.0, d_km)
+                    d_min, _ = _estimate_session_duration_min(
+                        d_km,
+                        "media" if idx_kp == len(kept_pre) - 1 else "suave",
+                        None if is_mountain else threshold_sec,
+                        fallback_pace_sec,
+                        max_min_cap=_cap_dur(45),
+                    )
+                    kp["distancia_km"] = d_km
+                    kp["duracion_min"] = max(20, d_min)
+                    kp["titulo"] = (
+                        f"Activación Pre-Carrera ({kp['duracion_min']} min)" if is_mountain else f"Activación Pre-Carrera ({d_km} km)"
+                    ) if idx_kp == len(kept_pre) - 1 else (
+                        f"Rodaje Suave Pre-Carrera ({kp['duracion_min']} min)" if is_mountain else f"Rodaje Suave Pre-Carrera ({d_km} km)"
+                    )
+                    kp["desnivel_objetivo_m"] = 0
+            else:
+                # Permitir 1 trote de activación (20-30 min, >= 3.0 km) 1-2 días antes de la carrera fuera del presupuesto semanal
+                race_dt = date.fromisoformat(race_date_str)
+                act_candidates = [
+                    e for e in dias
+                    if e.get("tipo") == "Descanso" and 1 <= (race_dt - date.fromisoformat(e["fecha"])).days <= 2
+                ]
+                if act_candidates:
+                    act_e = act_candidates[-1]
+                    d_km = 3.2
+                    d_min, _ = _estimate_session_duration_min(
+                        d_km,
+                        "suave",
+                        None if is_mountain else threshold_sec,
+                        fallback_pace_sec,
+                        max_min_cap=30,
+                    )
+                    d_min = max(20, min(30, d_min))
+                    act_e["tipo"] = "Carrera"
+                    act_e["distancia_km"] = d_km
+                    act_e["duracion_min"] = d_min
+                    act_e["desnivel_objetivo_m"] = 0
+                    act_e["titulo"] = f"Trote de Activación Pre-Carrera ({d_min} min)" if is_mountain else f"Trote de Activación Pre-Carrera ({d_km} km)"
+                    act_e["detalle"] = "Trote suave de activación 1–2 días antes de la carrera con 4 rectas cortas sin fatiga."
+                    act_e["zona_objetivo"] = "Z1–Z2 Activación (RPE 3-4)"
+                    act_e["phases"] = _build_cardio_phases("base", d_min, threshold_sec=None if is_mountain else threshold_sec)
+
+            run_entries = [e for e in dias if e.get("tipo") in ("Carrera", "Carrera Objetivo")]
+            effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
+        elif run_entries:
+            sum_run_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
+            if abs(sum_run_km - effective_weekly_km) >= 0.1:
+                non_race_runs = [e for e in run_entries if e.get("tipo") != "Carrera Objetivo"]
+                if non_race_runs:
+                    diff_km = round(effective_weekly_km - sum_run_km, 1)
+                    non_long = [e for e in non_race_runs if "Tirada" not in str(e.get("titulo") or "")]
+                    target_e = non_long[0] if non_long else non_race_runs[-1]
+                    cur_d = float(target_e.get("distancia_km") or 0.0)
+                    if cur_d + diff_km >= 1.0:
+                        target_e["distancia_km"] = round(cur_d + diff_km, 1)
+                effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
+
     run_pct = min(100, round((week_run_km / effective_weekly_km) * 100)) if effective_weekly_km > 0 else 100
     bike_pct = min(100, round((week_bike_km / goal_bike_km) * 100)) if goal_bike_km > 0 else 100
     str_pct = min(100, round((week_strength_sessions / goal_strength_sessions) * 100)) if goal_strength_sessions > 0 else 100
@@ -3544,6 +3785,7 @@ def _construir_plan_semanal(
             "reajuste_desnivel": mtn_plan.get("reajuste_desnivel"),
         },
         "elevation_gain_target_m": elev_target_out,
+        "roadmap": roadmap,
         "threshold_proposal": state_profile["threshold_pace"] if (state_profile.get("threshold_pace") or {}).get("needs_confirmation") else None,
         "goal_config": cfg,
         "goals": {
@@ -3677,12 +3919,12 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
     return plan
 
 
-def _sync_weekly_plan_sessions(plan: dict) -> dict:
+def _sync_weekly_plan_sessions(plan: dict, delete_obsolete: bool = False) -> dict:
     """
     Sincroniza de forma idempotente las sesiones del plan semanal con Garmin Connect:
     1. Consulta la biblioteca y el calendario de Garmin una sola vez por lote.
     2. Reutiliza plantillas existentes (por fingerprint) y sesiones ya programadas.
-    3. Devuelve el plan actualizado y un resumen detallado de operaciones reales.
+    3. Con delete_obsolete=False (por defecto), simula la limpieza de IDs legacy; con True, borra/migra y reenvía.
     """
     summary = {
         "checked_count": 0,
@@ -3694,6 +3936,12 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         "needs_review_count": 0,
         "migration_blocked_count": 0,
         "migration_blocked_dates": [],
+        "delete_dry_run": not bool(delete_obsolete),
+        "obsolete_delete_candidates": [],
+        "deleted_count": 0,
+        "deleted_events": [],
+        "local_migrated_count": 0,
+        "local_migrated_events": [],
         "errors_count": 0,
         "errors": [],
         "sessions": [],
@@ -3730,6 +3978,53 @@ def _sync_weekly_plan_sessions(plan: dict) -> dict:
         return {"plan": plan, "summary": summary, "needs_login": False}
 
     acct = garmin_client._get_garmin_account_id()
+    from datetime import date as _date_cls
+    today_str = _date_cls.today().isoformat()
+    db_legacy_rows = database.find_legacy_garmin_sync_rows_for_dates(dates, garmin_account_id=acct)
+    cal_readable = garmin_client._is_valid_calendar_cache_schema(calendar_cache)
+    obsolete_candidates = garmin_client.classify_garmin_cleanup(
+        dias, today_str, db_legacy_rows, calendar_cache=calendar_cache, calendar_readable=cal_readable
+    )
+    summary["obsolete_delete_candidates"] = obsolete_candidates
+    if not cal_readable and obsolete_candidates:
+        summary["errors_count"] += 1
+        summary["errors"].append(
+            "El calendario devuelto por Garmin tiene un formato inesperado: estado desconocido, no se borra ni migra ningún registro."
+        )
+
+    if delete_obsolete and obsolete_candidates:
+        migrated_ids: List[str] = []
+        removed_sched_ids = set()
+        for cand in obsolete_candidates:
+            if cand.get("can_delete") is False or cand.get("status") == "desconocido":
+                continue
+            ext_sid = str(cand.get("external_id") or "").strip()
+            if cand.get("local_only"):
+                if ext_sid:
+                    migrated_ids.append(ext_sid)
+                summary["local_migrated_count"] += 1
+                summary["local_migrated_events"].append(cand)
+                continue
+            sched_id = cand.get("schedule_id")
+            try:
+                if sched_id and garmin_client.delete_garmin_scheduled_workout(adapter, sched_id):
+                    if ext_sid:
+                        migrated_ids.append(ext_sid)
+                    removed_sched_ids.add(str(sched_id))
+                    summary["deleted_count"] += 1
+                    summary["deleted_events"].append(cand)
+            except Exception as del_err:
+                # Si el borrado remoto falla, informamos y NO marcamos la fila como migrada ni dejamos la fecha sin sesión
+                summary["errors_count"] += 1
+                summary["errors"].append(f"No se pudo eliminar {ext_sid or sched_id} en Garmin: {del_err}")
+        if migrated_ids:
+            database.mark_legacy_garmin_syncs_migrated(migrated_ids, garmin_account_id=acct)
+        if removed_sched_ids:
+            calendar_cache = [
+                it for it in calendar_cache
+                if str(it.get("schedule_id") or "") not in removed_sched_ids
+            ]
+
     db_legacy = database.find_legacy_garmin_syncs_for_dates(dates, garmin_account_id=acct)
 
     changed = False
@@ -4243,14 +4538,17 @@ async def get_sync_cleanup_preview(owner: str = Depends(require_owner_session)):
         history = await get_intervals_history()
         plan = _construir_plan_semanal(history, state_data.get("carrera_objetivo"))
 
-    if device_providers.has_intervals_write_bridge(owner):
+    use_intervals_bridge = (not bool(garmin_client._get_official_oauth2_token(user_id=owner))) and device_providers.has_intervals_write_bridge(owner)
+    if use_intervals_bridge:
         return device_providers.preview_intervals_cleanup(owner, plan)
+    if garmin_client.has_garmin_write_session(user_id=owner):
+        return garmin_client.preview_garmin_cleanup(plan, user_id=owner)
     return {
         "dry_run": True,
         "provider": "none",
         "candidates": [],
         "count": 0,
-        "message": "No hay puente Intervals.icu conectado para este usuario.",
+        "message": "No hay conexión Garmin ni puente Intervals.icu activo para este usuario.",
     }
 
 
@@ -4332,7 +4630,7 @@ async def post_sync_weekly_to_garmin(
     if use_intervals_bridge:
         result = device_providers.sync_weekly_plan_via_intervals(owner, plan, delete_obsolete=delete_obsolete)
     else:
-        result = _sync_weekly_plan_sessions(plan)
+        result = _sync_weekly_plan_sessions(plan, delete_obsolete=delete_obsolete)
     plan = result["plan"]
     sm = result["summary"]
     errors = sm["errors"]
@@ -4340,6 +4638,7 @@ async def post_sync_weekly_to_garmin(
     mig_blocked = int(sm.get("migration_blocked_count") or 0)
     cand_del = len(sm.get("obsolete_delete_candidates") or [])
     deleted_cnt = int(sm.get("deleted_count") or 0)
+    local_mig_cnt = int(sm.get("local_migrated_count") or 0)
 
     summary_msg = (
         f"Comprobados: {sm['checked_count']} · "
@@ -4351,7 +4650,9 @@ async def post_sync_weekly_to_garmin(
     )
     if deleted_cnt > 0:
         summary_msg += f" · Obsoletos eliminados: {deleted_cnt}"
-    elif cand_del > 0 and sm.get("delete_dry_run", True):
+    if local_mig_cnt > 0:
+        summary_msg += f" · Registros locales migrados: {local_mig_cnt}"
+    elif cand_del > 0 and sm.get("delete_dry_run", True) and deleted_cnt == 0:
         summary_msg += f" · Candidatos a borrar (simulación): {cand_del}"
     if mig_blocked > 0:
         summary_msg += f" · Bloqueados (ID antiguo): {mig_blocked}"
