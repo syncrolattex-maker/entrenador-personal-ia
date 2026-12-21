@@ -3063,11 +3063,14 @@ function renderPlanRoadmapCard(plan) {
   const tbody = document.createElement("tbody");
   wks.forEach((w) => {
     const tr = document.createElement("tr");
+    const largaTxt = w.phase === "carrera"
+      ? `🏁 Carrera ${w.race_km || w.target_km} km`
+      : `${w.target_long_km} km`;
     const cells = [
       `S${w.week_num} (${String(w.semana_inicio || "").slice(5)})`,
       w.phase_label || w.phase || "—",
       `${w.target_km} km`,
-      `${w.target_long_km} km`,
+      largaTxt,
       w.target_elev_m != null ? `${w.target_elev_m} m` : "—",
       String(w.sessions_count || "—"),
       w.note || (w.is_taper ? "Taper" : (w.is_deload ? "Descarga" : "Carga"))

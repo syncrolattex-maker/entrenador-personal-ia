@@ -2622,10 +2622,10 @@ def _estimate_session_duration_min(
     """Calcula duración coherente (min) y distancia ajustada a partir del ritmo de la zona."""
     pace_info = plan_config.compute_zone_pace_range(threshold_sec, zone_key)
     pace_s = float(pace_info["mid_sec"]) if pace_info else max(240.0, min(540.0, float(fallback_pace_sec or 360.0)))
-    dur = max(20, int(round((max(1.0, float(dist_km)) * pace_s) / 60.0)))
+    dur = max(12, int(round((max(1.0, float(dist_km)) * pace_s) / 60.0)))
     adj_km = round(float(dist_km), 1)
     if max_min_cap is not None and dur > max_min_cap:
-        dur = max(20, int(max_min_cap))
+        dur = max(12, int(max_min_cap))
         adj_km = round((dur * 60.0) / pace_s, 1)
     return dur, adj_km
 
@@ -2905,6 +2905,28 @@ def _construir_plan_semanal(
         anchor_km = recent_weekly
     prev_ref_km = prev_load_km if prev_load_km is not None else (last_load_real if last_load_real > 0 else recent_weekly)
 
+    if not cfg.get("cycle_base_km") and anchor_km > 0:
+        cfg["cycle_base_km"] = round(anchor_km, 1)
+    cycle_base_km = float(cfg.get("cycle_base_km") or anchor_km or 0.0)
+    low_10k_base = (plan_type == "10k" and cycle_base_km > 0.0 and cycle_base_km < 20.0)
+    if low_10k_base:
+        max_wk_km = min(max_wk_km, round(cycle_base_km * 1.8, 1))
+    load_growth_factor = 1.07 if low_10k_base else 1.09
+
+    avail_set_pre = {int(d) for d in (cfg.get("available_days") or [0, 1, 2, 3, 4, 5]) if 0 <= int(d) <= 6}
+    if not avail_set_pre:
+        avail_set_pre = {0, 1, 2, 3, 4, 5}
+    prev_runs_count = cfg.get("last_load_runs_count")
+    step_up_five = bool(
+        not is_deload
+        and phase not in ("post_carrera", "carrera")
+        and fat_estado != "alta"
+        and prev_runs_count == 4
+        and len(avail_set_pre) >= 5
+        and anchor_km >= 20.5
+        and not cfg.get("manual_run_km")
+    )
+
     if cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
     elif is_deload and anchor_km > 0:
@@ -2912,8 +2934,11 @@ def _construir_plan_semanal(
     elif anchor_km > 0:
         if fat_estado == "alta":
             base_weekly_km = min(max_wk_km, round(anchor_km * 0.85, 1))
+        elif step_up_five:
+            # No subir salidas (4->5) y volumen a la vez: mantener km esta semana
+            base_weekly_km = min(max_wk_km, round(anchor_km, 1))
         else:
-            base_weekly_km = min(max_wk_km, round(anchor_km * 1.09, 1))
+            base_weekly_km = min(max_wk_km, round(anchor_km * load_growth_factor, 1))
             if prev_load_km is not None and load_avg_4w > 0:
                 safety_ceil = round(load_avg_4w * 1.25, 1)
                 base_weekly_km = min(base_weekly_km, safety_ceil)
@@ -2923,7 +2948,7 @@ def _construir_plan_semanal(
     else:
         base_weekly_km = min(max_wk_km, 9.0)
 
-    if not is_deload and phase != "post_carrera":
+    if not is_deload and phase not in ("post_carrera", "carrera"):
         cfg["last_load_week_km"] = base_weekly_km
 
     deload_factor = 1.0
@@ -3041,10 +3066,14 @@ def _construir_plan_semanal(
     use_five_runs = (
         plan_type != "ciclismo"
         and len(avail_set) >= 5
-        and (effective_weekly_km >= 22.0 or (rem_km / 4.0) >= 4.0)
+        and (
+            step_up_five
+            or (prev_runs_count is not None and prev_runs_count >= 5 and rem_km >= 8.0)
+            or (prev_runs_count is None and effective_weekly_km >= 22.0 and (rem_km / 4.0) >= 3.0)
+        )
         and rem_km >= 8.0
         and not has_injury
-        and phase != "post_carrera"
+        and phase not in ("post_carrera", "carrera")
         and not (is_taper and dias_carrera is not None and dias_carrera <= 7)
     )
     use_four_runs = (
@@ -3053,9 +3082,11 @@ def _construir_plan_semanal(
         and len(avail_set) >= 4
         and rem_km >= 4.5
         and not has_injury
-        and phase != "post_carrera"
+        and phase not in ("post_carrera", "carrera")
         and not (is_taper and dias_carrera is not None and dias_carrera <= 7)
     )
+    if not is_deload and phase not in ("post_carrera", "carrera") and not has_injury and plan_type != "ciclismo":
+        cfg["last_load_runs_count"] = 5 if use_five_runs else (4 if use_four_runs else min(3, len(avail_set)))
     if use_five_runs:
         calidad_km = round(rem_km * 0.30, 1)
         rodaje_km = round(rem_km * 0.25, 1)
@@ -3386,16 +3417,28 @@ def _construir_plan_semanal(
 
         remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
         total_easy_elev = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
+        if use_five_runs and rodaje3_km >= 1.5:
+            easy_elev_1 = total_easy_elev // 3
+            easy_elev_2 = total_easy_elev // 3
+            easy_elev_3 = max(0, total_easy_elev - easy_elev_1 - easy_elev_2)
+        elif (use_four_runs or use_five_runs) and rodaje2_km >= 1.5:
+            easy_elev_1 = total_easy_elev // 2
+            easy_elev_2 = max(0, total_easy_elev - easy_elev_1)
+            easy_elev_3 = 0
+        else:
+            easy_elev_1 = total_easy_elev
+            easy_elev_2 = 0
+            easy_elev_3 = 0
         if remaining_other and rodaje_km >= 1.5:
             idx_r = remaining_other[0]
             r_dur, r_adj_km = _estimate_session_duration_min(rodaje_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_m = (total_easy_elev // 2) if (use_four_runs and rodaje2_km >= 1.5) else total_easy_elev
+            easy_elev_m = easy_elev_1
             slot_by_day[idx_r] = {
                 "tipo": "Carrera",
                 "titulo": (
                     f"Rodaje Montaña Suave ({r_dur} min · +{easy_elev_m} m D+)"
                     if is_mountain and easy_elev_m > 0
-                    else (f"Rodaje {plan_tag} Suave ({r_dur} min)" if is_mountain else f"Rodaje {plan_tag} Suave ({r_adj_km} km)")
+                    else (f"Rodaje Suave ({r_dur} min)" if is_mountain else f"Rodaje Suave ({r_adj_km} km)")
                 ),
                 "detalle": "Construcción aeróbica continua en terreno ondulado cómodo." if is_mountain else "Construcción aeróbica continua en zona cómoda.",
                 "opcional": False,
@@ -3414,7 +3457,6 @@ def _construir_plan_semanal(
         if remaining_other and (use_four_runs or use_five_runs) and rodaje2_km >= 1.5:
             idx_r2 = remaining_other[0]
             r2_dur, r2_adj_km = _estimate_session_duration_min(rodaje2_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_2 = (total_easy_elev // 3) if (use_five_runs and rodaje3_km >= 1.5) else max(0, total_easy_elev - (total_easy_elev // 2))
             slot_by_day[idx_r2] = {
                 "tipo": "Carrera",
                 "titulo": (
@@ -3439,7 +3481,6 @@ def _construir_plan_semanal(
         if remaining_other and use_five_runs and rodaje3_km >= 1.5:
             idx_r3 = remaining_other[0]
             r3_dur, r3_adj_km = _estimate_session_duration_min(rodaje3_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-            easy_elev_3 = max(0, total_easy_elev - (total_easy_elev // 3) * 2) if total_easy_elev > 0 else 0
             slot_by_day[idx_r3] = {
                 "tipo": "Carrera",
                 "titulo": (
@@ -3553,7 +3594,58 @@ def _construir_plan_semanal(
     # Reconciliar suma exacta de km de carrera = objetivo_km_carrera (incluida semana de carrera)
     if plan_type != "ciclismo":
         run_entries = [e for e in dias if e.get("tipo") in ("Carrera", "Carrera Objetivo")]
-        if run_entries:
+        race_entries = [e for e in run_entries if e.get("tipo") == "Carrera Objetivo"]
+        if race_entries:
+            race_date_str = race_entries[0]["fecha"]
+            race_km_sum = round(sum(float(e.get("distancia_km") or 0.0) for e in race_entries), 1)
+            avail_for_other = round(max(0.0, effective_weekly_km - race_km_sum), 1)
+            non_race_runs = [e for e in run_entries if e.get("tipo") != "Carrera Objetivo"]
+            pre_runs = [e for e in non_race_runs if e["fecha"] < race_date_str]
+            post_runs = [e for e in non_race_runs if e["fecha"] > race_date_str]
+
+            def _convert_to_rest(entry: dict) -> None:
+                entry["tipo"] = "Descanso"
+                entry["titulo"] = "Descanso / Movilidad"
+                entry["detalle"] = "Asimilación y recuperación en semana de competición."
+                entry["duracion_min"] = 0
+                entry["distancia_km"] = 0.0
+                entry["desnivel_objetivo_m"] = 0
+                entry["zona_objetivo"] = "Recuperación"
+                entry.pop("phases", None)
+
+            for pr_post in post_runs:
+                _convert_to_rest(pr_post)
+
+            # En semana de carrera: rodajes previos mínimo 3.0 km / 20 min (nunca ~1 km), o menos sesiones
+            max_pre = min(3, len(pre_runs), int(avail_for_other // 3.0)) if avail_for_other >= 3.0 else 0
+            kept_pre = pre_runs[:max_pre]
+            for dropped in pre_runs[max_pre:]:
+                _convert_to_rest(dropped)
+
+            if kept_pre:
+                per_km = round(avail_for_other / len(kept_pre), 1)
+                for idx_kp, kp in enumerate(kept_pre):
+                    d_km = round(avail_for_other - sum(float(x["distancia_km"]) for x in kept_pre[:idx_kp]), 1) if idx_kp == len(kept_pre) - 1 else per_km
+                    d_km = max(3.0, d_km)
+                    d_min, adj_km = _estimate_session_duration_min(
+                        d_km,
+                        "media" if idx_kp == len(kept_pre) - 1 else "suave",
+                        None if is_mountain else threshold_sec,
+                        fallback_pace_sec,
+                        max_min_cap=_cap_dur(45),
+                    )
+                    kp["distancia_km"] = d_km
+                    kp["duracion_min"] = max(20, d_min)
+                    kp["titulo"] = (
+                        f"Activación Pre-Carrera ({kp['duracion_min']} min)" if is_mountain else f"Activación Pre-Carrera ({d_km} km)"
+                    ) if idx_kp == len(kept_pre) - 1 else (
+                        f"Rodaje Suave Pre-Carrera ({kp['duracion_min']} min)" if is_mountain else f"Rodaje Suave Pre-Carrera ({d_km} km)"
+                    )
+                    kp["desnivel_objetivo_m"] = 0
+
+            run_entries = [e for e in dias if e.get("tipo") in ("Carrera", "Carrera Objetivo")]
+            effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
+        elif run_entries:
             sum_run_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
             if abs(sum_run_km - effective_weekly_km) >= 0.1:
                 non_race_runs = [e for e in run_entries if e.get("tipo") != "Carrera Objetivo"]
@@ -3564,19 +3656,6 @@ def _construir_plan_semanal(
                     cur_d = float(target_e.get("distancia_km") or 0.0)
                     if cur_d + diff_km >= 1.0:
                         target_e["distancia_km"] = round(cur_d + diff_km, 1)
-                    else:
-                        # Escalar sesiones no competitivas si el ajuste supera una sola sesión
-                        race_km_sum = sum(float(e.get("distancia_km") or 0.0) for e in run_entries if e.get("tipo") == "Carrera Objetivo")
-                        avail_for_other = round(max(0.0, effective_weekly_km - race_km_sum), 1)
-                        other_sum = sum(float(e.get("distancia_km") or 0.0) for e in non_race_runs)
-                        if avail_for_other >= len(non_race_runs) and other_sum > 0:
-                            scale = avail_for_other / other_sum
-                            for idx_nr, nr in enumerate(non_race_runs):
-                                if idx_nr == len(non_race_runs) - 1:
-                                    rem = round(avail_for_other - sum(float(x.get("distancia_km") or 0.0) for x in non_race_runs[:-1]), 1)
-                                    nr["distancia_km"] = max(1.0, rem)
-                                else:
-                                    nr["distancia_km"] = max(1.0, round(float(nr.get("distancia_km") or 0.0) * scale, 1))
                 effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
 
     run_pct = min(100, round((week_run_km / effective_weekly_km) * 100)) if effective_weekly_km > 0 else 100

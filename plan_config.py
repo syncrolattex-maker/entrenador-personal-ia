@@ -225,7 +225,15 @@ def compute_cycle_phase_and_readiness_warnings(
                     phase_label = "Base Aeróbica"
             else:
                 weeks_to_race = max(1, int(math.ceil(days_to_race / 7.0))) if days_to_race > 0 else 1
-                if (taper_weeks > 0 and days_to_race <= taper_weeks * 7) or (taper_weeks == 0 and days_to_race <= 10):
+                td_mon = today - timedelta(days=today.weekday())
+                td_sun = td_mon + timedelta(days=6)
+                is_race_week = (td_mon <= r_dt <= td_sun)
+                if is_race_week:
+                    phase = "carrera"
+                    phase_label = "Semana de Carrera"
+                    is_taper = True
+                    deload_reason = "semana_carrera"
+                elif (taper_weeks > 0 and days_to_race <= taper_weeks * 7) or (taper_weeks == 0 and days_to_race <= 10):
                     phase = "descarga"
                     phase_label = "Descarga Pre-Carrera (Taper)"
                     is_taper = True
@@ -380,11 +388,13 @@ def compute_mountain_elevation_plan(
     prev_load_d = float(last_load_week_elev_m) if last_load_week_elev_m else None
     anchor_d = max(prev_load_d or 0.0, real_load_d)
 
-    # Progresión segura del D+: parte de la última semana de carga (real o del plan), máx 10-15 % semanal
+    # Progresión segura del D+: parte de la última semana de carga (real o del plan), máx +13 % semanal
     if is_deload and anchor_d > 0:
         base_load_d = anchor_d
     elif anchor_d > 0:
-        base_load_d = round(anchor_d * (0.85 if fatigue_level == "alta" else 1.12))
+        base_load_d = round(anchor_d * (0.85 if fatigue_level == "alta" else 1.13))
+        if fatigue_level != "alta":
+            base_load_d = min(round(anchor_d * 1.13), base_load_d)
     elif recent_d > 0:
         base_load_d = round(recent_d * (0.80 if fatigue_level == "alta" else 1.13))
     else:
@@ -894,7 +904,13 @@ def build_training_roadmap(
     curr_elev_m = float(start_elev_m or (max(120, min(280, round(race_d * 0.18))) if is_mtn else 0.0))
     peak_elev_ceil = round(race_d * 1.35) if is_mtn else 0
 
+    low_10k_base = (discipline == "10k" and float(start_load_km or 0.0) > 0 and float(start_load_km or 0.0) < 20.0)
+    growth_rate = 1.07 if low_10k_base else 1.09
+    cycle_peak_cap = round(float(start_load_km) * 1.8, 1) if low_10k_base else soft_wk_cap
+    effective_wk_cap = min(soft_wk_cap, cycle_peak_cap)
+
     cons_load = int(consecutive_load_weeks or 0)
+    prev_sess_cnt = 4 if (avail_cnt >= 4 and (curr_load_km - curr_long_km) >= 4.5) else min(3, avail_cnt)
     weeks_out: List[Dict[str, Any]] = []
     peak_km = 0.0
     peak_long_km = 0.0
@@ -919,6 +935,8 @@ def build_training_roadmap(
         is_per_del = bool(c_info["is_periodic_deload"])
         is_del = bool(c_info["is_deload"])
         d_to_r = c_info.get("days_to_race")
+        race_km_wk = round(float(spec.get("km") or 0.0), 1) if ph == "carrera" else 0.0
+        race_elev_wk = race_d if (ph == "carrera" and is_mtn) else 0
 
         if no_running_base and w_idx == 0:
             wk_km = 9.0
@@ -930,25 +948,47 @@ def build_training_roadmap(
             wk_long = round(wk_km * 0.38, 1)
             wk_elev = 0
             sess_cnt = min(3, avail_cnt)
+        elif ph == "carrera":
+            wk_target = round(curr_load_km * 0.65, 1)
+            avail_pre = max(0.0, round(wk_target - race_km_wk, 1))
+            pre_runs = min(3, int(avail_pre // 3.0)) if avail_pre >= 3.0 else 0
+            wk_km = round(race_km_wk + (avail_pre if pre_runs > 0 else 0.0), 1)
+            wk_long = 0.0
+            wk_elev = race_elev_wk
+            cons_load = 0
+            sess_cnt = 1 + pre_runs
         elif is_del or ph == "post_carrera":
-            factor = 0.55 if ph == "post_carrera" else (0.65 if (is_tap and d_to_r is not None and d_to_r <= 7) else (0.80 if is_tap else 0.78))
+            factor = 0.55 if ph == "post_carrera" else (0.80 if is_tap else 0.78)
             wk_km = round(curr_load_km * factor, 1)
             wk_long = min(soft_long_cap, round(curr_long_km * (0.75 if is_per_del else factor), 1))
             wk_elev = max(80, round(curr_elev_m * 0.75)) if is_mtn else 0
             cons_load = 0
-            sess_cnt = 3 if (is_tap and d_to_r is not None and d_to_r <= 7) else (4 if avail_cnt >= 4 else 3)
+            sess_cnt = 4 if avail_cnt >= 4 else 3
         else:
+            step_up_five = (avail_cnt >= 5 and prev_sess_cnt == 4 and curr_load_km >= 20.5)
             if w_idx == 0 and fatigue_level == "alta":
-                wk_km = min(soft_wk_cap, round(curr_load_km * 0.85, 1))
+                wk_km = min(effective_wk_cap, round(curr_load_km * 0.85, 1))
+                sess_cnt = prev_sess_cnt
+            elif step_up_five:
+                # No subir frecuencia y volumen a la vez: mantener km al pasar de 4 a 5 salidas
+                wk_km = min(effective_wk_cap, curr_load_km)
+                sess_cnt = 5
             else:
-                wk_km = min(soft_wk_cap, round(curr_load_km * 1.09, 1))
+                wk_km = min(effective_wk_cap, round(curr_load_km * growth_rate, 1))
+                if avail_cnt >= 5 and (prev_sess_cnt >= 5 or wk_km >= 22.0):
+                    sess_cnt = 5
+                elif avail_cnt >= 4 and (wk_km - curr_long_km) >= 4.5:
+                    sess_cnt = 4
+                else:
+                    sess_cnt = min(3, avail_cnt)
+            prev_sess_cnt = sess_cnt
             # Larga progresa hasta 45% (o relajado hasta 60% si ya era >45%), nunca > +10%
             max_share = min(0.60, max(0.45, curr_long_km / wk_km if wk_km > 0 else 0.45))
             wk_long = min(soft_long_cap, round(wk_km * max_share, 1), round(max(curr_long_km * 1.08, wk_km * 0.38), 1))
             curr_load_km = wk_km
             curr_long_km = wk_long
             if is_mtn:
-                wk_elev = min(peak_elev_ceil, max(100, round(curr_elev_m * 1.12)))
+                wk_elev = min(peak_elev_ceil, max(100, round(curr_elev_m * 1.13)))
                 curr_elev_m = wk_elev
             else:
                 wk_elev = 0
@@ -956,12 +996,6 @@ def build_training_roadmap(
             peak_km = max(peak_km, wk_km)
             peak_long_km = max(peak_long_km, wk_long)
             peak_elev_m = max(peak_elev_m, wk_elev)
-            if avail_cnt >= 5 and wk_km >= 22.0:
-                sess_cnt = 5
-            elif avail_cnt >= 4 and (wk_km - wk_long) >= 4.5:
-                sess_cnt = 4
-            else:
-                sess_cnt = min(3, avail_cnt)
 
         weeks_out.append({
             "week_num": w_idx + 1,
@@ -973,23 +1007,36 @@ def build_training_roadmap(
             "is_taper": is_tap,
             "target_km": wk_km,
             "target_long_km": wk_long,
+            "race_km": race_km_wk if ph == "carrera" else None,
+            "race_elev_m": race_elev_wk if (ph == "carrera" and is_mtn) else None,
             "target_elev_m": wk_elev if is_mtn else None,
             "sessions_count": sess_cnt,
-            "note": "Fatiga alta: mantenimiento" if (w_idx == 0 and fatigue_level == "alta") else ("Taper" if is_tap else ("Descarga" if is_per_del else "Carga")),
+            "note": (
+                f"Carrera {spec['label']} ({race_km_wk} km" + (f" · +{race_elev_wk} m D+" if race_elev_wk else "") + ")"
+                if ph == "carrera"
+                else ("Fatiga alta: mantenimiento" if (w_idx == 0 and fatigue_level == "alta") else ("Taper" if is_tap else ("Descarga" if is_per_del else "Carga")))
+            ),
         })
 
     bench = DISCIPLINE_PEAK_BENCHMARKS.get(discipline)
     viable = True
-    viability_warning: Optional[str] = None
+    viability_msgs: List[str] = []
     disc_peak_km = bench["peak_km"] if bench else None
     disc_peak_long = bench["peak_long_km"] if bench else None
     if bench and spec.get("requires_date") and peak_km < bench["peak_km"] * 0.70:
         viable = False
-        viability_warning = (
+        viability_msgs.append(
             f"Preparación insuficiente para esta fecha: el pico proyectado ({peak_km:.1f} km/sem) "
             f"queda por debajo del 70 % de la referencia de {spec['label']} ({bench['peak_km']:.0f} km/sem). "
             "Plan orientado a llegar y disfrutar; considera retrasar la fecha."
         )
+    if is_mtn and spec.get("requires_date") and peak_elev_m < race_d:
+        viable = False
+        viability_msgs.append(
+            f"Desnivel insuficiente para esta fecha: con progresión máxima de +13 %/sem proyectas "
+            f"{peak_elev_m} m/sem frente a {race_d} m D+ de la prueba. No aceleramos el desnivel."
+        )
+    viability_warning: Optional[str] = " ".join(viability_msgs) if viability_msgs else None
 
     return {
         "discipline": discipline,

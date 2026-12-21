@@ -209,7 +209,40 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
             for p in plans if not p["deload_applied"]
         ]
         self.assertGreaterEqual(max(load_kms), round(16.0 * 1.5, 1))  # >= 24.0 km
+        self.assertLessEqual(max(load_kms), round(16.0 * 1.8, 1))     # <= 28.8 km (techo 1.8x base baja <20)
         self.assertGreaterEqual(max(long_kms), 12.0)
+
+        # No subir salidas (4->5) en la misma semana que se sube el volumen
+        load_plans = [p for p in plans if not p["deload_applied"]]
+        for i in range(1, len(load_plans)):
+            prev_runs = len([d for d in load_plans[i - 1]["dias"] if d["tipo"] == "Carrera"])
+            curr_runs = len([d for d in load_plans[i]["dias"] if d["tipo"] == "Carrera"])
+            if curr_runs > prev_runs:
+                self.assertEqual(load_plans[i]["objetivo_km_carrera"], load_plans[i - 1]["objetivo_km_carrera"])
+
+        # Semana de carrera etiquetada como "carrera", sin tirada larga ficticia ni runs ~1 km
+        race_wk = plans[-1]
+        self.assertEqual(race_wk["phase"], "carrera")
+        pre_runs = [d for d in race_wk["dias"] if d["tipo"] == "Carrera"]
+        self.assertTrue(all(d["distancia_km"] >= 3.0 and d["duracion_min"] >= 20 for d in pre_runs))
+        self.assertFalse(any("tirada" in d["titulo"].lower() for d in race_wk["dias"]))
+
+        # Verificar reglas de calidad (>=48h antes larga), sin nombre disciplina en rodajes suaves y duración coherente
+        p0 = plans[0]
+        run_days0 = [d for d in p0["dias"] if d["tipo"] == "Carrera"]
+        for rd in run_days0:
+            if "rodaje" in rd["titulo"].lower():
+                self.assertNotIn("10k", rd["titulo"].lower())
+                self.assertNotIn("21k", rd["titulo"].lower())
+            self.assertGreater(rd["duracion_min"], 0)
+            pace_min_per_km = rd["duracion_min"] / max(0.1, rd["distancia_km"])
+            self.assertGreaterEqual(pace_min_per_km, 3.5)
+            self.assertLessEqual(pace_min_per_km, 8.5)
+        long_idx = next(i for i, d in enumerate(p0["dias"]) if "tirada" in d["titulo"].lower())
+        q_idxs = [i for i, d in enumerate(p0["dias"]) if d["tipo"] == "Carrera" and ("progresivo" in d["titulo"].lower() or "series" in d["titulo"].lower() or "ritmo" in d["titulo"].lower() or "umbral" in d["titulo"].lower())]
+        if q_idxs:
+            dist_days = min(abs(q_idxs[0] - long_idx), 7 - abs(q_idxs[0] - long_idx))
+            self.assertGreaterEqual(dist_days, 2)
 
     def test_03_40km_16km_strong_runner_not_cut_by_discipline_ceiling(self):
         today = date.today()
@@ -244,13 +277,23 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
         load_elevs = [p["elevation_gain_target_m"] for p in plans if not p["deload_applied"]]
         deload_elevs = [
             p["elevation_gain_target_m"] for p in plans
-            if p["deload_applied"] and "taper" not in str(p.get("phase_label") or "").lower()
+            if p["deload_applied"] and p.get("phase") not in ("carrera",) and "taper" not in str(p.get("phase_label") or "").lower()
         ]
         self.assertGreater(load_elevs[-1], load_elevs[0])
         for i in range(1, len(load_elevs)):
             self.assertGreaterEqual(load_elevs[i], load_elevs[i - 1])
+            # D+ semanal limitado a +13% sobre la última semana de carga
+            self.assertLessEqual(load_elevs[i], round(load_elevs[i - 1] * 1.13) + 2)
         if deload_elevs:
             self.assertLess(deload_elevs[0], max(load_elevs))
+        # Si con +13%/sem no llega al D+ objetivo, avisa en roadmap sin acelerar
+        self.assertFalse(plans[0]["roadmap"]["viable"])
+        self.assertIn("desnivel insuficiente", (plans[0]["roadmap"].get("viability_warning") or "").lower())
+        # Semana de carrera en montaña: fase="carrera", sin tirada larga ficticia ni runs ~1 km
+        race_wk = plans[-1]
+        self.assertEqual(race_wk["phase"], "carrera")
+        pre_runs = [d for d in race_wk["dias"] if d["tipo"] == "Carrera"]
+        self.assertTrue(all(d["distancia_km"] >= 3.0 and d["duracion_min"] >= 20 for d in pre_runs))
 
 
 if __name__ == "__main__":
