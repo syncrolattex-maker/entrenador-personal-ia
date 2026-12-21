@@ -197,8 +197,19 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
             self.assertGreaterEqual(load_kms[i], load_kms[i - 1])
             self.assertLessEqual(load_kms[i], round(load_kms[i - 1] * 1.10, 1) + 0.1)
 
-        # Verificar frecuencia como palanca (pasa a 5 salidas cuando sube el volumen)
-        self.assertTrue(any(len([d for d in p["dias"] if d["tipo"] == "Carrera"]) == 5 for p in plans))
+        # Verificar frecuencia como palanca: con >=5 días disponibles pasa a 5 salidas desde la semana 2
+        self.assertEqual(len([d for d in plans[1]["dias"] if d["tipo"] == "Carrera"]), 5)
+        # Si la larga supera el 45% del volumen semanal, el aviso aparece en la sesión y en /plan
+        long_w1 = [d for d in plans[0]["dias"] if "tirada" in d["titulo"].lower()][0]
+        if long_w1["distancia_km"] / plans[0]["objetivo_km_carrera"] > 0.45:
+            self.assertIn(">45 %", long_w1["detalle"])
+            self.assertTrue(any(">45 %" in w for w in plans[0]["warnings"]))
+        # Semana de carrera: permite 1 trote de activación (20-30 min, >= 3 km) 1-2 días antes
+        race_wk_21 = plans[-1]
+        self.assertEqual(race_wk_21["phase"], "carrera")
+        act_runs_21 = [d for d in race_wk_21["dias"] if d["tipo"] == "Carrera"]
+        self.assertGreaterEqual(len(act_runs_21), 1)
+        self.assertTrue(all(d["distancia_km"] >= 3.0 and 20 <= d["duracion_min"] <= 30 for d in act_runs_21))
 
     def test_02_16km_10k_12w_progresses_to_peak_and_12km_long(self):
         plans = self._run_week_by_week("10k", 12, 16.0, 10.1)
@@ -239,10 +250,14 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
             self.assertGreaterEqual(pace_min_per_km, 3.5)
             self.assertLessEqual(pace_min_per_km, 8.5)
         long_idx = next(i for i, d in enumerate(p0["dias"]) if "tirada" in d["titulo"].lower())
-        q_idxs = [i for i, d in enumerate(p0["dias"]) if d["tipo"] == "Carrera" and ("progresivo" in d["titulo"].lower() or "series" in d["titulo"].lower() or "ritmo" in d["titulo"].lower() or "umbral" in d["titulo"].lower())]
+        q_idxs = [i for i, d in enumerate(p0["dias"]) if d["tipo"] == "Carrera" and ("progresivos" in d["titulo"].lower() or "intensidad" in d["detalle"].lower() or "progresivo" in d["titulo"].lower() or "series" in d["titulo"].lower() or "ritmo" in d["titulo"].lower() or "umbral" in d["titulo"].lower())]
         if q_idxs:
             dist_days = min(abs(q_idxs[0] - long_idx), 7 - abs(q_idxs[0] - long_idx))
             self.assertGreaterEqual(dist_days, 2)
+            # Calidad con < 3 km incluye "Introducción a la intensidad" / progresivos cortos
+            q_day = p0["dias"][q_idxs[0]]
+            if q_day["distancia_km"] < 3.0:
+                self.assertIn("introducción a la intensidad", q_day["detalle"].lower())
 
     def test_03_40km_16km_strong_runner_not_cut_by_discipline_ceiling(self):
         today = date.today()
@@ -286,6 +301,12 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
             self.assertLessEqual(load_elevs[i], round(load_elevs[i - 1] * 1.13) + 2)
         if deload_elevs:
             self.assertLess(deload_elevs[0], max(load_elevs))
+        # Unificar % de descarga: en descarga periódica D+ y km bajan al mismo % (~78%)
+        for idx_p, p in enumerate(plans):
+            if p["deload_applied"] and p.get("phase") == "descarga" and idx_p > 0 and "taper" not in str(p.get("phase_label") or "").lower():
+                km_ratio = p["objetivo_km_carrera"] / plans[idx_p - 1]["objetivo_km_carrera"]
+                elev_ratio = p["elevation_gain_target_m"] / plans[idx_p - 1]["elevation_gain_target_m"]
+                self.assertAlmostEqual(km_ratio, elev_ratio, delta=0.03)
         # Si con +13%/sem no llega al D+ objetivo, avisa en roadmap sin acelerar
         self.assertFalse(plans[0]["roadmap"]["viable"])
         self.assertIn("desnivel insuficiente", (plans[0]["roadmap"].get("viability_warning") or "").lower())

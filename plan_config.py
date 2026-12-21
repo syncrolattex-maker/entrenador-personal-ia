@@ -328,6 +328,7 @@ def compute_mountain_elevation_plan(
     weeks_to_race: Optional[int] = None,
     taper_weeks: int = 0,
     last_load_week_elev_real: float = 0.0,
+    deload_factor: float = 0.78,
 ) -> Dict[str, Any]:
     """
     Calcula el objetivo semanal de D+, reparto por sesión (larga vs cuestas/subidas) y
@@ -426,7 +427,7 @@ def compute_mountain_elevation_plan(
     base_load_d = min(peak_ceiling, max(100, int(round(base_load_d))))
 
     if is_deload:
-        weekly_target = max(80, int(round(base_load_d * 0.65)))
+        weekly_target = max(80, int(round(base_load_d * float(deload_factor or 0.78))))
     else:
         weekly_target = base_load_d
 
@@ -951,8 +952,9 @@ def build_training_roadmap(
         elif ph == "carrera":
             wk_target = round(curr_load_km * 0.65, 1)
             avail_pre = max(0.0, round(wk_target - race_km_wk, 1))
-            pre_runs = min(3, int(avail_pre // 3.0)) if avail_pre >= 3.0 else 0
-            wk_km = round(race_km_wk + (avail_pre if pre_runs > 0 else 0.0), 1)
+            pre_runs = min(3, int(avail_pre // 3.0)) if avail_pre >= 3.0 else (1 if avail_cnt >= 2 else 0)
+            pre_km = avail_pre if avail_pre >= 3.0 else (3.0 if pre_runs == 1 else 0.0)
+            wk_km = round(race_km_wk + pre_km, 1)
             wk_long = 0.0
             wk_elev = race_elev_wk
             cons_load = 0
@@ -961,11 +963,11 @@ def build_training_roadmap(
             factor = 0.55 if ph == "post_carrera" else (0.80 if is_tap else 0.78)
             wk_km = round(curr_load_km * factor, 1)
             wk_long = min(soft_long_cap, round(curr_long_km * (0.75 if is_per_del else factor), 1))
-            wk_elev = max(80, round(curr_elev_m * 0.75)) if is_mtn else 0
+            wk_elev = max(80, round(curr_elev_m * factor)) if is_mtn else 0
             cons_load = 0
-            sess_cnt = 4 if avail_cnt >= 4 else 3
+            sess_cnt = 5 if (avail_cnt >= 5 and prev_sess_cnt >= 5) else (4 if avail_cnt >= 4 else 3)
         else:
-            step_up_five = (avail_cnt >= 5 and prev_sess_cnt == 4 and curr_load_km >= 20.5)
+            step_up_five = (w_idx >= 1 and avail_cnt >= 5 and prev_sess_cnt == 4)
             if w_idx == 0 and fatigue_level == "alta":
                 wk_km = min(effective_wk_cap, round(curr_load_km * 0.85, 1))
                 sess_cnt = prev_sess_cnt
@@ -975,7 +977,7 @@ def build_training_roadmap(
                 sess_cnt = 5
             else:
                 wk_km = min(effective_wk_cap, round(curr_load_km * growth_rate, 1))
-                if avail_cnt >= 5 and (prev_sess_cnt >= 5 or wk_km >= 22.0):
+                if avail_cnt >= 5 and (prev_sess_cnt >= 5 or w_idx >= 1):
                     sess_cnt = 5
                 elif avail_cnt >= 4 and (wk_km - curr_long_km) >= 4.5:
                     sess_cnt = 4

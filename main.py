@@ -2923,7 +2923,6 @@ def _construir_plan_semanal(
         and fat_estado != "alta"
         and prev_runs_count == 4
         and len(avail_set_pre) >= 5
-        and anchor_km >= 20.5
         and not cfg.get("manual_run_km")
     )
 
@@ -2985,6 +2984,7 @@ def _construir_plan_semanal(
         weeks_to_race=cycle_info.get("weeks_to_race"),
         taper_weeks=int(spec.get("taper_weeks") or 0),
         last_load_week_elev_real=float(base_vol.get("last_load_week_elev_m_real") or 0.0),
+        deload_factor=deload_factor,
     )
     for mw in (mtn_plan.get("warnings") or []):
         if mw not in warnings:
@@ -3068,10 +3068,10 @@ def _construir_plan_semanal(
         and len(avail_set) >= 5
         and (
             step_up_five
-            or (prev_runs_count is not None and prev_runs_count >= 5 and rem_km >= 8.0)
-            or (prev_runs_count is None and effective_weekly_km >= 22.0 and (rem_km / 4.0) >= 3.0)
+            or (prev_runs_count is not None and prev_runs_count >= 5)
+            or (prev_runs_count is not None and prev_load_km is not None)
         )
-        and rem_km >= 8.0
+        and rem_km >= 6.0
         and not has_injury
         and phase not in ("post_carrera", "carrera")
         and not (is_taper and dias_carrera is not None and dias_carrera <= 7)
@@ -3291,7 +3291,18 @@ def _construir_plan_semanal(
             slot_by_day[long_day] = {
                 "tipo": "Carrera",
                 "titulo": f"Rodaje Suave Controlado ({larga_adj_km} km)" if (has_injury or phase == "post_carrera") else f"Tirada Larga {plan_tag} ({larga_adj_km} km)",
-                "detalle": "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación." if (has_injury or phase == "post_carrera") else f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']}).",
+                "detalle": (
+                    "Sin cambios bruscos ni bajadas exigentes por molestia o recuperación."
+                    if (has_injury or phase == "post_carrera")
+                    else (
+                        f"Resistencia aeróbica progresiva enfocada a {spec['label']} ({cycle_info['phase_label']})."
+                        + (
+                            f" ⚠️ Supone >45 % del volumen semanal ({round((larga_adj_km / effective_weekly_km) * 100)} %): se relaja ese tope para respetar el +10 % semanal."
+                            if (effective_weekly_km > 0 and (larga_adj_km / effective_weekly_km) > 0.45)
+                            else ""
+                        )
+                    )
+                ),
                 "opcional": False,
                 "duracion_min": long_dur,
                 "distancia_km": larga_adj_km,
@@ -3403,17 +3414,41 @@ def _construir_plan_semanal(
                     q_title_prefix = "Series Específicas 10K" if q_zone == "series_10k" else ("Bloques Umbral" if q_zone == "umbral" else "Bloques Ritmo Maratón")
 
                 q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, q_zone, session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
-                slot_by_day[idx_q] = {
-                    "tipo": "Carrera",
-                    "titulo": f"{q_title_prefix} ({q_adj_km} km)",
-                    "detalle": f"Calidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}.",
-                    "opcional": False,
-                    "duracion_min": q_dur,
-                    "distancia_km": q_adj_km,
-                    "desnivel_objetivo_m": 0,
-                    "zona_objetivo": _zone_lbl(q_zone, "Z3–Z4 Calidad"),
-                    "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone=q_zone),
-                }
+                if q_adj_km < 3.0 and (state_profile.get("nivel") == "principiante" or phase == "base" or recent_weekly < 18.0):
+                    q_dur, q_adj_km = _estimate_session_duration_min(calidad_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=max_min_day)
+                    slot_by_day[idx_q] = {
+                        "tipo": "Carrera",
+                        "titulo": f"Rodaje con Progresivos Cortos ({q_adj_km} km)",
+                        "detalle": "Introducción a la intensidad: rodaje cómodo con 4–6 progresivos cortos de 15–20 s al final.",
+                        "opcional": False,
+                        "duracion_min": q_dur,
+                        "distancia_km": q_adj_km,
+                        "desnivel_objetivo_m": 0,
+                        "zona_objetivo": _zone_lbl("suave", "Z2 Base + Progresivos"),
+                        "phases": _build_cardio_phases("base", q_dur, threshold_sec=session_thresh_sec),
+                    }
+                else:
+                    q_title_final = (
+                        f"Introducción a la intensidad · {q_title_prefix} ({q_adj_km} km)"
+                        if q_adj_km < 3.0
+                        else f"{q_title_prefix} ({q_adj_km} km)"
+                    )
+                    q_detail_final = (
+                        f"Introducción a la intensidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}."
+                        if q_adj_km < 3.0
+                        else f"Calidad adaptada a {spec['label']} · Fase {cycle_info['phase_label']}."
+                    )
+                    slot_by_day[idx_q] = {
+                        "tipo": "Carrera",
+                        "titulo": q_title_final,
+                        "detalle": q_detail_final,
+                        "opcional": False,
+                        "duracion_min": q_dur,
+                        "distancia_km": q_adj_km,
+                        "desnivel_objetivo_m": 0,
+                        "zona_objetivo": _zone_lbl(q_zone, "Z3–Z4 Calidad"),
+                        "phases": _build_cardio_phases("calidad", q_dur, threshold_sec=session_thresh_sec, quality_zone=q_zone),
+                    }
 
         remaining_other = [d_i for d_i in other_days if d_i not in slot_by_day]
         total_easy_elev = int(mtn_plan.get("easy_run_elev_m") or 0) if (is_mountain and not has_injury and phase != "post_carrera") else 0
@@ -3616,7 +3651,7 @@ def _construir_plan_semanal(
             for pr_post in post_runs:
                 _convert_to_rest(pr_post)
 
-            # En semana de carrera: rodajes previos mínimo 3.0 km / 20 min (nunca ~1 km), o menos sesiones
+            # En semana de carrera: rodajes previos mínimo 3.0 km / 20 min (nunca ~1 km), o al menos 1 trote de activación 1-2 días antes
             max_pre = min(3, len(pre_runs), int(avail_for_other // 3.0)) if avail_for_other >= 3.0 else 0
             kept_pre = pre_runs[:max_pre]
             for dropped in pre_runs[max_pre:]:
@@ -3627,7 +3662,7 @@ def _construir_plan_semanal(
                 for idx_kp, kp in enumerate(kept_pre):
                     d_km = round(avail_for_other - sum(float(x["distancia_km"]) for x in kept_pre[:idx_kp]), 1) if idx_kp == len(kept_pre) - 1 else per_km
                     d_km = max(3.0, d_km)
-                    d_min, adj_km = _estimate_session_duration_min(
+                    d_min, _ = _estimate_session_duration_min(
                         d_km,
                         "media" if idx_kp == len(kept_pre) - 1 else "suave",
                         None if is_mountain else threshold_sec,
@@ -3642,6 +3677,32 @@ def _construir_plan_semanal(
                         f"Rodaje Suave Pre-Carrera ({kp['duracion_min']} min)" if is_mountain else f"Rodaje Suave Pre-Carrera ({d_km} km)"
                     )
                     kp["desnivel_objetivo_m"] = 0
+            else:
+                # Permitir 1 trote de activación (20-30 min, >= 3.0 km) 1-2 días antes de la carrera fuera del presupuesto semanal
+                race_dt = date.fromisoformat(race_date_str)
+                act_candidates = [
+                    e for e in dias
+                    if e.get("tipo") == "Descanso" and 1 <= (race_dt - date.fromisoformat(e["fecha"])).days <= 2
+                ]
+                if act_candidates:
+                    act_e = act_candidates[-1]
+                    d_km = 3.2
+                    d_min, _ = _estimate_session_duration_min(
+                        d_km,
+                        "suave",
+                        None if is_mountain else threshold_sec,
+                        fallback_pace_sec,
+                        max_min_cap=30,
+                    )
+                    d_min = max(20, min(30, d_min))
+                    act_e["tipo"] = "Carrera"
+                    act_e["distancia_km"] = d_km
+                    act_e["duracion_min"] = d_min
+                    act_e["desnivel_objetivo_m"] = 0
+                    act_e["titulo"] = f"Trote de Activación Pre-Carrera ({d_min} min)" if is_mountain else f"Trote de Activación Pre-Carrera ({d_km} km)"
+                    act_e["detalle"] = "Trote suave de activación 1–2 días antes de la carrera con 4 rectas cortas sin fatiga."
+                    act_e["zona_objetivo"] = "Z1–Z2 Activación (RPE 3-4)"
+                    act_e["phases"] = _build_cardio_phases("base", d_min, threshold_sec=None if is_mountain else threshold_sec)
 
             run_entries = [e for e in dias if e.get("tipo") in ("Carrera", "Carrera Objetivo")]
             effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
