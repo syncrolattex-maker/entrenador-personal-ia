@@ -8,7 +8,7 @@ import main
 import plan_config
 
 
-def _seed_base_weeks(ref_today: date, weekly_km: float, long_km: float, weeks: int = 4, elev_m: float = 0.0):
+def _seed_base_weeks(ref_today: date, weekly_km: float, long_km: float, weeks: int = 4, elev_m: float = 0.0, user_id: str = "aaron"):
     monday = ref_today - timedelta(days=ref_today.weekday())
     acts = []
     other_km = round(max(2.0, (weekly_km - long_km) / 2.0), 2)
@@ -20,7 +20,7 @@ def _seed_base_weeks(ref_today: date, weekly_km: float, long_km: float, weeks: i
             (5, long_km, round(elev_m * 0.50)),
         ]):
             acts.append({
-                "id": f"traj_init_{w}_{idx}",
+                "id": f"traj_init_{user_id}_{w}_{idx}",
                 "fuente": "Garmin Connect",
                 "tipo": "Carrera",
                 "nombre": f"Init {w}-{idx}",
@@ -29,7 +29,7 @@ def _seed_base_weeks(ref_today: date, weekly_km: float, long_km: float, weeks: i
                 "duracion_min": round(km * 6.0, 1),
                 "desnivel_m": float(el),
             })
-    database.upsert_activities(acts, user_id="aaron")
+    database.upsert_activities(acts, user_id=user_id)
 
 
 def _simulate_trajectory(

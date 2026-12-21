@@ -806,6 +806,27 @@ def validate_and_normalize_goal_config(
     if discipline_changed or (race_date != prev_race_date) or not start_date_keep:
         start_date_keep = date.today().isoformat()
 
+    try:
+        week_start_day = int(payload.get("week_start_day", prev.get("week_start_day", 0)) or 0) % 7
+    except Exception:
+        week_start_day = 0
+    unit_pref = str(payload.get("unit_preference", prev.get("unit_preference", "km")) or "km").strip().lower()
+    if unit_pref not in ("km", "mi"):
+        unit_pref = "km"
+    med_raw = payload.get("medical_condition", prev.get("medical_condition", ""))
+    medical_condition = str(med_raw or "").strip()[:120]
+    age_val: Optional[int] = None
+    raw_age = payload.get("age", prev.get("age"))
+    if raw_age not in (None, ""):
+        try:
+            a_int = int(float(raw_age))
+            if 5 <= a_int <= 110:
+                age_val = a_int
+        except Exception:
+            age_val = None
+    sex_raw = str(payload.get("sex", prev.get("sex", "")) or "").strip().upper()[:1]
+    sex_val = sex_raw if sex_raw in ("M", "F", "X") else None
+
     return {
         "discipline": disc,
         "race_name": race_name,
@@ -818,6 +839,11 @@ def validate_and_normalize_goal_config(
         "long_run_day": long_day,
         "injury_status": injury_status,
         "has_injury": has_injury,
+        "medical_condition": medical_condition,
+        "week_start_day": week_start_day,
+        "unit_preference": unit_pref,
+        "age": age_val,
+        "sex": sex_val,
         "accessible_terrain": terrain_list,
         "goal_bike_km": goal_bike_km,
         "goal_strength_sessions": goal_strength_sessions,
@@ -828,6 +854,53 @@ def validate_and_normalize_goal_config(
         "last_load_long_km": prev.get("last_load_long_km") if not discipline_changed else None,
         "last_load_long_min": prev.get("last_load_long_min") if not discipline_changed else None,
     }
+
+
+AGE_POLICY_RULES: Dict[str, str] = {
+    "sex_invariant": "El sexo del atleta nunca modifica km, tirada larga ni tasa de progresión.",
+    "under_18": "Atleta menor de 18 años: planificación supervisada por adulto o entrenador, priorizando técnica y progresión gradual sin especialización prematura.",
+    "veteran_55_plus": "Atleta máster (≥55 años): priorizar calentamiento progresivo, fuerza preventiva y asimilación entre sesiones exigentes; sin recortar volumen que su historial soporte.",
+}
+
+_MEDICAL_KEYWORDS = (
+    "embaraz", "posparto", "postparto", "patolog", "cardiopat", "cardiac",
+    "arritmia", "hernia", "fractura", "postoperator", "cirug", "trombo",
+)
+
+
+def normalize_distance_to_km(value: float, unit: str = "km") -> float:
+    """Convierte millas a km si unit es 'mi'/'miles'; en caso contrario devuelve km."""
+    val = float(value or 0.0)
+    if str(unit or "km").strip().lower() in ("mi", "mile", "miles"):
+        return round(val * 1.60934, 2)
+    return round(val, 2)
+
+
+def evaluate_age_and_sex_advisories(age: Optional[int], sex: Optional[str] = None) -> List[str]:
+    """
+    Invariante: sexo y edad NO alteran km, tirada larga ni progresión.
+    Solo devuelven avisos explícitos y documentados según las reglas de edad.
+    """
+    _ = sex  # Invariante explícito: el sexo nunca altera la prescripción de volumen
+    advisories: List[str] = []
+    if age is not None:
+        if age < 18:
+            advisories.append(AGE_POLICY_RULES["under_18"])
+        elif age >= 55:
+            advisories.append(AGE_POLICY_RULES["veteran_55_plus"])
+    return advisories
+
+
+def detect_medical_case(medical_condition: Optional[str], injury_status: Optional[str] = None) -> Optional[str]:
+    """Detecta casos médicos (embarazo, posparto, patología) que no debe resolver el algoritmo."""
+    med = str(medical_condition or "").strip()
+    if med:
+        return med
+    inj = str(injury_status or "").strip().lower()
+    for kw in _MEDICAL_KEYWORDS:
+        if kw in inj:
+            return str(injury_status).strip()
+    return None
 
 
 DISCIPLINE_PEAK_BENCHMARKS: Dict[str, Dict[str, float]] = {
@@ -927,6 +1000,8 @@ def build_training_roadmap(
     no_running_base: bool = False,
     has_injury: bool = False,
     easy_pace_sec: float = 360.0,
+    data_confidence: str = "media",
+    medical_case: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Genera la hoja de ruta determinista de las N semanas hasta la carrera y evalúa viabilidad.
@@ -959,7 +1034,12 @@ def build_training_roadmap(
     peak_elev_ceil = round(race_d * 1.35) if is_mtn else 0
 
     low_10k_base = (discipline == "10k" and float(start_load_km or 0.0) > 0 and float(start_load_km or 0.0) < 20.0)
-    growth_rate = 1.07 if low_10k_base else 1.09
+    if data_confidence == "baja":
+        growth_rate = 1.05
+    elif low_10k_base:
+        growth_rate = 1.07
+    else:
+        growth_rate = 1.09
     cycle_peak_cap = round(float(start_load_km) * 1.8, 1) if low_10k_base else soft_wk_cap
     effective_wk_cap = min(soft_wk_cap, cycle_peak_cap)
 
@@ -1000,7 +1080,12 @@ def build_training_roadmap(
         race_km_wk = round(float(spec.get("km") or 0.0), 1) if ph == "carrera" else 0.0
         race_elev_wk = race_d if (ph == "carrera" and is_mtn) else 0
 
-        if no_running_base and w_idx == 0:
+        if medical_case:
+            wk_km = min(9.0, round(curr_load_km, 1)) if curr_load_km > 0 else 6.0
+            wk_long = round(wk_km * 0.35, 1)
+            wk_elev = 0
+            sess_cnt = min(3, avail_cnt)
+        elif no_running_base and w_idx == 0:
             wk_km = 9.0
             wk_long = 3.0
             wk_elev = 0
@@ -1101,7 +1186,12 @@ def build_training_roadmap(
     viability_msgs: List[str] = []
     disc_peak_km = bench["peak_km"] if bench else None
     disc_peak_long = bench["peak_long_km"] if bench else None
-    if bench and spec.get("requires_date") and peak_km < bench["peak_km"] * 0.70:
+    if medical_case:
+        viable = False
+        viability_msgs.append(
+            f"Caso médico detectado ({medical_case}): consulta con un médico especialista. El algoritmo no prescribe progresión."
+        )
+    elif bench and spec.get("requires_date") and peak_km < bench["peak_km"] * 0.70:
         viable = False
         viability_msgs.append(
             f"Preparación insuficiente para esta fecha: el pico proyectado ({peak_km:.1f} km/sem) "

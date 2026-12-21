@@ -2799,12 +2799,13 @@ def _construir_plan_semanal(
     from datetime import date, datetime, timedelta
     today = date.today()
     today_str = today.isoformat()
-    monday = today - timedelta(days=today.weekday())
+    cfg = copy.deepcopy(goal_cfg) if isinstance(goal_cfg, dict) else _load_unified_goal_config()
+    wk_start_day = int(cfg.get("week_start_day") or 0) % 7
+    monday = athlete_state._week_start_for(today, wk_start_day)
     sunday = monday + timedelta(days=6)
     monday_str = monday.isoformat()
     sunday_str = sunday.isoformat()
 
-    cfg = copy.deepcopy(goal_cfg) if isinstance(goal_cfg, dict) else _load_unified_goal_config()
     plan_type = str(cfg.get("discipline") or "mantenimiento").strip().lower()
     if plan_type not in plan_config.DISCIPLINE_CATALOG:
         plan_type = "mantenimiento"
@@ -2905,13 +2906,21 @@ def _construir_plan_semanal(
         anchor_km = recent_weekly
     prev_ref_km = prev_load_km if prev_load_km is not None else (last_load_real if last_load_real > 0 else recent_weekly)
 
+    data_confidence = str(state_profile.get("data_confidence") or state_profile.get("nivel_confianza") or "media")
+    medical_case = plan_config.detect_medical_case(cfg.get("medical_condition"), cfg.get("injury_status"))
+
     if not cfg.get("cycle_base_km") and anchor_km > 0:
         cfg["cycle_base_km"] = round(anchor_km, 1)
     cycle_base_km = float(cfg.get("cycle_base_km") or anchor_km or 0.0)
     low_10k_base = (plan_type == "10k" and cycle_base_km > 0.0 and cycle_base_km < 20.0)
     if low_10k_base:
         max_wk_km = min(max_wk_km, round(cycle_base_km * 1.8, 1))
-    load_growth_factor = 1.07 if low_10k_base else 1.09
+    if data_confidence == "baja":
+        load_growth_factor = 1.05
+    elif low_10k_base:
+        load_growth_factor = 1.07
+    else:
+        load_growth_factor = 1.09
 
     _easy_p_info = plan_config.compute_zone_pace_range(None if bool(spec.get("is_mountain")) else threshold_sec, "suave")
     easy_pace_sec = float(_easy_p_info["mid_sec"]) if _easy_p_info else float(fallback_pace_sec or 360.0)
@@ -2931,7 +2940,9 @@ def _construir_plan_semanal(
         and not cfg.get("manual_run_km")
     )
 
-    if cfg.get("manual_run_km"):
+    if medical_case:
+        base_weekly_km = min(recent_weekly or 9.0, 9.0)
+    elif cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
     elif is_deload and anchor_km > 0:
         base_weekly_km = min(max_wk_km, anchor_km)
@@ -2965,8 +2976,24 @@ def _construir_plan_semanal(
     effective_weekly_km = round(base_weekly_km * deload_factor, 1)
 
     warnings: List[str] = list(cycle_info.get("warnings") or [])
-    has_injury = bool(cfg.get("has_injury") or str(cfg.get("injury_status") or "").strip())
-    if has_injury:
+    for age_adv in plan_config.evaluate_age_and_sex_advisories(cfg.get("age"), cfg.get("sex")):
+        if age_adv not in warnings:
+            warnings.append(age_adv)
+    if data_confidence == "baja" and not medical_case:
+        low_conf_msg = (
+            "Confianza de datos baja: no extrapolamos progresión agresiva (máx. +5 %/sem). "
+            "Completa el cuestionario inicial o registra más semanas para afinar el plan."
+        )
+        if low_conf_msg not in warnings:
+            warnings.append(low_conf_msg)
+    has_injury = bool(cfg.get("has_injury") or str(cfg.get("injury_status") or "").strip() or medical_case)
+    if medical_case:
+        effective_weekly_km = min(effective_weekly_km, 9.0)
+        warnings.append(
+            f"Caso médico detectado ({medical_case}): consulta con un médico especialista antes de entrenar. "
+            "El algoritmo no prescribe progresión en estas situaciones."
+        )
+    elif has_injury:
         effective_weekly_km = round(effective_weekly_km * 0.80, 1)
         warnings.append(
             "Molestia o lesión activa registrada: se han suprimido series, cuestas y bajadas. Consulta a un profesional antes de retomar intensidad."
@@ -3018,6 +3045,8 @@ def _construir_plan_semanal(
         no_running_base=bool(state_profile.get("no_running_base") or state_profile.get("no_history")),
         has_injury=has_injury,
         easy_pace_sec=easy_pace_sec,
+        data_confidence=data_confidence,
+        medical_case=medical_case,
     )
     if roadmap.get("viability_warning") and roadmap["viability_warning"] not in warnings:
         warnings.append(roadmap["viability_warning"])
@@ -3564,7 +3593,10 @@ def _construir_plan_semanal(
             str_left -= 1
 
     try:
-        cancelled_raw = database.get_setting("cancelled_plan_dates")
+        uid_clean = str(user_id or "aaron").strip() or "aaron"
+        cancelled_raw = database.get_setting(f"cancelled_plan_dates:{uid_clean}")
+        if cancelled_raw is None and uid_clean == "aaron":
+            cancelled_raw = database.get_setting("cancelled_plan_dates")
         cancelled_dates = set(json.loads(cancelled_raw)) if cancelled_raw else set()
     except Exception:
         database.rollback_session_if_in_error()
@@ -4403,6 +4435,25 @@ async def reschedule_plan_day(payload: PlanReschedulePayload):
         raise HTTPException(status_code=404 if kind == "not_found" else 400, detail=msg)
     invalidate_dashboard_cache()
     return {"status": "ok", "summary": reschedule_out.get("summary"), "plan": reschedule_out.get("plan")}
+
+
+@app.post("/api/athlete/intake")
+async def post_athlete_intake(
+    payload: dict,
+    athlete_id: str = Depends(auth.require_authenticated_athlete),
+):
+    uid = str(athlete_id or "aaron").strip() or "aaron"
+    clean = {
+        "habitual_km_sem": max(0.0, min(200.0, float(payload.get("habitual_km_sem") or 0.0))),
+        "salidas_sem": max(0, min(7, int(float(payload.get("salidas_sem") or 0)))),
+        "tirada_larga_reciente_km": max(0.0, min(60.0, float(payload.get("tirada_larga_reciente_km") or 0.0))),
+        "mejor_marca_reciente": str(payload.get("mejor_marca_reciente") or "")[:80],
+        "anos_corriendo": max(0.0, min(80.0, float(payload.get("anos_corriendo") or 0.0))),
+        "lesiones": str(payload.get("lesiones") or "")[:160],
+    }
+    database.set_setting(f"athlete_intake:{uid}", json.dumps(clean, ensure_ascii=False))
+    invalidate_dashboard_cache()
+    return {"status": "ok", "user_id": uid, "intake": clean}
 
 
 @app.get("/api/plan/goal", dependencies=[Depends(require_owner_session)])

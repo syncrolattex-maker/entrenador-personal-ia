@@ -155,10 +155,117 @@ def _estimate_threshold_from_prs_and_runs(
     return {"estimated_sec": None, "estimated_str": None, "source": None, "age_days": None, "stale_over_6m": False}
 
 
+def _week_start_for(dt: date, week_start_day: int = 0) -> date:
+    """Devuelve el inicio de semana configurable (0=lunes..6=domingo) para dt."""
+    offset = (dt.weekday() - (int(week_start_day or 0) % 7)) % 7
+    return dt - timedelta(days=offset)
+
+
+def _source_priority(src: Optional[str]) -> int:
+    s = str(src or "").strip().lower()
+    if "garmin" in s:
+        return 0
+    if "strava" in s:
+        return 1
+    if "intervals" in s:
+        return 2
+    if "polar" in s:
+        return 3
+    return 4
+
+
+def _canon_sport_bucket(sport_type: Optional[str]) -> str:
+    st = str(sport_type or "").strip().lower()
+    if st in ("carrera", "running", "trail", "trail_running", "treadmill_running"):
+        return "run"
+    if st in ("ciclismo", "cycling", "ride", "bici"):
+        return "bike"
+    if st in ("fuerza", "strength", "strength_training"):
+        return "strength"
+    return st or "other"
+
+
+def _deduplicate_and_normalize_activities(acts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Normaliza unidades (km/mi), detecta trail mal clasificado, conserva actividades sin FC/GPS (cinta)
+    y deduplica actividades repetidas entre fuentes priorizando Garmin Connect.
+    """
+    valid: List[Dict[str, Any]] = []
+    discarded_corrupt = 0
+    no_hr_or_gps_count = 0
+    sources: set = set()
+
+    for raw in acts or []:
+        if not isinstance(raw, dict):
+            discarded_corrupt += 1
+            continue
+        d_raw = str(raw.get("start_date") or "").strip()
+        if len(d_raw) < 10:
+            discarded_corrupt += 1
+            continue
+        unit = str(raw.get("unit") or raw.get("distance_unit") or "km").strip().lower()
+        dist_km = plan_config.normalize_distance_to_km(float(raw.get("distance_km") or 0.0), unit=unit)
+        dur_min = float(raw.get("duration_min") or 0.0)
+        bucket = _canon_sport_bucket(raw.get("sport_type"))
+        if bucket == "run" and (dist_km <= 0.05 or dur_min <= 1.0):
+            discarded_corrupt += 1
+            continue
+
+        a = dict(raw)
+        a["distance_km"] = dist_km
+        elev = float(a.get("elevation_gain") or 0.0)
+        name_low = str(a.get("name") or "").strip().lower()
+        # Detectar trail mal clasificado como carrera llana
+        if bucket == "run" and (
+            "trail" in name_low or "montaña" in name_low or (dist_km >= 2.0 and (elev / dist_km) >= 25.0)
+        ):
+            a["_is_trail_effort"] = True
+        if a.get("avg_hr") is None or "cinta" in name_low or "treadmill" in name_low or a.get("has_gps") is False:
+            no_hr_or_gps_count += 1
+        src = str(a.get("source") or "Garmin Connect").strip() or "Garmin Connect"
+        sources.add(src)
+        valid.append(a)
+
+    # Ordenar por prioridad de fuente para quedarnos con la fuente principal en duplicados
+    valid.sort(key=lambda x: (_source_priority(x.get("source")), str(x.get("start_date") or "")))
+    kept: List[Dict[str, Any]] = []
+    dedup_discarded = 0
+    for a in valid:
+        d_day = str(a.get("start_date") or "")[:10]
+        b = _canon_sport_bucket(a.get("sport_type"))
+        dist = float(a.get("distance_km") or 0.0)
+        is_dup = False
+        for k in kept:
+            if str(k.get("start_date") or "")[:10] == d_day and _canon_sport_bucket(k.get("sport_type")) == b:
+                k_dist = float(k.get("distance_km") or 0.0)
+                if abs(dist - k_dist) <= max(0.25, 0.03 * max(dist, k_dist)):
+                    is_dup = True
+                    # Enriquecer campos faltantes sin duplicar volumen
+                    if not k.get("avg_hr") and a.get("avg_hr"):
+                        k["avg_hr"] = a["avg_hr"]
+                    if not k.get("elevation_gain") and a.get("elevation_gain"):
+                        k["elevation_gain"] = a["elevation_gain"]
+                    break
+        if is_dup:
+            dedup_discarded += 1
+        else:
+            kept.append(a)
+
+    return {
+        "activities": kept,
+        "discarded_count": discarded_corrupt + dedup_discarded,
+        "dedup_discarded": dedup_discarded,
+        "no_hr_or_gps_count": no_hr_or_gps_count,
+        "sources": sorted(sources),
+    }
+
+
 def compute_athlete_state(
     user_id: str = "aaron",
     ref_date: Optional[date] = None,
     goal_cfg: Optional[Dict[str, Any]] = None,
+    week_start_day: Optional[int] = None,
+    intake_questionnaire: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Calcula el perfil completo de estado de forma del deportista antes de generar la semana.
@@ -174,11 +281,18 @@ def compute_athlete_state(
     d_365d = (today - timedelta(days=365)).isoformat()
 
     # 1. Actividades por ventana exacta de fechas (4-8-12 semanas, nunca LIMIT 30)
-    acts_365d = database.get_activities_in_date_window(d_365d, today_str, user_id=uid)
+    raw_acts_365d = database.get_activities_in_date_window(d_365d, today_str, user_id=uid)
+    norm_info = _deduplicate_and_normalize_activities(raw_acts_365d)
+    acts_365d = norm_info["activities"]
     acts_84d = [a for a in acts_365d if str(a.get("start_date") or "")[:10] >= d_84d]
     acts_56d = [a for a in acts_84d if str(a.get("start_date") or "")[:10] >= d_56d]
     acts_28d = [a for a in acts_56d if str(a.get("start_date") or "")[:10] >= d_28d]
     acts_by_id = {str(a.get("external_id") or a.get("id") or ""): a for a in acts_365d if a.get("external_id") or a.get("id")}
+    wk_start_day = int(
+        week_start_day
+        if week_start_day is not None
+        else ((goal_cfg or {}).get("week_start_day") or 0)
+    ) % 7
 
     def _is_run(a: Dict[str, Any]) -> bool:
         st = str(a.get("sport_type") or "").strip().lower()
@@ -211,7 +325,7 @@ def compute_athlete_state(
 
     # Larga de referencia: mediana de las últimas 3-4 largas semanales completas (w_off 1..8, sin semana en curso); si < 3, 0.95 x máximo
     import statistics as _stats
-    monday_ref = today - timedelta(days=today.weekday())
+    monday_ref = _week_start_for(today, wk_start_day)
     weekly_long_kms: List[float] = []
     weekly_long_mins: List[float] = []
     for w_off in range(1, 9):
@@ -241,7 +355,7 @@ def compute_athlete_state(
     # Semanas consecutivas reales de carga previas (semanas lunes-domingo, igual que el plan)
     # Cuenta como carga si llega al >= 70 % de la media de 4 semanas y tiene >= 2 salidas.
     # Una semana floja (w=1) no pone a 0 el contador si las 3 anteriores (w=2,3,4) eran de carga.
-    monday = today - timedelta(days=today.weekday())
+    monday = _week_start_for(today, wk_start_day)
     weekly_stats_8w: List[Dict[str, Any]] = []
     for w_off in range(1, 9):
         w_mon = monday - timedelta(days=7 * w_off)
@@ -334,7 +448,9 @@ def compute_athlete_state(
     # 4. Marcas y ritmo umbral (sin inventar 285s ni sobrescribir sin confirmación)
     personal_records = database.get_personal_records()
     profile = database.get_athlete_profile(uid)
-    raw_setting_thresh = database.get_setting("threshold_pace_sec")
+    raw_setting_thresh = database.get_setting(f"threshold_pace_sec:{uid}")
+    if raw_setting_thresh is None and uid == "aaron":
+        raw_setting_thresh = database.get_setting("threshold_pace_sec")
     confirmed_sec: Optional[float] = None
     confirmed_source: Optional[str] = None
     try:
@@ -443,17 +559,59 @@ def compute_athlete_state(
     if confirmed_sec is None:
         puntos_debiles.append("Ritmo umbral sin confirmar: usar esfuerzo percibido (RPE) o pulso hasta confirmar marca o prueba.")
 
-    # Nivel de confianza
+    # Nivel de confianza (data_confidence) según semanas con datos, huecos, fuentes y descartadas
+    weeks_with_data = sum(1 for w in weekly_stats_8w if w["runs"] >= 1)
+    gaps_in_last_4w = sum(1 for w in weekly_stats_8w[:4] if w["runs"] == 0)
+    discarded_count = int(norm_info["discarded_count"])
     conf_reasons: List[str] = []
-    if no_running_base or run_sessions_8w < 4:
+    if no_running_base or run_sessions_8w < 4 or weeks_with_data < 3 or gaps_in_last_4w >= 2:
         nivel_confianza = "baja"
-        conf_reasons.append(f"Pocas sesiones de carrera en últimas 8 semanas ({run_sessions_8w}).")
-    elif run_sessions_8w >= 12 and (ewma.get("sample_quality") == "high" or today_well is not None or latest_checkin is not None):
+        conf_reasons.append(
+            f"Datos limitados o con huecos ({run_sessions_8w} carreras, {weeks_with_data}/8 sem con datos, {gaps_in_last_4w} huecos en 4 sem)."
+        )
+    elif run_sessions_8w >= 12 and weeks_with_data >= 6 and gaps_in_last_4w == 0 and (ewma.get("sample_quality") == "high" or today_well is not None or latest_checkin is not None):
         nivel_confianza = "alta"
-        conf_reasons.append(f"Base sólida de {run_sessions_8w} carreras en 8 semanas con seguimiento de carga.")
+        conf_reasons.append(f"Base sólida de {run_sessions_8w} carreras en {weeks_with_data}/8 semanas con seguimiento de carga.")
     else:
         nivel_confianza = "media"
-        conf_reasons.append(f"Historial moderado ({run_sessions_8w} carreras en 8 semanas).")
+        conf_reasons.append(f"Historial moderado ({run_sessions_8w} carreras en {weeks_with_data}/8 semanas).")
+    if discarded_count > 0:
+        conf_reasons.append(f"Actividades descartadas/duplicadas: {discarded_count}.")
+
+    # Cuestionario inicial opcional cuando la confianza es baja (peso menor que datos reales)
+    intake = intake_questionnaire
+    if intake is None:
+        try:
+            import json as _json
+            raw_iq = database.get_setting(f"athlete_intake:{uid}")
+            intake = _json.loads(raw_iq) if raw_iq else None
+        except Exception:
+            intake = None
+    intake_applied = False
+    if nivel_confianza == "baja" and isinstance(intake, dict) and intake:
+        hab_km = float(intake.get("habitual_km_sem") or 0.0)
+        iq_long = float(intake.get("tirada_larga_reciente_km") or 0.0)
+        iq_years = float(intake.get("anos_corriendo") or 0.0)
+        if hab_km > 0:
+            intake_applied = True
+            if run_weekly_avg_4w > 0:
+                # Peso menor que datos reales: 70% real + 30% cuestionario acotado
+                blended = round(0.70 * run_weekly_avg_4w + 0.30 * min(hab_km, run_weekly_avg_4w * 1.5), 1)
+                run_weekly_avg_4w = blended
+                if last_load_week_km_real <= 0:
+                    last_load_week_km_real = blended
+            elif iq_years >= 1.0:
+                # Regreso conservador con experiencia previa (sin extrapolar al 100%)
+                conservative_km = min(20.0, round(hab_km * 0.55, 1))
+                run_weekly_avg_4w = conservative_km
+                last_load_week_km_real = conservative_km
+                no_running_base = False
+                nivel = "principiante"
+            if iq_long > 0 and longest_run_km_8w <= 0 and not no_running_base:
+                longest_run_km_8w = min(round(iq_long * 0.70, 1), round(run_weekly_avg_4w * 0.45, 1))
+                ref_long_run_km_8w = longest_run_km_8w
+        if intake.get("lesiones") and not cfg.get("injury_status"):
+            puntos_debiles.append(f"Lesión reportada en cuestionario: {str(intake.get('lesiones'))[:80]}")
 
     if est_info.get("stale_over_6m"):
         if nivel_confianza == "alta":
@@ -481,6 +639,15 @@ def compute_athlete_state(
         "no_running_base": no_running_base,
         "nivel": nivel,
         "nivel_confianza": nivel_confianza,
+        "data_confidence": nivel_confianza,
+        "data_confidence_details": {
+            "weeks_with_data_8w": weeks_with_data,
+            "gaps_in_last_4w": gaps_in_last_4w,
+            "sources": norm_info["sources"],
+            "discarded_count": discarded_count,
+            "no_hr_or_gps_count": int(norm_info["no_hr_or_gps_count"]),
+            "intake_applied": intake_applied,
+        },
         "motivos_confianza": conf_reasons,
         "base_volumen": {
             "window_4w_km": run_km_4w,
