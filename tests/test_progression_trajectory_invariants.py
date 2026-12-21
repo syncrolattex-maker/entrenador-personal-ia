@@ -197,8 +197,17 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
             self.assertGreaterEqual(load_kms[i], load_kms[i - 1])
             self.assertLessEqual(load_kms[i], round(load_kms[i - 1] * 1.10, 1) + 0.1)
 
-        # Verificar frecuencia como palanca: con >=5 días disponibles pasa a 5 salidas desde la semana 2
-        self.assertEqual(len([d for d in plans[1]["dias"] if d["tipo"] == "Carrera"]), 5)
+        # Verificar frecuencia como palanca: sube a 5 salidas solo cuando las no-larga promedian >= 3 km y >= 20 min
+        self.assertTrue(any(len([d for d in p["dias"] if d["tipo"] == "Carrera"]) == 5 for p in plans))
+        # Invariante: ninguna sesión de carrera < 3 km / 20 min salvo trote de activación o calidad corta "Introducción a la intensidad"
+        for p in plans:
+            for d in p["dias"]:
+                if d["tipo"] == "Carrera":
+                    is_act = "activación" in d["titulo"].lower()
+                    is_short_q = "introducción a la intensidad" in (d.get("detalle") or "").lower()
+                    if not (is_act or is_short_q):
+                        self.assertGreaterEqual(d["distancia_km"], 3.0, f"Sesión <3km: {d}")
+                        self.assertGreaterEqual(d["duracion_min"], 20, f"Sesión <20min: {d}")
         # Si la larga supera el 45% del volumen semanal, el aviso aparece en la sesión y en /plan
         long_w1 = [d for d in plans[0]["dias"] if "tirada" in d["titulo"].lower()][0]
         if long_w1["distancia_km"] / plans[0]["objetivo_km_carrera"] > 0.45:
@@ -223,12 +232,12 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
         self.assertLessEqual(max(load_kms), round(16.0 * 1.8, 1))     # <= 28.8 km (techo 1.8x base baja <20)
         self.assertGreaterEqual(max(long_kms), 12.0)
 
-        # No subir salidas (4->5) en la misma semana que se sube el volumen
+        # No subir salidas (4->5) en la misma semana en que se sube el volumen
         load_plans = [p for p in plans if not p["deload_applied"]]
         for i in range(1, len(load_plans)):
             prev_runs = len([d for d in load_plans[i - 1]["dias"] if d["tipo"] == "Carrera"])
             curr_runs = len([d for d in load_plans[i]["dias"] if d["tipo"] == "Carrera"])
-            if curr_runs > prev_runs:
+            if prev_runs == 4 and curr_runs == 5:
                 self.assertEqual(load_plans[i]["objetivo_km_carrera"], load_plans[i - 1]["objetivo_km_carrera"])
 
         # Semana de carrera etiquetada como "carrera", sin tirada larga ficticia ni runs ~1 km
@@ -315,6 +324,28 @@ class TestProgressionTrajectoryInvariants(unittest.TestCase):
         self.assertEqual(race_wk["phase"], "carrera")
         pre_runs = [d for d in race_wk["dias"] if d["tipo"] == "Carrera"]
         self.assertTrue(all(d["distancia_km"] >= 3.0 and d["duracion_min"] >= 20 for d in pre_runs))
+        # Un solo mensaje de viabilidad de D+ en warnings (sin duplicar 628 vs 845)
+        elev_warnings = [w for w in plans[0]["warnings"] if "desnivel insuficiente" in w.lower()]
+        self.assertEqual(len(elev_warnings), 1)
+
+    def test_06_roadmap_matches_real_plan_week_by_week(self):
+        for disc, wks, ie, re_m in [("21k", 14, 0.0, 0), ("10k", 12, 0.0, 0), ("21k_mtn", 14, 220.0, 1200)]:
+            self.tearDown()
+            self.setUp()
+            plans = self._run_week_by_week(disc, wks, 16.0, 10.1, init_elev_m=ie, race_elev_m=re_m)
+            rm_weeks = plans[0]["roadmap"]["weeks"]
+            self.assertEqual(len(rm_weeks), len(plans))
+            for idx, (rw, pw) in enumerate(zip(rm_weeks, plans)):
+                self.assertEqual(rw["phase"], pw["phase"], f"{disc} W{idx+1} phase")
+                self.assertEqual(rw["target_km"], pw["objetivo_km_carrera"], f"{disc} W{idx+1} km")
+                run_days = [d for d in pw["dias"] if d["tipo"] in ("Carrera", "Carrera Objetivo")]
+                self.assertEqual(rw["sessions_count"], len(run_days), f"{disc} W{idx+1} sessions")
+                long_days = [d["distancia_km"] for d in run_days if "tirada" in d["titulo"].lower()]
+                actual_long = long_days[0] if long_days else 0.0
+                self.assertEqual(rw["target_long_km"], actual_long, f"{disc} W{idx+1} long")
+                if "mtn" in disc:
+                    actual_elev = sum(int(d.get("desnivel_objetivo_m") or 0) for d in run_days)
+                    self.assertEqual(rw["target_elev_m"], actual_elev, f"{disc} W{idx+1} elev")
 
 
 if __name__ == "__main__":

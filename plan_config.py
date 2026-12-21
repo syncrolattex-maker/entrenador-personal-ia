@@ -404,26 +404,7 @@ def compute_mountain_elevation_plan(
 
     # Referencia de pico: 100-150% del D+ de la carrera solo si la base progresiva ya llega cerca
     peak_ceiling = round(race_d * 1.35)
-    load_wks = max(0, int(weeks_to_race) - int(taper_weeks or 0) - (int(weeks_to_race) // 4)) if weeks_to_race is not None else None
-    projected_peak_elev_m = (
-        round(max(recent_d, 100.0) * (1.13 ** load_wks))
-        if load_wks is not None
-        else None
-    )
-    elev_insufficient = False
-    if projected_peak_elev_m is not None and projected_peak_elev_m < race_d:
-        elev_insufficient = True
-        warnings.append(
-            f"Base de desnivel insuficiente para {race_d} m D+: con tu base actual ({round(recent_d)} m/sem) y progresión segura "
-            f"(+13 %/sem en {load_wks} sem de carga) proyectas ~{projected_peak_elev_m} m/sem frente al 100 % de la carrera ({race_d} m). "
-            f"Subimos hasta {base_load_d} m sin forzar."
-        )
-    elif phase == "especifica" and base_load_d < race_d and recent_d < race_d * 0.45:
-        elev_insufficient = True
-        warnings.append(
-            f"Base de desnivel insuficiente ({round(recent_d)} m/sem vs {race_d} m de la prueba): "
-            f"subimos el D+ un máximo seguro (+13 %, hasta {base_load_d} m) sin forzar el 100–150 % de pico."
-        )
+    elev_insufficient = bool(phase == "especifica" and base_load_d < race_d and recent_d < race_d * 0.45)
     base_load_d = min(peak_ceiling, max(100, int(round(base_load_d))))
 
     if is_deload:
@@ -456,7 +437,7 @@ def compute_mountain_elevation_plan(
         "base_load_elev_m": base_load_d,
         "peak_elev_target_m": race_d,
         "peak_elev_range_m": [race_d, peak_ceiling],
-        "projected_peak_elev_m": projected_peak_elev_m,
+        "projected_peak_elev_m": None,
         "elev_insufficient": elev_insufficient,
         "race_elev_gain_m": race_d,
         "long_run_elev_m": long_elev,
@@ -859,6 +840,77 @@ DISCIPLINE_PEAK_BENCHMARKS: Dict[str, Dict[str, float]] = {
 }
 
 
+def compute_run_session_distribution(
+    effective_weekly_km: float,
+    larga_km: float,
+    avail_cnt: int,
+    easy_pace_sec: float = 360.0,
+    has_injury: bool = False,
+    phase: str = "base",
+    is_taper: bool = False,
+    days_to_race: Optional[int] = None,
+    plan_type: str = "10k",
+    allow_five_runs: bool = True,
+) -> Dict[str, Any]:
+    """
+    Fuente única de verdad para el número de salidas (3, 4 o 5) y reparto de km no-larga.
+    Solo sube a 5 (o 4) salidas si las sesiones NO larga salen con media >= 3.0 km y >= 20 min
+    al ritmo real del atleta.
+    """
+    pace_s = max(240.0, min(540.0, float(easy_pace_sec or 360.0)))
+    min_non_long_km = max(3.0, round((20.0 * 60.0) / pace_s, 2))
+    rem_km = max(0.0, round(float(effective_weekly_km) - float(larga_km), 1))
+    blocked = (
+        plan_type == "ciclismo"
+        or has_injury
+        or phase in ("post_carrera", "carrera")
+        or (is_taper and days_to_race is not None and days_to_race <= 7)
+    )
+    use_five = bool(allow_five_runs and not blocked and avail_cnt >= 5 and (rem_km / 4.0) >= min_non_long_km and rem_km >= 12.0)
+    use_four = bool(not use_five and not blocked and avail_cnt >= 4 and (rem_km / 3.0) >= min_non_long_km and rem_km >= 9.0)
+
+    if use_five:
+        calidad_km = max(min_non_long_km, round(rem_km * 0.28, 1))
+        rodaje_km = max(min_non_long_km, round(rem_km * 0.24, 1))
+        rodaje2_km = max(min_non_long_km, round(rem_km * 0.24, 1))
+        rodaje3_km = round(rem_km - calidad_km - rodaje_km - rodaje2_km, 1)
+        if rodaje3_km < min_non_long_km:
+            base_each = round(rem_km / 4.0, 1)
+            calidad_km = base_each
+            rodaje_km = base_each
+            rodaje2_km = base_each
+            rodaje3_km = round(rem_km - 3.0 * base_each, 1)
+        runs_count = 5
+    elif use_four:
+        calidad_km = max(min_non_long_km, round(rem_km * 0.34, 1))
+        rodaje_km = max(min_non_long_km, round(rem_km * 0.33, 1))
+        rodaje2_km = round(rem_km - calidad_km - rodaje_km, 1)
+        if rodaje2_km < min_non_long_km:
+            base_each = round(rem_km / 3.0, 1)
+            calidad_km = base_each
+            rodaje_km = base_each
+            rodaje2_km = round(rem_km - 2.0 * base_each, 1)
+        rodaje3_km = 0.0
+        runs_count = 4
+    else:
+        rodaje_km = min(round(rem_km, 1), max(min_non_long_km, round(rem_km * 0.55, 1))) if rem_km >= min_non_long_km else round(rem_km * 0.55, 1)
+        calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
+        rodaje2_km = 0.0
+        rodaje3_km = 0.0
+        runs_count = min(3, max(1, avail_cnt))
+
+    return {
+        "min_non_long_km": min_non_long_km,
+        "use_five_runs": use_five,
+        "use_four_runs": use_four,
+        "runs_count": runs_count,
+        "calidad_km": round(calidad_km, 1),
+        "rodaje_km": round(rodaje_km, 1),
+        "rodaje2_km": round(rodaje2_km, 1),
+        "rodaje3_km": round(rodaje3_km, 1),
+    }
+
+
 def build_training_roadmap(
     discipline: str,
     today: date,
@@ -874,6 +926,7 @@ def build_training_roadmap(
     tsb: Optional[float] = None,
     no_running_base: bool = False,
     has_injury: bool = False,
+    easy_pace_sec: float = 360.0,
 ) -> Dict[str, Any]:
     """
     Genera la hoja de ruta determinista de las N semanas hasta la carrera y evalúa viabilidad.
@@ -911,7 +964,15 @@ def build_training_roadmap(
     effective_wk_cap = min(soft_wk_cap, cycle_peak_cap)
 
     cons_load = int(consecutive_load_weeks or 0)
-    prev_sess_cnt = 4 if (avail_cnt >= 4 and (curr_load_km - curr_long_km) >= 4.5) else min(3, avail_cnt)
+    init_dist = compute_run_session_distribution(
+        curr_load_km,
+        curr_long_km,
+        avail_cnt,
+        easy_pace_sec=easy_pace_sec,
+        plan_type=discipline,
+    )
+    prev_sess_cnt = init_dist["runs_count"]
+    min_nl_km = init_dist["min_non_long_km"]
     weeks_out: List[Dict[str, Any]] = []
     peak_km = 0.0
     peak_long_km = 0.0
@@ -953,7 +1014,7 @@ def build_training_roadmap(
             wk_target = round(curr_load_km * 0.65, 1)
             avail_pre = max(0.0, round(wk_target - race_km_wk, 1))
             pre_runs = min(3, int(avail_pre // 3.0)) if avail_pre >= 3.0 else (1 if avail_cnt >= 2 else 0)
-            pre_km = avail_pre if avail_pre >= 3.0 else (3.0 if pre_runs == 1 else 0.0)
+            pre_km = avail_pre if avail_pre >= 3.0 else (3.2 if pre_runs == 1 else 0.0)
             wk_km = round(race_km_wk + pre_km, 1)
             wk_long = 0.0
             wk_elev = race_elev_wk
@@ -962,31 +1023,46 @@ def build_training_roadmap(
         elif is_del or ph == "post_carrera":
             factor = 0.55 if ph == "post_carrera" else (0.80 if is_tap else 0.78)
             wk_km = round(curr_load_km * factor, 1)
-            wk_long = min(soft_long_cap, round(curr_long_km * (0.75 if is_per_del else factor), 1))
+            wk_long = min(soft_long_cap, round(curr_long_km * 0.75, 1)) if (is_per_del or is_tap) else min(soft_long_cap, round(wk_km * 0.38, 1))
             wk_elev = max(80, round(curr_elev_m * factor)) if is_mtn else 0
             cons_load = 0
-            sess_cnt = 5 if (avail_cnt >= 5 and prev_sess_cnt >= 5) else (4 if avail_cnt >= 4 else 3)
+            sess_cnt = compute_run_session_distribution(
+                wk_km,
+                wk_long,
+                avail_cnt,
+                easy_pace_sec=easy_pace_sec,
+                has_injury=has_injury,
+                phase=ph,
+                is_taper=is_tap,
+                days_to_race=d_to_r,
+                plan_type=discipline,
+                allow_five_runs=(prev_sess_cnt >= 5),
+            )["runs_count"]
         else:
-            step_up_five = (w_idx >= 1 and avail_cnt >= 5 and prev_sess_cnt == 4)
+            step_up_five = (avail_cnt >= 5 and prev_sess_cnt == 4 and (curr_load_km - curr_long_km) / 4.0 >= min_nl_km)
             if w_idx == 0 and fatigue_level == "alta":
                 wk_km = min(effective_wk_cap, round(curr_load_km * 0.85, 1))
-                sess_cnt = prev_sess_cnt
             elif step_up_five:
                 # No subir frecuencia y volumen a la vez: mantener km al pasar de 4 a 5 salidas
                 wk_km = min(effective_wk_cap, curr_load_km)
-                sess_cnt = 5
             else:
                 wk_km = min(effective_wk_cap, round(curr_load_km * growth_rate, 1))
-                if avail_cnt >= 5 and (prev_sess_cnt >= 5 or w_idx >= 1):
-                    sess_cnt = 5
-                elif avail_cnt >= 4 and (wk_km - curr_long_km) >= 4.5:
-                    sess_cnt = 4
-                else:
-                    sess_cnt = min(3, avail_cnt)
-            prev_sess_cnt = sess_cnt
             # Larga progresa hasta 45% (o relajado hasta 60% si ya era >45%), nunca > +10%
             max_share = min(0.60, max(0.45, curr_long_km / wk_km if wk_km > 0 else 0.45))
             wk_long = min(soft_long_cap, round(wk_km * max_share, 1), round(max(curr_long_km * 1.08, wk_km * 0.38), 1))
+            sess_cnt = compute_run_session_distribution(
+                wk_km,
+                wk_long,
+                avail_cnt,
+                easy_pace_sec=easy_pace_sec,
+                has_injury=has_injury,
+                phase=ph,
+                is_taper=is_tap,
+                days_to_race=d_to_r,
+                plan_type=discipline,
+                allow_five_runs=(prev_sess_cnt >= 5 or step_up_five),
+            )["runs_count"]
+            prev_sess_cnt = sess_cnt
             curr_load_km = wk_km
             curr_long_km = wk_long
             if is_mtn:
@@ -1035,7 +1111,7 @@ def build_training_roadmap(
     if is_mtn and spec.get("requires_date") and peak_elev_m < race_d:
         viable = False
         viability_msgs.append(
-            f"Desnivel insuficiente para esta fecha: con progresión máxima de +13 %/sem proyectas "
+            f"Base de desnivel insuficiente para esta fecha: con progresión máxima de +13 %/sem proyectas "
             f"{peak_elev_m} m/sem frente a {race_d} m D+ de la prueba. No aceleramos el desnivel."
         )
     viability_warning: Optional[str] = " ".join(viability_msgs) if viability_msgs else None
