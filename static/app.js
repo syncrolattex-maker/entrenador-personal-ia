@@ -3015,7 +3015,109 @@ function renderAthleteStateCard(plan) {
     propRow.appendChild(btn);
     box.appendChild(propRow);
   }
+  renderPlanStartingPointCard(plan);
   renderPlanRoadmapCard(plan);
+}
+
+async function savePlanStartingPoint(weeklyVal, longVal) {
+  try {
+    const res = await authFetch("/api/plan/starting-point", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        manual_current_weekly_km: weeklyVal === "" ? null : Number(weeklyVal),
+        manual_current_long_km: longVal === "" ? null : Number(longVal)
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "No se pudo actualizar el punto de partida");
+    if (typeof loadPlanSemanal === "function") await loadPlanSemanal();
+  } catch (err) {
+    alert(err.message || "Error guardando punto de partida");
+  }
+}
+
+function renderPlanStartingPointCard(plan) {
+  const card = document.getElementById("plan-starting-point-card");
+  if (!card) return;
+  const sp = plan && plan.starting_point;
+  if (!sp) {
+    card.style.display = "none";
+    card.innerHTML = "";
+    return;
+  }
+  card.innerHTML = "";
+  card.style.display = "block";
+
+  const hdr = document.createElement("div");
+  hdr.style.display = "flex";
+  hdr.style.justifyContent = "space-between";
+  hdr.style.alignItems = "center";
+  hdr.style.flexWrap = "wrap";
+  hdr.style.gap = "8px";
+
+  const title = document.createElement("strong");
+  title.className = "body-xs";
+  title.textContent = "🧭 Tu punto de partida";
+  hdr.appendChild(title);
+
+  const srcBadge = document.createElement("span");
+  srcBadge.className = "body-xs muted tabular-num";
+  const srcs = Array.isArray(sp.sources) && sp.sources.length ? sp.sources.join(", ") : "Historial";
+  srcBadge.textContent = `${srcs} · ${sp.history_weeks || 0} sem de historial · Confianza ${sp.data_confidence || "media"}`;
+  hdr.appendChild(srcBadge);
+  card.appendChild(hdr);
+
+  const metrics = document.createElement("div");
+  metrics.className = "body-xs tabular-num";
+  metrics.style.marginTop = "6px";
+  metrics.textContent = `Base: ${sp.weekly_km} km/sem · Larga: ${sp.long_run_km} km · Salidas: ${sp.runs_per_week}/sem · Ritmo: ${sp.pace_str}`;
+  card.appendChild(metrics);
+
+  if (sp.needs_manual_prompt) {
+    const promptEl = document.createElement("div");
+    promptEl.className = "body-xs";
+    promptEl.style.marginTop = "6px";
+    promptEl.style.color = "#B45309";
+    promptEl.textContent = "Historial corto o incompleto: puedes rellenar manualmente tus km y tirada larga actuales para ajustar el punto de partida.";
+    card.appendChild(promptEl);
+  }
+
+  const formRow = document.createElement("div");
+  formRow.style.display = "flex";
+  formRow.style.flexWrap = "wrap";
+  formRow.style.alignItems = "center";
+  formRow.style.gap = "8px";
+  formRow.style.marginTop = "8px";
+
+  const wkInput = document.createElement("input");
+  wkInput.type = "number";
+  wkInput.step = "0.5";
+  wkInput.min = "1";
+  wkInput.placeholder = "Km semanales actuales";
+  wkInput.value = sp.manual_current_weekly_km != null ? String(sp.manual_current_weekly_km) : "";
+  wkInput.className = "strava-chip-btn";
+  wkInput.style.width = "155px";
+
+  const longInput = document.createElement("input");
+  longInput.type = "number";
+  longInput.step = "0.5";
+  longInput.min = "1";
+  longInput.placeholder = "Tirada larga actual";
+  longInput.value = sp.manual_current_long_km != null ? String(sp.manual_current_long_km) : "";
+  longInput.className = "strava-chip-btn";
+  longInput.style.width = "145px";
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "strava-chip-btn";
+  saveBtn.textContent = "Aplicar y regenerar";
+  saveBtn.addEventListener("click", () => savePlanStartingPoint(wkInput.value, longInput.value));
+
+  formRow.appendChild(wkInput);
+  formRow.appendChild(longInput);
+  formRow.appendChild(saveBtn);
+  card.appendChild(formRow);
 }
 
 function renderPlanRoadmapCard(plan) {

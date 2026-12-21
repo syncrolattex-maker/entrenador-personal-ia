@@ -827,6 +827,20 @@ def validate_and_normalize_goal_config(
     sex_raw = str(payload.get("sex", prev.get("sex", "")) or "").strip().upper()[:1]
     sex_val = sex_raw if sex_raw in ("M", "F", "X") else None
 
+    def _opt_pos_float(key: str, max_v: float) -> Optional[float]:
+        if key in payload:
+            raw_v = payload.get(key)
+            if raw_v in (None, ""):
+                return None
+            val_f = float(raw_v)
+            return round(min(max_v, val_f), 1) if val_f > 0 else None
+        if not discipline_changed and prev.get(key) is not None:
+            return round(min(max_v, float(prev[key])), 1)
+        return None
+
+    manual_current_weekly_km = _opt_pos_float("manual_current_weekly_km", 200.0)
+    manual_current_long_km = _opt_pos_float("manual_current_long_km", 60.0)
+
     return {
         "discipline": disc,
         "race_name": race_name,
@@ -848,6 +862,8 @@ def validate_and_normalize_goal_config(
         "goal_bike_km": goal_bike_km,
         "goal_strength_sessions": goal_strength_sessions,
         "manual_run_km": manual_run_km,
+        "manual_current_weekly_km": manual_current_weekly_km,
+        "manual_current_long_km": manual_current_long_km,
         "plan_start_date": start_date_keep,
         "last_load_week_km": prev.get("last_load_week_km") if not discipline_changed else None,
         "last_load_week_elev_m": prev.get("last_load_week_elev_m") if not discipline_changed else None,
@@ -1002,6 +1018,8 @@ def build_training_roadmap(
     easy_pace_sec: float = 360.0,
     data_confidence: str = "media",
     medical_case: Optional[str] = None,
+    sustained_peak_km: float = 0.0,
+    acwr: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Genera la hoja de ruta determinista de las N semanas hasta la carrera y evalúa viabilidad.
@@ -1042,6 +1060,17 @@ def build_training_roadmap(
         growth_rate = 1.09
     cycle_peak_cap = round(float(start_load_km) * 1.8, 1) if low_10k_base else soft_wk_cap
     effective_wk_cap = min(soft_wk_cap, cycle_peak_cap)
+
+    reload_eligible = bool(
+        not medical_case
+        and not has_injury
+        and fatigue_level != "alta"
+        and (acwr is None or float(acwr) < 1.35)
+        and float(sustained_peak_km or 0.0) >= 15.0
+        and curr_load_km > 0
+        and curr_load_km < (0.60 * float(sustained_peak_km))
+    )
+    reload_target_km = round(0.70 * float(sustained_peak_km or 0.0), 1) if reload_eligible else 0.0
 
     cons_load = int(consecutive_load_weeks or 0)
     init_dist = compute_run_session_distribution(
@@ -1131,7 +1160,12 @@ def build_training_roadmap(
                 # No subir frecuencia y volumen a la vez: mantener km al pasar de 4 a 5 salidas
                 wk_km = min(effective_wk_cap, curr_load_km)
             else:
-                wk_km = min(effective_wk_cap, round(curr_load_km * growth_rate, 1))
+                wk_rate = (
+                    1.13
+                    if (reload_eligible and curr_load_km < reload_target_km)
+                    else growth_rate
+                )
+                wk_km = min(effective_wk_cap, round(curr_load_km * wk_rate, 1))
             # Larga progresa hasta 45% (o relajado hasta 60% si ya era >45%), nunca > +10%
             max_share = min(0.60, max(0.45, curr_long_km / wk_km if wk_km > 0 else 0.45))
             wk_long = min(soft_long_cap, round(wk_km * max_share, 1), round(max(curr_long_km * 1.08, wk_km * 0.38), 1))

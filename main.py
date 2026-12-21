@@ -2908,6 +2908,34 @@ def _construir_plan_semanal(
 
     data_confidence = str(state_profile.get("data_confidence") or state_profile.get("nivel_confianza") or "media")
     medical_case = plan_config.detect_medical_case(cfg.get("medical_condition"), cfg.get("injury_status"))
+    sustained_peak_km = float(base_vol.get("sustained_peak_km") or 0.0)
+    acwr_val = (state_profile.get("fatiga") or {}).get("acwr")
+    manual_curr_wk = cfg.get("manual_current_weekly_km")
+    manual_curr_long = cfg.get("manual_current_long_km")
+    is_layoff_return = bool(
+        sustained_peak_km >= 15.0
+        and recent_weekly > 0
+        and recent_weekly < (0.60 * sustained_peak_km)
+        and prev_load_km is None
+    )
+    if is_layoff_return:
+        anchor_km = recent_weekly
+    if manual_curr_wk is not None and float(manual_curr_wk) > 0:
+        anchor_km = float(manual_curr_wk)
+    if manual_curr_long is not None and float(manual_curr_long) > 0:
+        recent_longest_km = float(manual_curr_long)
+
+    reload_active = bool(
+        not medical_case
+        and not cfg.get("has_injury")
+        and not str(cfg.get("injury_status") or "").strip()
+        and fat_estado != "alta"
+        and (acwr_val is None or float(acwr_val) < 1.35)
+        and sustained_peak_km >= 15.0
+        and anchor_km > 0
+        and anchor_km < (0.60 * sustained_peak_km)
+        and round(anchor_km, 1) < round(0.70 * sustained_peak_km, 1)
+    )
 
     if not cfg.get("cycle_base_km") and anchor_km > 0:
         cfg["cycle_base_km"] = round(anchor_km, 1)
@@ -2915,7 +2943,9 @@ def _construir_plan_semanal(
     low_10k_base = (plan_type == "10k" and cycle_base_km > 0.0 and cycle_base_km < 20.0)
     if low_10k_base:
         max_wk_km = min(max_wk_km, round(cycle_base_km * 1.8, 1))
-    if data_confidence == "baja":
+    if reload_active:
+        load_growth_factor = 1.13
+    elif data_confidence == "baja":
         load_growth_factor = 1.05
     elif low_10k_base:
         load_growth_factor = 1.07
@@ -2954,12 +2984,13 @@ def _construir_plan_semanal(
             base_weekly_km = min(max_wk_km, round(anchor_km, 1))
         else:
             base_weekly_km = min(max_wk_km, round(anchor_km * load_growth_factor, 1))
-            if prev_load_km is not None and load_avg_4w > 0:
-                safety_ceil = round(load_avg_4w * 1.25, 1)
-                base_weekly_km = min(base_weekly_km, safety_ceil)
-            elif prev_load_km is None and recent_weekly > 0:
-                safety_ceil = round(recent_weekly * 1.18, 1)
-                base_weekly_km = min(base_weekly_km, safety_ceil)
+            if not reload_active and manual_curr_wk is None:
+                if prev_load_km is not None and load_avg_4w > 0:
+                    safety_ceil = round(load_avg_4w * 1.25, 1)
+                    base_weekly_km = min(base_weekly_km, safety_ceil)
+                elif prev_load_km is None and recent_weekly > 0:
+                    safety_ceil = round(recent_weekly * 1.18, 1)
+                    base_weekly_km = min(base_weekly_km, safety_ceil)
     else:
         base_weekly_km = min(max_wk_km, 9.0)
 
@@ -2979,13 +3010,30 @@ def _construir_plan_semanal(
     for age_adv in plan_config.evaluate_age_and_sex_advisories(cfg.get("age"), cfg.get("sex")):
         if age_adv not in warnings:
             warnings.append(age_adv)
-    if data_confidence == "baja" and not medical_case:
+    if data_confidence == "baja" and not medical_case and not reload_active:
         low_conf_msg = (
             "Confianza de datos baja: no extrapolamos progresión agresiva (máx. +5 %/sem). "
-            "Completa el cuestionario inicial o registra más semanas para afinar el plan."
+            "Puedes indicar tus km semanales y tirada larga actuales en 'Tu punto de partida'."
         )
         if low_conf_msg not in warnings:
             warnings.append(low_conf_msg)
+    if reload_active:
+        reload_msg = (
+            f"Recarga acelerada controlada tras parón: tu pico sostenido previo fue {sustained_peak_km:.1f} km/sem; "
+            f"subimos +13 %/sem hasta ~70 % ({round(0.70 * sustained_peak_km, 1):.1f} km/sem) antes de volver a +8–10 %/sem."
+        )
+        if reload_msg not in warnings:
+            warnings.append(reload_msg)
+    if manual_curr_wk is not None and recent_weekly > 0 and abs(float(manual_curr_wk) - recent_weekly) > (0.40 * recent_weekly):
+        warnings.append(
+            f"Tu valor manual ({float(manual_curr_wk):.1f} km/sem) difiere más de un 40 % de los datos reales ({recent_weekly:.1f} km/sem). Mandan tus datos manuales."
+        )
+    if manual_curr_long is not None and float(base_vol.get("ref_long_run_km_8w") or 0.0) > 0:
+        real_l = float(base_vol["ref_long_run_km_8w"])
+        if abs(float(manual_curr_long) - real_l) > (0.40 * real_l):
+            warnings.append(
+                f"Tu tirada larga manual ({float(manual_curr_long):.1f} km) difiere más de un 40 % de los datos reales ({real_l:.1f} km). Mandan tus datos manuales."
+            )
     has_injury = bool(cfg.get("has_injury") or str(cfg.get("injury_status") or "").strip() or medical_case)
     if medical_case:
         effective_weekly_km = min(effective_weekly_km, 9.0)
@@ -3047,6 +3095,8 @@ def _construir_plan_semanal(
         easy_pace_sec=easy_pace_sec,
         data_confidence=data_confidence,
         medical_case=medical_case,
+        sustained_peak_km=sustained_peak_km,
+        acwr=acwr_val,
     )
     if roadmap.get("viability_warning") and roadmap["viability_warning"] not in warnings:
         warnings.append(roadmap["viability_warning"])
@@ -3818,6 +3868,22 @@ def _construir_plan_semanal(
         },
         "elevation_gain_target_m": elev_target_out,
         "roadmap": roadmap,
+        "starting_point": {
+            "weekly_km": round(float(anchor_km), 1),
+            "target_weekly_km": effective_weekly_km,
+            "long_run_km": round(float(larga_km), 1) if plan_type != "ciclismo" else 0.0,
+            "runs_per_week": len([d for d in dias if d.get("tipo") in ("Carrera", "Carrera Objetivo")]),
+            "pace_str": athlete_state._fmt_pace_mmss(easy_pace_sec) or "6:00 /km",
+            "history_weeks": int(base_vol.get("weeks_with_history_52w") or 0),
+            "sustained_peak_km": sustained_peak_km,
+            "data_confidence": data_confidence,
+            "sources": (state_profile.get("data_confidence_details") or {}).get("sources") or ["Garmin Connect"],
+            "manual_current_weekly_km": manual_curr_wk,
+            "manual_current_long_km": manual_curr_long,
+            "is_manual_override": bool(manual_curr_wk is not None or manual_curr_long is not None),
+            "reload_active": reload_active,
+            "needs_manual_prompt": bool(data_confidence == "baja" or int(base_vol.get("weeks_with_history_52w") or 0) < 4),
+        },
         "threshold_proposal": state_profile["threshold_pace"] if (state_profile.get("threshold_pace") or {}).get("needs_confirmation") else None,
         "goal_config": cfg,
         "goals": {
@@ -4454,6 +4520,31 @@ async def post_athlete_intake(
     database.set_setting(f"athlete_intake:{uid}", json.dumps(clean, ensure_ascii=False))
     invalidate_dashboard_cache()
     return {"status": "ok", "user_id": uid, "intake": clean}
+
+
+@app.post("/api/plan/starting-point", dependencies=[Depends(require_owner_session)])
+async def post_plan_starting_point(payload: dict):
+    prev_cfg = _load_unified_goal_config()
+    merged = dict(prev_cfg)
+    if "manual_current_weekly_km" in payload:
+        merged["manual_current_weekly_km"] = payload.get("manual_current_weekly_km")
+    if "manual_current_long_km" in payload:
+        merged["manual_current_long_km"] = payload.get("manual_current_long_km")
+    try:
+        new_cfg = plan_config.validate_and_normalize_goal_config(merged, prev_config=prev_cfg)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    new_cfg["last_load_week_km"] = None
+    new_cfg["last_load_long_km"] = None
+    new_cfg["cycle_base_km"] = None
+    _save_unified_goal_config(new_cfg)
+    history = _load_activities_history_window(days=60)
+    state_data = _load_plan_state()
+    plan = _get_or_create_locked_weekly_plan(history, state_data.get("carrera_objetivo"), force_rebuild=True)
+    state_data["plan_semanal"] = plan
+    _save_plan_state(state_data)
+    invalidate_dashboard_cache()
+    return {"status": "ok", "goal": new_cfg, "plan": plan}
 
 
 @app.get("/api/plan/goal", dependencies=[Depends(require_owner_session)])

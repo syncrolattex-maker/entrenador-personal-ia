@@ -356,17 +356,46 @@ def compute_athlete_state(
     # Cuenta como carga si llega al >= 70 % de la media de 4 semanas y tiene >= 2 salidas.
     # Una semana floja (w=1) no pone a 0 el contador si las 3 anteriores (w=2,3,4) eran de carga.
     monday = _week_start_for(today, wk_start_day)
-    weekly_stats_8w: List[Dict[str, Any]] = []
-    for w_off in range(1, 9):
+    # Trayectoria larga (26-52 semanas) sobre todas las carreras limpias de 365 días
+    runs_365d = [a for a in acts_365d if _is_run(a)]
+    weekly_stats_52w: List[Dict[str, Any]] = []
+    non_long_run_kms_52w: List[float] = []
+    long_runs_52w: List[float] = []
+    for w_off in range(1, 53):
         w_mon = monday - timedelta(days=7 * w_off)
         w_sun = w_mon + timedelta(days=6)
         w_runs = [
-            a for a in runs_56d
+            a for a in runs_365d
             if w_mon.isoformat() <= str(a.get("start_date") or "")[:10] <= w_sun.isoformat()
         ]
         w_km = round(sum(float(a.get("distance_km") or 0.0) for a in w_runs), 1)
         w_elev = round(sum(float(a.get("elevation_gain") or 0.0) for a in w_runs), 1)
-        weekly_stats_8w.append({"w_off": w_off, "runs": len(w_runs), "km": w_km, "elev": w_elev})
+        weekly_stats_52w.append({"w_off": w_off, "runs": len(w_runs), "km": w_km, "elev": w_elev})
+        if w_runs:
+            dists_w = sorted((float(a.get("distance_km") or 0.0) for a in w_runs), reverse=True)
+            long_runs_52w.append(dists_w[0])
+            non_long_run_kms_52w.extend(dists_w[1:])
+
+    active_52w = [w for w in weekly_stats_52w if w["runs"] >= 1]
+    weeks_with_history_52w = len(active_52w)
+    best_week_km_52w = round(max((w["km"] for w in weekly_stats_52w), default=0.0), 1)
+    best_long_run_km_52w = round(max(long_runs_52w, default=0.0), 1)
+    sustained_peak_km = 0.0
+    for i in range(len(weekly_stats_52w) - 3):
+        avg4 = sum(weekly_stats_52w[j]["km"] for j in range(i, i + 4)) / 4.0
+        if avg4 > sustained_peak_km:
+            sustained_peak_km = avg4
+    sustained_peak_km = round(sustained_peak_km, 1)
+    typical_runs_per_week = round(float(_stats.median([w["runs"] for w in active_52w])), 1) if active_52w else 0.0
+    typical_non_long_km = round(float(_stats.median(non_long_run_kms_52w)), 1) if non_long_run_kms_52w else 0.0
+    paces_52w = [
+        (float(a.get("duration_min") or 0.0) * 60.0) / float(a.get("distance_km") or 1.0)
+        for a in runs_365d
+        if float(a.get("distance_km") or 0.0) >= 2.0 and float(a.get("duration_min") or 0.0) >= 10.0
+    ]
+    pace_median_sec_km = round(float(_stats.median(paces_52w)), 1) if paces_52w else None
+
+    weekly_stats_8w: List[Dict[str, Any]] = weekly_stats_52w[:8]
 
     # Media de las semanas activas (>= 2 salidas) para detectar descargas sin dejarse arrastrar por semanas vacías
     active_wks = [w for w in weekly_stats_8w if w["runs"] >= 2 and w["km"] >= 3.0]
@@ -672,6 +701,13 @@ def compute_athlete_state(
             "last_load_week_km_real": last_load_week_km_real,
             "last_load_week_elev_m_real": last_load_week_elev_m_real,
             "load_weeks_avg_4w_km": load_weeks_avg_4w_km,
+            "sustained_peak_km": sustained_peak_km,
+            "best_week_km_52w": best_week_km_52w,
+            "best_long_run_km_52w": best_long_run_km_52w,
+            "weeks_with_history_52w": weeks_with_history_52w,
+            "typical_runs_per_week": typical_runs_per_week,
+            "typical_non_long_km": typical_non_long_km,
+            "pace_median_sec_km": pace_median_sec_km,
             "total_activities_8w": len(acts_56d),
         },
         "fatiga": {
