@@ -3015,6 +3015,75 @@ function renderAthleteStateCard(plan) {
     propRow.appendChild(btn);
     box.appendChild(propRow);
   }
+  renderPlanRoadmapCard(plan);
+}
+
+function renderPlanRoadmapCard(plan) {
+  const card = document.getElementById("plan-roadmap-card");
+  if (!card) return;
+  const rm = plan && plan.roadmap;
+  const wks = rm && Array.isArray(rm.weeks) ? rm.weeks : [];
+  if (wks.length === 0) {
+    card.style.display = "none";
+    card.innerHTML = "";
+    return;
+  }
+  card.innerHTML = "";
+  card.style.display = "block";
+
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.className = "body-xs tabular-num";
+  summary.style.cursor = "pointer";
+  summary.style.fontWeight = "700";
+  const peakElevTxt = rm.projected_peak_elev_m ? ` · Pico D+: ${rm.projected_peak_elev_m} m` : "";
+  const viableTxt = rm.viable === false ? " · ⚠️ Viabilidad ajustada" : "";
+  summary.textContent = `🗺️ Hoja de ruta (${wks.length} semanas) · Pico proyectado: ${rm.projected_peak_km} km/sem (larga ${rm.projected_peak_long_km} km)${peakElevTxt}${viableTxt}`;
+  details.appendChild(summary);
+
+  const table = document.createElement("table");
+  table.className = "body-xs tabular-num";
+  table.style.width = "100%";
+  table.style.marginTop = "8px";
+  table.style.borderCollapse = "collapse";
+
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  ["Sem", "Fase", "Volumen", "Larga", "D+", "Salidas", "Tipo"].forEach((col) => {
+    const th = document.createElement("th");
+    th.style.textAlign = "left";
+    th.style.padding = "4px 6px";
+    th.style.borderBottom = "1px solid #ECECEA";
+    th.textContent = col;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  wks.forEach((w) => {
+    const tr = document.createElement("tr");
+    const cells = [
+      `S${w.week_num} (${String(w.semana_inicio || "").slice(5)})`,
+      w.phase_label || w.phase || "—",
+      `${w.target_km} km`,
+      `${w.target_long_km} km`,
+      w.target_elev_m != null ? `${w.target_elev_m} m` : "—",
+      String(w.sessions_count || "—"),
+      w.note || (w.is_taper ? "Taper" : (w.is_deload ? "Descarga" : "Carga"))
+    ];
+    cells.forEach((val) => {
+      const td = document.createElement("td");
+      td.style.padding = "4px 6px";
+      td.style.borderBottom = "1px solid #F5F5F4";
+      td.textContent = val;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  details.appendChild(table);
+  card.appendChild(details);
 }
 
 const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);

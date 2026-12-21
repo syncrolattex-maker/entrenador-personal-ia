@@ -3,7 +3,7 @@ plan_config.py — Catálogo único de disciplinas, validación de objetivo unif
 y normalización/migración de IDs de sesión semanal para AaronFit.
 """
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -156,6 +156,30 @@ def compute_zone_pace_range(threshold_sec: Optional[float], zone_key: str) -> Op
     }
 
 
+def get_soft_discipline_ceilings(
+    discipline: str,
+    load_avg_4w_km: float = 0.0,
+    ref_long_km: float = 0.0,
+) -> Dict[str, Optional[float]]:
+    """
+    Techos blandos por disciplina: max(techo de disciplina, 1.1 × media de carga / larga del atleta),
+    para no recortar a corredores más fuertes.
+    """
+    spec = DISCIPLINE_CATALOG.get(discipline, DISCIPLINE_CATALOG["mantenimiento"])
+    hard_wk = float(spec["max_weekly_km"])
+    soft_wk = max(hard_wk, round(float(load_avg_4w_km or 0.0) * 1.10, 1))
+    hard_long = float(spec["max_long_km"]) if spec.get("max_long_km") else None
+    soft_long = (
+        max(hard_long, round(float(ref_long_km or 0.0) * 1.10, 1))
+        if hard_long is not None
+        else None
+    )
+    return {
+        "max_weekly_km": soft_wk,
+        "max_long_km": soft_long,
+    }
+
+
 def compute_cycle_phase_and_readiness_warnings(
     discipline: str,
     today: date,
@@ -165,6 +189,8 @@ def compute_cycle_phase_and_readiness_warnings(
     consecutive_load_weeks: Optional[int] = None,
     fatigue_level: str = "baja",
     tsb: Optional[float] = None,
+    plan_start_date: Optional[str] = None,
+    is_first_week: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Determina la fase del ciclo (base, construccion, especifica, descarga, post_carrera)
@@ -206,6 +232,15 @@ def compute_cycle_phase_and_readiness_warnings(
                     deload_reason = "taper_pre_carrera"
                 else:
                     weeks_before_taper = max(0, weeks_to_race - taper_weeks)
+                    first_wk = bool(is_first_week) if is_first_week is not None else False
+                    if is_first_week is None and plan_start_date:
+                        try:
+                            ps_dt = datetime.strptime(str(plan_start_date)[:10], "%Y-%m-%d").date()
+                            ps_mon = ps_dt - timedelta(days=ps_dt.weekday())
+                            td_mon = today - timedelta(days=today.weekday())
+                            first_wk = (ps_mon == td_mon)
+                        except ValueError:
+                            first_wk = False
                     has_enough_load_history = (consecutive_load_weeks is None or consecutive_load_weeks >= 3)
                     low_fatigue_far_race = bool(
                         fatigue_level == "baja"
@@ -214,7 +249,8 @@ def compute_cycle_phase_and_readiness_warnings(
                         and weeks_to_race > max(taper_weeks + 6, 8)
                     )
                     if (
-                        weeks_before_taper >= 4
+                        not first_wk
+                        and weeks_before_taper >= 4
                         and (weeks_before_taper % 4 == 0)
                         and has_enough_load_history
                         and not low_fatigue_far_race
@@ -283,6 +319,7 @@ def compute_mountain_elevation_plan(
     real_elev_this_week_m: float = 0.0,
     weeks_to_race: Optional[int] = None,
     taper_weeks: int = 0,
+    last_load_week_elev_real: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Calcula el objetivo semanal de D+, reparto por sesión (larga vs cuestas/subidas) y
@@ -339,13 +376,15 @@ def compute_mountain_elevation_plan(
 
     race_d = max(100, int(race_elev_gain_m or 600))
     recent_d = recent_elev_4w_avg_m if recent_elev_4w_avg_m > 0 else recent_elev_8w_avg_m
+    real_load_d = float(last_load_week_elev_real or 0.0)
     prev_load_d = float(last_load_week_elev_m) if last_load_week_elev_m else None
+    anchor_d = max(prev_load_d or 0.0, real_load_d)
 
-    # Progresión segura del D+: parte del D+ real reciente y sube máx 10-15 % semanal
-    if is_deload and prev_load_d:
-        base_load_d = prev_load_d
-    elif prev_load_d and recent_d > 0 and prev_load_d > recent_d:
-        base_load_d = round(prev_load_d * (0.85 if fatigue_level == "alta" else 1.12))
+    # Progresión segura del D+: parte de la última semana de carga (real o del plan), máx 10-15 % semanal
+    if is_deload and anchor_d > 0:
+        base_load_d = anchor_d
+    elif anchor_d > 0:
+        base_load_d = round(anchor_d * (0.85 if fatigue_level == "alta" else 1.12))
     elif recent_d > 0:
         base_load_d = round(recent_d * (0.80 if fatigue_level == "alta" else 1.13))
     else:
@@ -770,6 +809,11 @@ def validate_and_normalize_goal_config(
     elif not discipline_changed and prev.get("manual_run_km") is not None:
         manual_run_km = round(min(float(spec["max_weekly_km"]), float(prev["manual_run_km"])), 1)
 
+    prev_race_date = prev.get("race_date")
+    start_date_keep = prev.get("plan_start_date")
+    if discipline_changed or (race_date != prev_race_date) or not start_date_keep:
+        start_date_keep = date.today().isoformat()
+
     return {
         "discipline": disc,
         "race_name": race_name,
@@ -786,6 +830,176 @@ def validate_and_normalize_goal_config(
         "goal_bike_km": goal_bike_km,
         "goal_strength_sessions": goal_strength_sessions,
         "manual_run_km": manual_run_km,
+        "plan_start_date": start_date_keep,
         "last_load_week_km": prev.get("last_load_week_km") if not discipline_changed else None,
         "last_load_week_elev_m": prev.get("last_load_week_elev_m") if not discipline_changed else None,
+        "last_load_long_km": prev.get("last_load_long_km") if not discipline_changed else None,
+        "last_load_long_min": prev.get("last_load_long_min") if not discipline_changed else None,
+    }
+
+
+DISCIPLINE_PEAK_BENCHMARKS: Dict[str, Dict[str, float]] = {
+    "10k": {"peak_km": 32.5, "peak_long_km": 13.0},
+    "21k": {"peak_km": 40.0, "peak_long_km": 18.0},
+    "42k": {"peak_km": 60.0, "peak_long_km": 30.0},
+    "10k_mtn": {"peak_km": 30.0, "peak_long_km": 12.0},
+    "21k_mtn": {"peak_km": 42.0, "peak_long_km": 18.0},
+    "25k_mtn": {"peak_km": 48.0, "peak_long_km": 20.0},
+}
+
+
+def build_training_roadmap(
+    discipline: str,
+    today: date,
+    race_date_str: Optional[str],
+    start_load_km: float,
+    start_long_km: float,
+    load_avg_4w_km: float = 0.0,
+    start_elev_m: float = 0.0,
+    race_elev_m: Optional[int] = None,
+    available_days: Optional[List[int]] = None,
+    consecutive_load_weeks: int = 0,
+    fatigue_level: str = "baja",
+    tsb: Optional[float] = None,
+    no_running_base: bool = False,
+    has_injury: bool = False,
+) -> Dict[str, Any]:
+    """
+    Genera la hoja de ruta determinista de las N semanas hasta la carrera y evalúa viabilidad.
+    """
+    spec = DISCIPLINE_CATALOG.get(discipline, DISCIPLINE_CATALOG["mantenimiento"])
+    is_mtn = bool(spec.get("is_mountain"))
+    taper_weeks = int(spec.get("taper_weeks") or 0)
+    ceilings = get_soft_discipline_ceilings(discipline, load_avg_4w_km=load_avg_4w_km, ref_long_km=start_long_km)
+    soft_wk_cap = float(ceilings["max_weekly_km"] or spec["max_weekly_km"])
+    soft_long_cap = float(ceilings["max_long_km"] or (soft_wk_cap * 0.45))
+
+    avail_cnt = len(set(available_days or [0, 1, 2, 3, 4, 5]))
+    monday_0 = today - timedelta(days=today.weekday())
+    total_weeks = 8
+    if race_date_str:
+        try:
+            r_dt = datetime.strptime(str(race_date_str)[:10], "%Y-%m-%d").date()
+            r_mon = r_dt - timedelta(days=r_dt.weekday())
+            diff_wks = int((r_mon - monday_0).days // 7) + 1
+            total_weeks = max(1, min(32, diff_wks))
+        except ValueError:
+            total_weeks = 8
+
+    curr_load_km = float(start_load_km or 9.0)
+    if no_running_base:
+        curr_load_km = 9.0
+    curr_long_km = float(start_long_km or round(curr_load_km * 0.38, 1))
+    race_d = max(100, int(race_elev_m or 600)) if is_mtn else 0
+    curr_elev_m = float(start_elev_m or (max(120, min(280, round(race_d * 0.18))) if is_mtn else 0.0))
+    peak_elev_ceil = round(race_d * 1.35) if is_mtn else 0
+
+    cons_load = int(consecutive_load_weeks or 0)
+    weeks_out: List[Dict[str, Any]] = []
+    peak_km = 0.0
+    peak_long_km = 0.0
+    peak_elev_m = 0
+
+    for w_idx in range(total_weeks):
+        w_today = monday_0 + timedelta(days=7 * w_idx)
+        w_sun = w_today + timedelta(days=6)
+        c_info = compute_cycle_phase_and_readiness_warnings(
+            discipline=discipline,
+            today=w_today,
+            race_date_str=race_date_str,
+            recent_weekly_km=curr_load_km,
+            last_load_week_km=curr_load_km,
+            consecutive_load_weeks=cons_load,
+            fatigue_level=fatigue_level if w_idx == 0 else "baja",
+            tsb=tsb if w_idx == 0 else None,
+            is_first_week=(w_idx == 0),
+        )
+        ph = c_info["phase"]
+        is_tap = bool(c_info["is_taper"])
+        is_per_del = bool(c_info["is_periodic_deload"])
+        is_del = bool(c_info["is_deload"])
+        d_to_r = c_info.get("days_to_race")
+
+        if no_running_base and w_idx == 0:
+            wk_km = 9.0
+            wk_long = 3.0
+            wk_elev = 0
+            sess_cnt = min(3, avail_cnt)
+        elif has_injury and w_idx == 0:
+            wk_km = round(curr_load_km * 0.80, 1)
+            wk_long = round(wk_km * 0.38, 1)
+            wk_elev = 0
+            sess_cnt = min(3, avail_cnt)
+        elif is_del or ph == "post_carrera":
+            factor = 0.55 if ph == "post_carrera" else (0.65 if (is_tap and d_to_r is not None and d_to_r <= 7) else (0.80 if is_tap else 0.78))
+            wk_km = round(curr_load_km * factor, 1)
+            wk_long = min(soft_long_cap, round(curr_long_km * (0.75 if is_per_del else factor), 1))
+            wk_elev = max(80, round(curr_elev_m * 0.75)) if is_mtn else 0
+            cons_load = 0
+            sess_cnt = 3 if (is_tap and d_to_r is not None and d_to_r <= 7) else (4 if avail_cnt >= 4 else 3)
+        else:
+            if w_idx == 0 and fatigue_level == "alta":
+                wk_km = min(soft_wk_cap, round(curr_load_km * 0.85, 1))
+            else:
+                wk_km = min(soft_wk_cap, round(curr_load_km * 1.09, 1))
+            # Larga progresa hasta 45% (o relajado hasta 60% si ya era >45%), nunca > +10%
+            max_share = min(0.60, max(0.45, curr_long_km / wk_km if wk_km > 0 else 0.45))
+            wk_long = min(soft_long_cap, round(wk_km * max_share, 1), round(max(curr_long_km * 1.08, wk_km * 0.38), 1))
+            curr_load_km = wk_km
+            curr_long_km = wk_long
+            if is_mtn:
+                wk_elev = min(peak_elev_ceil, max(100, round(curr_elev_m * 1.12)))
+                curr_elev_m = wk_elev
+            else:
+                wk_elev = 0
+            cons_load += 1
+            peak_km = max(peak_km, wk_km)
+            peak_long_km = max(peak_long_km, wk_long)
+            peak_elev_m = max(peak_elev_m, wk_elev)
+            if avail_cnt >= 5 and wk_km >= 22.0:
+                sess_cnt = 5
+            elif avail_cnt >= 4 and (wk_km - wk_long) >= 4.5:
+                sess_cnt = 4
+            else:
+                sess_cnt = min(3, avail_cnt)
+
+        weeks_out.append({
+            "week_num": w_idx + 1,
+            "semana_inicio": w_today.isoformat(),
+            "semana_fin": w_sun.isoformat(),
+            "phase": ph,
+            "phase_label": c_info["phase_label"],
+            "is_deload": is_del,
+            "is_taper": is_tap,
+            "target_km": wk_km,
+            "target_long_km": wk_long,
+            "target_elev_m": wk_elev if is_mtn else None,
+            "sessions_count": sess_cnt,
+            "note": "Fatiga alta: mantenimiento" if (w_idx == 0 and fatigue_level == "alta") else ("Taper" if is_tap else ("Descarga" if is_per_del else "Carga")),
+        })
+
+    bench = DISCIPLINE_PEAK_BENCHMARKS.get(discipline)
+    viable = True
+    viability_warning: Optional[str] = None
+    disc_peak_km = bench["peak_km"] if bench else None
+    disc_peak_long = bench["peak_long_km"] if bench else None
+    if bench and spec.get("requires_date") and peak_km < bench["peak_km"] * 0.70:
+        viable = False
+        viability_warning = (
+            f"Preparación insuficiente para esta fecha: el pico proyectado ({peak_km:.1f} km/sem) "
+            f"queda por debajo del 70 % de la referencia de {spec['label']} ({bench['peak_km']:.0f} km/sem). "
+            "Plan orientado a llegar y disfrutar; considera retrasar la fecha."
+        )
+
+    return {
+        "discipline": discipline,
+        "total_weeks": len(weeks_out),
+        "projected_peak_km": round(peak_km, 1),
+        "projected_peak_long_km": round(peak_long_km, 1),
+        "projected_peak_elev_m": peak_elev_m if is_mtn else None,
+        "discipline_peak_km": disc_peak_km,
+        "discipline_peak_long_km": disc_peak_long,
+        "viable": viable,
+        "viability_warning": viability_warning,
+        "weeks": weeks_out,
     }

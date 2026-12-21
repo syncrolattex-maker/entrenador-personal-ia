@@ -242,7 +242,22 @@ def compute_athlete_state(
     # Cuenta como carga si llega al >= 70 % de la media de 4 semanas y tiene >= 2 salidas.
     # Una semana floja (w=1) no pone a 0 el contador si las 3 anteriores (w=2,3,4) eran de carga.
     monday = today - timedelta(days=today.weekday())
-    min_load_km = round(run_weekly_avg_4w * 0.70, 2) if run_weekly_avg_4w > 0 else 3.0
+    weekly_stats_8w: List[Dict[str, Any]] = []
+    for w_off in range(1, 9):
+        w_mon = monday - timedelta(days=7 * w_off)
+        w_sun = w_mon + timedelta(days=6)
+        w_runs = [
+            a for a in runs_56d
+            if w_mon.isoformat() <= str(a.get("start_date") or "")[:10] <= w_sun.isoformat()
+        ]
+        w_km = round(sum(float(a.get("distance_km") or 0.0) for a in w_runs), 1)
+        w_elev = round(sum(float(a.get("elevation_gain") or 0.0) for a in w_runs), 1)
+        weekly_stats_8w.append({"w_off": w_off, "runs": len(w_runs), "km": w_km, "elev": w_elev})
+
+    # Media de las semanas activas (>= 2 salidas) para detectar descargas sin dejarse arrastrar por semanas vacías
+    active_wks = [w for w in weekly_stats_8w if w["runs"] >= 2 and w["km"] >= 3.0]
+    active_avg_km = (sum(w["km"] for w in active_wks[:4]) / len(active_wks[:4])) if active_wks else run_weekly_avg_4w
+    min_load_km = round(max(3.0, min(run_weekly_avg_4w, active_avg_km) * 0.70), 2) if active_avg_km > 0 else 3.0
 
     def _is_load_week(week_offset: int) -> bool:
         w_mon = monday - timedelta(days=7 * week_offset)
@@ -253,6 +268,25 @@ def compute_athlete_state(
         ]
         w_km = sum(float(a.get("distance_km") or 0.0) for a in w_runs)
         return len(w_runs) >= 2 and w_km >= min_load_km
+
+    # Identificar semanas de CARGA reales (excluyendo descargas > 15% respecto a la semana previa o < 75% de la media activa)
+    load_weeks_only: List[Dict[str, Any]] = []
+    for idx_w, w in enumerate(weekly_stats_8w):
+        if w["runs"] < 2 or w["km"] < 3.0:
+            continue
+        prev_w_km = weekly_stats_8w[idx_w + 1]["km"] if (idx_w + 1) < len(weekly_stats_8w) else 0.0
+        is_deload_hist = (prev_w_km > 0 and w["km"] < prev_w_km * 0.85 and w["km"] < active_avg_km * 0.90)
+        if not is_deload_hist and w["km"] >= active_avg_km * 0.70:
+            load_weeks_only.append(w)
+
+    last_load_wk = load_weeks_only[0] if load_weeks_only else (active_wks[0] if active_wks else None)
+    last_load_week_km_real = last_load_wk["km"] if last_load_wk else 0.0
+    last_load_week_elev_m_real = last_load_wk["elev"] if last_load_wk else 0.0
+    load_weeks_avg_4w_km = (
+        round(sum(w["km"] for w in load_weeks_only[:4]) / len(load_weeks_only[:4]), 1)
+        if load_weeks_only
+        else run_weekly_avg_4w
+    )
 
     consecutive_load_weeks = 0
     if _is_load_week(1):
@@ -468,6 +502,9 @@ def compute_athlete_state(
             "bike_weekly_avg_4w_km": bike_km_weekly_avg_4w,
             "strength_weekly_avg_4w": strength_weekly_avg_4w,
             "consecutive_load_weeks": consecutive_load_weeks,
+            "last_load_week_km_real": last_load_week_km_real,
+            "last_load_week_elev_m_real": last_load_week_elev_m_real,
+            "load_weeks_avg_4w_km": load_weeks_avg_4w_km,
             "total_activities_8w": len(acts_56d),
         },
         "fatiga": {
