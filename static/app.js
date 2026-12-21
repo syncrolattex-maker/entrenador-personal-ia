@@ -3019,15 +3019,19 @@ function renderAthleteStateCard(plan) {
   renderPlanRoadmapCard(plan);
 }
 
-async function savePlanStartingPoint(weeklyVal, longVal) {
+async function savePlanStartingPoint(weeklyVal, longVal, gapConfirmation = undefined) {
   try {
+    const payload = {
+      manual_current_weekly_km: weeklyVal === "" ? null : Number(weeklyVal),
+      manual_current_long_km: longVal === "" ? null : Number(longVal)
+    };
+    if (gapConfirmation !== undefined) {
+      payload.gap_confirmation = gapConfirmation;
+    }
     const res = await authFetch("/api/plan/starting-point", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        manual_current_weekly_km: weeklyVal === "" ? null : Number(weeklyVal),
-        manual_current_long_km: longVal === "" ? null : Number(longVal)
-      })
+      body: JSON.stringify(payload)
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "No se pudo actualizar el punto de partida");
@@ -3073,6 +3077,58 @@ function renderPlanStartingPointCard(plan) {
   metrics.style.marginTop = "6px";
   metrics.textContent = `Base: ${sp.weekly_km} km/sem · Larga: ${sp.long_run_km} km · Salidas: ${sp.runs_per_week}/sem · Ritmo: ${sp.pace_str}`;
   card.appendChild(metrics);
+
+  const syncInfo = document.createElement("div");
+  syncInfo.className = "body-xs muted tabular-num";
+  syncInfo.style.marginTop = "4px";
+  const syncDateStr = sp.last_garmin_sync_at ? String(sp.last_garmin_sync_at).slice(0, 10) : "sin registro";
+  const syncStale = sp.garmin_sync_days_ago != null && sp.garmin_sync_days_ago > 7;
+  if (syncStale) {
+    syncInfo.style.color = "#B45309";
+    syncInfo.textContent = `Última sincronización Garmin: ${syncDateStr} (hace ${sp.garmin_sync_days_ago} días · > 7 días)`;
+  } else {
+    syncInfo.textContent = `Última sincronización Garmin: ${syncDateStr}`;
+  }
+  card.appendChild(syncInfo);
+
+  if (sp.unconfirmed_gap) {
+    const gapBox = document.createElement("div");
+    gapBox.className = "body-xs";
+    gapBox.style.marginTop = "8px";
+    gapBox.style.padding = "8px 10px";
+    gapBox.style.borderRadius = "10px";
+    gapBox.style.background = "rgba(180, 83, 9, 0.08)";
+    gapBox.style.border = "1px solid rgba(180, 83, 9, 0.25)";
+
+    const gapMsg = document.createElement("div");
+    gapMsg.style.color = "#B45309";
+    gapMsg.textContent = `Dato no confirmado: ${sp.trailing_zero_weeks || 1} semana(s) reciente(s) con 0 km en Garmin.`;
+    gapBox.appendChild(gapMsg);
+
+    const gapBtns = document.createElement("div");
+    gapBtns.style.display = "flex";
+    gapBtns.style.flexWrap = "wrap";
+    gapBtns.style.gap = "8px";
+    gapBtns.style.marginTop = "6px";
+
+    const btnStopped = document.createElement("button");
+    btnStopped.type = "button";
+    btnStopped.className = "strava-chip-btn";
+    btnStopped.textContent = "He parado";
+
+    const btnUnsynced = document.createElement("button");
+    btnUnsynced.type = "button";
+    btnUnsynced.className = "strava-chip-btn";
+    btnUnsynced.textContent = "No estaba sincronizado";
+
+    gapBtns.appendChild(btnStopped);
+    gapBtns.appendChild(btnUnsynced);
+    gapBox.appendChild(gapBtns);
+    card.appendChild(gapBox);
+
+    btnStopped.addEventListener("click", () => savePlanStartingPoint(wkInput.value, longInput.value, "stopped"));
+    btnUnsynced.addEventListener("click", () => savePlanStartingPoint(wkInput.value, longInput.value, "unsynced"));
+  }
 
   if (sp.needs_manual_prompt) {
     const promptEl = document.createElement("div");

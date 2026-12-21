@@ -378,6 +378,14 @@ def compute_athlete_state(
 
     active_52w = [w for w in weekly_stats_52w if w["runs"] >= 1]
     weeks_with_history_52w = len(active_52w)
+    trailing_zero_weeks = 0
+    for w in weekly_stats_52w:
+        if w["runs"] == 0:
+            trailing_zero_weeks += 1
+        else:
+            break
+    if not active_52w:
+        trailing_zero_weeks = 0
     best_week_km_52w = round(max((w["km"] for w in weekly_stats_52w), default=0.0), 1)
     best_long_run_km_52w = round(max(long_runs_52w, default=0.0), 1)
     sustained_peak_km = 0.0
@@ -551,10 +559,14 @@ def compute_athlete_state(
     else:
         fatigue_level = "baja"
 
-    if no_running_base:
+    if no_running_base and weeks_with_history_52w < 2:
         nivel = "sin_historial" if no_history else "principiante_sin_base_carrera"
-    elif run_weekly_avg_4w >= 38.0 and longest_run_km_8w >= 16.0 and ctl >= 35.0:
+    elif weeks_with_history_52w < 4 or len(runs_365d) < 8 or sustained_peak_km < 10.0:
+        nivel = "principiante"
+    elif sustained_peak_km >= 38.0 and best_long_run_km_52w >= 16.0 and ctl >= 35.0:
         nivel = "avanzado"
+    elif sustained_peak_km >= 20.0 and typical_runs_per_week >= 2.5:
+        nivel = "intermedio"
     elif run_weekly_avg_4w >= 18.0 and longest_run_km_8w >= 9.0 and run_freq_4w >= 2.0:
         nivel = "intermedio"
     else:
@@ -662,6 +674,25 @@ def compute_athlete_state(
             "Disponemos de pocos datos recientes: confirma si puedes completar 3 sesiones cómodas de 25–30 min antes de aumentar volumen."
         )
 
+    last_garmin_sync_at: Optional[str] = None
+    garmin_sync_days_ago: Optional[int] = None
+    try:
+        devs = database.list_device_connections(uid) if hasattr(database, "list_device_connections") else []
+        for dv in devs or []:
+            if "garmin" in str(dv.get("provider") or "").lower() and dv.get("last_sync_at"):
+                last_garmin_sync_at = str(dv.get("last_sync_at"))[:19]
+                break
+        if not last_garmin_sync_at:
+            raw_sync = database.get_setting(f"garmin_last_sync:{uid}") or (database.get_setting("garmin_last_sync") if uid == "aaron" else None)
+            if raw_sync:
+                last_garmin_sync_at = str(raw_sync)[:19]
+        if last_garmin_sync_at:
+            sync_dt = date.fromisoformat(last_garmin_sync_at[:10])
+            garmin_sync_days_ago = max(0, (today - sync_dt).days)
+    except Exception:
+        last_garmin_sync_at = None
+        garmin_sync_days_ago = None
+
     return {
         "reference_date": today_str,
         "no_history": no_history,
@@ -676,6 +707,9 @@ def compute_athlete_state(
             "discarded_count": discarded_count,
             "no_hr_or_gps_count": int(norm_info["no_hr_or_gps_count"]),
             "intake_applied": intake_applied,
+            "trailing_zero_weeks": trailing_zero_weeks,
+            "last_garmin_sync_at": last_garmin_sync_at,
+            "garmin_sync_days_ago": garmin_sync_days_ago,
         },
         "motivos_confianza": conf_reasons,
         "base_volumen": {
@@ -708,6 +742,7 @@ def compute_athlete_state(
             "typical_runs_per_week": typical_runs_per_week,
             "typical_non_long_km": typical_non_long_km,
             "pace_median_sec_km": pace_median_sec_km,
+            "trailing_zero_weeks": trailing_zero_weeks,
             "total_activities_8w": len(acts_56d),
         },
         "fatiga": {

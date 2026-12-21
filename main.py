@@ -2907,21 +2907,47 @@ def _construir_plan_semanal(
     prev_ref_km = prev_load_km if prev_load_km is not None else (last_load_real if last_load_real > 0 else recent_weekly)
 
     data_confidence = str(state_profile.get("data_confidence") or state_profile.get("nivel_confianza") or "media")
+    conf_details = state_profile.get("data_confidence_details") or {}
+    trailing_zero_weeks = int(conf_details.get("trailing_zero_weeks") or base_vol.get("trailing_zero_weeks") or 0)
+    last_garmin_sync_at = conf_details.get("last_garmin_sync_at")
+    garmin_sync_days_ago = conf_details.get("garmin_sync_days_ago")
+    typical_non_long_km = float(base_vol.get("typical_non_long_km") or 0.0)
+    gap_conf = cfg.get("gap_confirmation")
+
     medical_case = plan_config.detect_medical_case(cfg.get("medical_condition"), cfg.get("injury_status"))
     sustained_peak_km = float(base_vol.get("sustained_peak_km") or 0.0)
     acwr_val = (state_profile.get("fatiga") or {}).get("acwr")
     manual_curr_wk = cfg.get("manual_current_weekly_km")
     manual_curr_long = cfg.get("manual_current_long_km")
-    is_layoff_return = bool(
-        sustained_peak_km >= 15.0
-        and recent_weekly > 0
-        and recent_weekly < (0.60 * sustained_peak_km)
-        and prev_load_km is None
-    )
-    if is_layoff_return:
-        anchor_km = recent_weekly
+
+    unconfirmed_gap = False
+    confirmed_layoff_weeks = 0
+    layoff_easy_only = False
     if manual_curr_wk is not None and float(manual_curr_wk) > 0:
         anchor_km = float(manual_curr_wk)
+    elif 1 <= trailing_zero_weeks <= 2 and last_load_real > 0 and prev_load_km is None:
+        if gap_conf == "stopped":
+            confirmed_layoff_weeks = trailing_zero_weeks
+            anchor_km = round(max(9.0, (sustained_peak_km or last_load_real) * plan_config.layoff_factor_for_weeks(trailing_zero_weeks)), 1)
+            layoff_easy_only = True
+        elif gap_conf == "unsynced":
+            anchor_km = last_load_real
+        else:
+            unconfirmed_gap = True
+            anchor_km = round(last_load_real * 0.9, 1)
+    elif trailing_zero_weeks >= 3 and sustained_peak_km >= 15.0 and prev_load_km is None and gap_conf != "unsynced":
+        confirmed_layoff_weeks = trailing_zero_weeks
+        anchor_km = round(max(9.0, sustained_peak_km * plan_config.layoff_factor_for_weeks(trailing_zero_weeks)), 1)
+        layoff_easy_only = True
+    else:
+        is_layoff_return = bool(
+            sustained_peak_km >= 15.0
+            and recent_weekly > 0
+            and recent_weekly < (0.60 * sustained_peak_km)
+            and prev_load_km is None
+        )
+        if is_layoff_return:
+            anchor_km = recent_weekly
     if manual_curr_long is not None and float(manual_curr_long) > 0:
         recent_longest_km = float(manual_curr_long)
 
@@ -2933,8 +2959,10 @@ def _construir_plan_semanal(
         and (acwr_val is None or float(acwr_val) < 1.35)
         and sustained_peak_km >= 15.0
         and anchor_km > 0
-        and anchor_km < (0.60 * sustained_peak_km)
-        and round(anchor_km, 1) < round(0.70 * sustained_peak_km, 1)
+        and (
+            layoff_easy_only
+            or (anchor_km < (0.60 * sustained_peak_km) and round(anchor_km, 1) < round(0.70 * sustained_peak_km, 1))
+        )
     )
 
     if not cfg.get("cycle_base_km") and anchor_km > 0:
@@ -2944,7 +2972,7 @@ def _construir_plan_semanal(
     if low_10k_base:
         max_wk_km = min(max_wk_km, round(cycle_base_km * 1.8, 1))
     if reload_active:
-        load_growth_factor = 1.13
+        load_growth_factor = 1.12
     elif data_confidence == "baja":
         load_growth_factor = 1.05
     elif low_10k_base:
@@ -2954,7 +2982,11 @@ def _construir_plan_semanal(
 
     _easy_p_info = plan_config.compute_zone_pace_range(None if bool(spec.get("is_mountain")) else threshold_sec, "suave")
     easy_pace_sec = float(_easy_p_info["mid_sec"]) if _easy_p_info else float(fallback_pace_sec or 360.0)
-    _min_nl_km = max(3.0, round((20.0 * 60.0) / max(240.0, min(540.0, easy_pace_sec)), 2))
+    _min_nl_km = max(
+        3.0,
+        round((20.0 * 60.0) / max(240.0, min(540.0, easy_pace_sec)), 1),
+        round(0.6 * typical_non_long_km, 1),
+    )
     avail_set_pre = {int(d) for d in (cfg.get("available_days") or [0, 1, 2, 3, 4, 5]) if 0 <= int(d) <= 6}
     if not avail_set_pre:
         avail_set_pre = {0, 1, 2, 3, 4, 5}
@@ -2974,6 +3006,8 @@ def _construir_plan_semanal(
         base_weekly_km = min(recent_weekly or 9.0, 9.0)
     elif cfg.get("manual_run_km"):
         base_weekly_km = min(max_wk_km, float(cfg["manual_run_km"]))
+    elif unconfirmed_gap or layoff_easy_only:
+        base_weekly_km = min(max_wk_km, round(anchor_km, 1))
     elif is_deload and anchor_km > 0:
         base_weekly_km = min(max_wk_km, anchor_km)
     elif anchor_km > 0:
@@ -3010,7 +3044,18 @@ def _construir_plan_semanal(
     for age_adv in plan_config.evaluate_age_and_sex_advisories(cfg.get("age"), cfg.get("sex")):
         if age_adv not in warnings:
             warnings.append(age_adv)
-    if data_confidence == "baja" and not medical_case and not reload_active:
+    if unconfirmed_gap:
+        warnings.append(
+            f"Hueco sin confirmar en las últimas {trailing_zero_weeks} semanas (0 km). "
+            "Partimos de tu última carga real × 0,9 sin penalizarte: confirma si has parado ('He parado') "
+            "o si no estaba sincronizado ('No estaba sincronizado') en 'Tu punto de partida'."
+        )
+    if garmin_sync_days_ago is not None and garmin_sync_days_ago > 7:
+        warnings.append(
+            f"Última sincronización de Garmin hace {garmin_sync_days_ago} días ({last_garmin_sync_at}): "
+            "sincroniza tu reloj para mantener los datos al día."
+        )
+    if data_confidence == "baja" and not medical_case and not reload_active and not unconfirmed_gap:
         low_conf_msg = (
             "Confianza de datos baja: no extrapolamos progresión agresiva (máx. +5 %/sem). "
             "Puedes indicar tus km semanales y tirada larga actuales en 'Tu punto de partida'."
@@ -3097,6 +3142,8 @@ def _construir_plan_semanal(
         medical_case=medical_case,
         sustained_peak_km=sustained_peak_km,
         acwr=acwr_val,
+        typical_non_long_km=typical_non_long_km,
+        unconfirmed_gap=(unconfirmed_gap or layoff_easy_only),
     )
     if roadmap.get("viability_warning") and roadmap["viability_warning"] not in warnings:
         warnings.append(roadmap["viability_warning"])
@@ -3163,6 +3210,7 @@ def _construir_plan_semanal(
         days_to_race=dias_carrera,
         plan_type=plan_type,
         allow_five_runs=(prev_runs_count is None or prev_runs_count >= 5 or step_up_five),
+        typical_non_long_km=typical_non_long_km,
     )
     use_five_runs = bool(dist_info["use_five_runs"])
     use_four_runs = bool(dist_info["use_four_runs"])
@@ -3381,17 +3429,21 @@ def _construir_plan_semanal(
                 "phases": _build_cardio_phases("base" if (has_injury or phase == "post_carrera") else "larga", long_dur, threshold_sec=session_thresh_sec),
             }
 
-        if len(other_days) >= 1:
+        if len(other_days) >= 1 and calidad_km >= 3.0:
             # Respetar al menos 48h entre calidad y tirada larga cuando haya días disponibles
             spaced_days = [d_i for d_i in other_days if min(abs(d_i - long_day), 7 - abs(d_i - long_day)) >= 2]
             idx_q = spaced_days[-1] if spaced_days else (other_days[-1] if len(other_days) >= 2 else other_days[0])
-            if has_injury or phase == "post_carrera" or fat_estado == "alta":
-                q_km = round(calidad_km * 0.85, 1)
-                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(40))
+            if has_injury or phase == "post_carrera" or fat_estado == "alta" or layoff_easy_only:
+                q_km = round(calidad_km, 1) if layoff_easy_only else round(calidad_km * 0.85, 1)
+                q_dur, q_adj_km = _estimate_session_duration_min(q_km, "suave", session_thresh_sec, fallback_pace_sec, max_min_cap=_cap_dur(50))
                 slot_by_day[idx_q] = {
                     "tipo": "Carrera",
-                    "titulo": f"Rodaje Suave Regenerativo ({q_dur} min)" if is_mountain else f"Rodaje Suave Regenerativo ({q_adj_km} km)",
-                    "detalle": "Series y cuestas suprimidas por recuperación/molestia · Esfuerzo muy cómodo.",
+                    "titulo": f"Rodaje Suave Aeróbico ({q_dur} min)" if is_mountain else f"Rodaje Suave Aeróbico ({q_adj_km} km)",
+                    "detalle": (
+                        "Vuelta progresiva tras parón: todo a ritmo fácil."
+                        if layoff_easy_only
+                        else "Series y cuestas suprimidas por recuperación/molestia · Esfuerzo muy cómodo."
+                    ),
                     "opcional": False,
                     "duracion_min": q_dur,
                     "distancia_km": q_adj_km,
@@ -3791,8 +3843,20 @@ def _construir_plan_semanal(
                     non_long = [e for e in non_race_runs if "Tirada" not in str(e.get("titulo") or "")]
                     target_e = non_long[0] if non_long else non_race_runs[-1]
                     cur_d = float(target_e.get("distancia_km") or 0.0)
-                    if cur_d + diff_km >= 1.0:
-                        target_e["distancia_km"] = round(cur_d + diff_km, 1)
+                    if cur_d + diff_km >= 3.0:
+                        new_d = round(cur_d + diff_km, 1)
+                        target_e["distancia_km"] = new_d
+                        if not is_mountain:
+                            import re as _re_t
+                            target_e["titulo"] = _re_t.sub(r"\(\s*\d+(?:\.\d+)?\s*km\s*\)", f"({new_d} km)", str(target_e.get("titulo") or ""))
+                        new_dur, _ = _estimate_session_duration_min(
+                            new_d,
+                            "suave",
+                            None if is_mountain else threshold_sec,
+                            fallback_pace_sec,
+                            max_min_cap=max_min_day,
+                        )
+                        target_e["duracion_min"] = new_dur
                 effective_weekly_km = round(sum(float(e.get("distancia_km") or 0.0) for e in run_entries), 1)
 
     run_pct = min(100, round((week_run_km / effective_weekly_km) * 100)) if effective_weekly_km > 0 else 100
@@ -3882,6 +3946,11 @@ def _construir_plan_semanal(
             "manual_current_long_km": manual_curr_long,
             "is_manual_override": bool(manual_curr_wk is not None or manual_curr_long is not None),
             "reload_active": reload_active,
+            "unconfirmed_gap": unconfirmed_gap,
+            "trailing_zero_weeks": trailing_zero_weeks,
+            "gap_confirmation": gap_conf,
+            "last_garmin_sync_at": last_garmin_sync_at,
+            "garmin_sync_days_ago": garmin_sync_days_ago,
             "needs_manual_prompt": bool(data_confidence == "baja" or int(base_vol.get("weeks_with_history_52w") or 0) < 4),
         },
         "threshold_proposal": state_profile["threshold_pace"] if (state_profile.get("threshold_pace") or {}).get("needs_confirmation") else None,
@@ -4530,6 +4599,8 @@ async def post_plan_starting_point(payload: dict):
         merged["manual_current_weekly_km"] = payload.get("manual_current_weekly_km")
     if "manual_current_long_km" in payload:
         merged["manual_current_long_km"] = payload.get("manual_current_long_km")
+    if "gap_confirmation" in payload:
+        merged["gap_confirmation"] = payload.get("gap_confirmation")
     try:
         new_cfg = plan_config.validate_and_normalize_goal_config(merged, prev_config=prev_cfg)
     except ValueError as exc:

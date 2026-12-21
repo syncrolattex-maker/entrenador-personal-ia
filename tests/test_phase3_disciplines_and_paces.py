@@ -122,8 +122,23 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         self.assertTrue(all("series" not in d["titulo"].lower() and "calidad" not in d["titulo"].lower() for d in p_post["dias"]))
 
     def test_03_same_person_with_and_without_confirmed_threshold_and_coherent_durations(self):
-        self._seed_weekly_km(28.0)
+        # 3 salidas/sem (8 + 8 + 12 = 28 km/sem) para que el mínimo por sesión (0.6*8=4.8 km) permita calidad
         today = date.today()
+        acts = []
+        for w in range(8):
+            for idx, (offset, km) in enumerate([(1, 8.0), (3, 8.0), (6, 12.0)]):
+                d_str = (today - timedelta(days=w * 7 + offset)).isoformat()
+                acts.append({
+                    "id": f"thr_w{w}_{idx}",
+                    "fuente": "Garmin Connect",
+                    "tipo": "Carrera",
+                    "nombre": f"Rodaje {km} km",
+                    "fecha": f"{d_str}T08:00:00",
+                    "distancia_km": km,
+                    "duracion_min": round(km * 5.8, 1),
+                    "desnivel_m": 40.0,
+                })
+        database.upsert_activities(acts, user_id="aaron")
         cfg = plan_config.validate_and_normalize_goal_config({
             "discipline": "10k",
             "race_date": (today + timedelta(days=42)).isoformat(),  # especifica (fuera de ciclo descarga 4s)
@@ -412,7 +427,25 @@ class TestPhase3DisciplinesAndPaces(unittest.TestCase):
         st_4 = athlete_state.compute_athlete_state(user_id="aaron", ref_date=today)
         self.assertEqual(st_4["base_volumen"]["ref_long_run_km_8w"], 10.1)
 
-        # Con >= 4 días disponibles -> 4 salidas de carrera; con 3 días -> 3 salidas
+        # Con >= 4 días disponibles y salidas no-larga compatibles (>= 3 km) -> 4 salidas de carrera; con 3 días -> 3 salidas
+        conn = database._get_conn()
+        conn.cursor().execute("DELETE FROM activities")
+        conn.commit()
+        conn.close()
+        acts_freq = []
+        for idx in range(1, 5):
+            w_mon = monday - timedelta(days=7 * idx)
+            for j, (off, km) in enumerate([(0, 6.0), (2, 6.0), (5, 10.1)]):
+                acts_freq.append({
+                    "id": f"freq_{idx}_{j}",
+                    "fuente": "Garmin Connect",
+                    "tipo": "Carrera",
+                    "nombre": "Rodaje",
+                    "fecha": f"{(w_mon + timedelta(days=off)).isoformat()}T08:00:00",
+                    "distancia_km": km,
+                    "duracion_min": km * 6.0,
+                })
+        database.upsert_activities(acts_freq, user_id="aaron")
         cfg_6d = plan_config.validate_and_normalize_goal_config({
             "discipline": "21k",
             "race_date": (today + timedelta(days=70)).isoformat(),

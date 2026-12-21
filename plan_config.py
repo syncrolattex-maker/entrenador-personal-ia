@@ -840,6 +840,8 @@ def validate_and_normalize_goal_config(
 
     manual_current_weekly_km = _opt_pos_float("manual_current_weekly_km", 200.0)
     manual_current_long_km = _opt_pos_float("manual_current_long_km", 60.0)
+    gap_conf_raw = payload.get("gap_confirmation", prev.get("gap_confirmation"))
+    gap_confirmation = str(gap_conf_raw).strip().lower() if gap_conf_raw in ("stopped", "unsynced") else None
 
     return {
         "discipline": disc,
@@ -864,6 +866,7 @@ def validate_and_normalize_goal_config(
         "manual_run_km": manual_run_km,
         "manual_current_weekly_km": manual_current_weekly_km,
         "manual_current_long_km": manual_current_long_km,
+        "gap_confirmation": gap_confirmation,
         "plan_start_date": start_date_keep,
         "last_load_week_km": prev.get("last_load_week_km") if not discipline_changed else None,
         "last_load_week_elev_m": prev.get("last_load_week_elev_m") if not discipline_changed else None,
@@ -929,6 +932,18 @@ DISCIPLINE_PEAK_BENCHMARKS: Dict[str, Dict[str, float]] = {
 }
 
 
+def layoff_factor_for_weeks(weeks_stopped: int) -> float:
+    """Porcentaje inicial sobre el pico sostenido tras parón confirmado."""
+    w = max(1, int(weeks_stopped or 1))
+    if w <= 2:
+        return 0.90
+    if w <= 4:
+        return 0.75
+    if w <= 8:
+        return 0.55
+    return 0.40
+
+
 def compute_run_session_distribution(
     effective_weekly_km: float,
     larga_km: float,
@@ -940,14 +955,18 @@ def compute_run_session_distribution(
     days_to_race: Optional[int] = None,
     plan_type: str = "10k",
     allow_five_runs: bool = True,
+    typical_non_long_km: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Fuente única de verdad para el número de salidas (3, 4 o 5) y reparto de km no-larga.
-    Solo sube a 5 (o 4) salidas si las sesiones NO larga salen con media >= 3.0 km y >= 20 min
-    al ritmo real del atleta.
+    Fuente única de verdad para el número de salidas (2, 3, 4 o 5) y reparto de km no-larga.
+    Ninguna sesión < max(3.0 km, 20 min, 0.6 * typical_non_long_km); si no cabe, reduce salidas.
     """
     pace_s = max(240.0, min(540.0, float(easy_pace_sec or 360.0)))
-    min_non_long_km = max(3.0, round((20.0 * 60.0) / pace_s, 2))
+    min_non_long_km = max(
+        3.0,
+        round((20.0 * 60.0) / pace_s, 1),
+        round(0.6 * float(typical_non_long_km or 0.0), 1),
+    )
     rem_km = max(0.0, round(float(effective_weekly_km) - float(larga_km), 1))
     blocked = (
         plan_type == "ciclismo"
@@ -955,8 +974,8 @@ def compute_run_session_distribution(
         or phase in ("post_carrera", "carrera")
         or (is_taper and days_to_race is not None and days_to_race <= 7)
     )
-    use_five = bool(allow_five_runs and not blocked and avail_cnt >= 5 and (rem_km / 4.0) >= min_non_long_km and rem_km >= 12.0)
-    use_four = bool(not use_five and not blocked and avail_cnt >= 4 and (rem_km / 3.0) >= min_non_long_km and rem_km >= 9.0)
+    use_five = bool(allow_five_runs and not blocked and avail_cnt >= 5 and (rem_km / 4.0) >= min_non_long_km and rem_km >= 4.0 * min_non_long_km)
+    use_four = bool(not use_five and not blocked and avail_cnt >= 4 and (rem_km / 3.0) >= min_non_long_km and rem_km >= 3.0 * min_non_long_km)
 
     if use_five:
         calidad_km = max(min_non_long_km, round(rem_km * 0.28, 1))
@@ -981,12 +1000,28 @@ def compute_run_session_distribution(
             rodaje2_km = round(rem_km - 2.0 * base_each, 1)
         rodaje3_km = 0.0
         runs_count = 4
-    else:
-        rodaje_km = min(round(rem_km, 1), max(min_non_long_km, round(rem_km * 0.55, 1))) if rem_km >= min_non_long_km else round(rem_km * 0.55, 1)
-        calidad_km = round(max(0.0, rem_km - rodaje_km), 1)
+    elif rem_km >= 2.0 * min_non_long_km and avail_cnt >= 3:
+        rodaje_km = max(min_non_long_km, round(rem_km * 0.55, 1))
+        calidad_km = round(max(min_non_long_km, rem_km - rodaje_km), 1)
+        if calidad_km < min_non_long_km:
+            calidad_km = min_non_long_km
+            rodaje_km = round(rem_km - calidad_km, 1)
         rodaje2_km = 0.0
         rodaje3_km = 0.0
-        runs_count = min(3, max(1, avail_cnt))
+        runs_count = 3
+    elif rem_km >= min_non_long_km and avail_cnt >= 2:
+        # No cabe una 3.ª sesión >= mínimo: reducir a 2 salidas sin crear sesiones de 1.5 km
+        rodaje_km = round(rem_km, 1)
+        calidad_km = 0.0
+        rodaje2_km = 0.0
+        rodaje3_km = 0.0
+        runs_count = 2
+    else:
+        rodaje_km = round(rem_km * 0.55, 1) if rem_km >= 3.0 else 0.0
+        calidad_km = round(max(0.0, rem_km - rodaje_km), 1) if rem_km >= 3.0 else 0.0
+        rodaje2_km = 0.0
+        rodaje3_km = 0.0
+        runs_count = 1 if rem_km < 3.0 else min(3, max(1, avail_cnt))
 
     return {
         "min_non_long_km": min_non_long_km,
@@ -1020,6 +1055,8 @@ def build_training_roadmap(
     medical_case: Optional[str] = None,
     sustained_peak_km: float = 0.0,
     acwr: Optional[float] = None,
+    typical_non_long_km: float = 0.0,
+    unconfirmed_gap: bool = False,
 ) -> Dict[str, Any]:
     """
     Genera la hoja de ruta determinista de las N semanas hasta la carrera y evalúa viabilidad.
@@ -1079,6 +1116,7 @@ def build_training_roadmap(
         avail_cnt,
         easy_pace_sec=easy_pace_sec,
         plan_type=discipline,
+        typical_non_long_km=typical_non_long_km,
     )
     prev_sess_cnt = init_dist["runs_count"]
     min_nl_km = init_dist["min_non_long_km"]
@@ -1151,11 +1189,14 @@ def build_training_roadmap(
                 days_to_race=d_to_r,
                 plan_type=discipline,
                 allow_five_runs=(prev_sess_cnt >= 5),
+                typical_non_long_km=typical_non_long_km,
             )["runs_count"]
         else:
             step_up_five = (avail_cnt >= 5 and prev_sess_cnt == 4 and (curr_load_km - curr_long_km) / 4.0 >= min_nl_km)
             if w_idx == 0 and fatigue_level == "alta":
                 wk_km = min(effective_wk_cap, round(curr_load_km * 0.85, 1))
+            elif w_idx == 0 and unconfirmed_gap:
+                wk_km = min(effective_wk_cap, round(curr_load_km, 1))
             elif step_up_five:
                 # No subir frecuencia y volumen a la vez: mantener km al pasar de 4 a 5 salidas
                 wk_km = min(effective_wk_cap, curr_load_km)
@@ -1180,6 +1221,7 @@ def build_training_roadmap(
                 days_to_race=d_to_r,
                 plan_type=discipline,
                 allow_five_runs=(prev_sess_cnt >= 5 or step_up_five),
+                typical_non_long_km=typical_non_long_km,
             )["runs_count"]
             prev_sess_cnt = sess_cnt
             curr_load_km = wk_km
@@ -1225,12 +1267,12 @@ def build_training_roadmap(
         viability_msgs.append(
             f"Caso médico detectado ({medical_case}): consulta con un médico especialista. El algoritmo no prescribe progresión."
         )
-    elif bench and spec.get("requires_date") and peak_km < bench["peak_km"] * 0.70:
+    elif bench and spec.get("requires_date") and (no_running_base or peak_km < bench["peak_km"] * 0.70):
         viable = False
         viability_msgs.append(
             f"Preparación insuficiente para esta fecha: el pico proyectado ({peak_km:.1f} km/sem) "
             f"queda por debajo del 70 % de la referencia de {spec['label']} ({bench['peak_km']:.0f} km/sem). "
-            "Plan orientado a llegar y disfrutar; considera retrasar la fecha."
+            "Alternativa recomendada: considera un objetivo de 10K o retrasar la fecha de carrera para construir base suficiente."
         )
     if is_mtn and spec.get("requires_date") and peak_elev_m < race_d:
         viable = False
