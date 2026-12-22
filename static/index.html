@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=153">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=153">
-  <link rel="stylesheet" href="/theme-stitch.css?v=153">
+  <link rel="stylesheet" href="/style.css?v=154">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=154">
+  <link rel="stylesheet" href="/theme-stitch.css?v=154">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -1207,15 +1207,24 @@
 
         <div class="greeting-header stride-plan-header">
           <div class="stride-plan-header-kicker-row">
-            <span id="training-plan-badge" class="stride-plan-kicker">BASE / MANTENIMIENTO</span>
+            <span id="training-plan-badge" class="stride-plan-kicker stride-eyebrow">SEMANA 1 DE 1 · BASE</span>
           </div>
-          <h1 class="greeting-title stride-plan-title">Plan Semanal</h1>
-          <p class="body-sm-muted">Calendario Lunes–Domingo con tus próximos entrenamientos sincronizados con Garmin Connect</p>
+          <div class="stride-week-range-row">
+            <h1 id="training-week-header-range" class="greeting-title stride-plan-title stride-title-lg">Plan Semanal</h1>
+            <div class="stride-week-arrows">
+              <button type="button" id="stride-week-prev-btn" class="stride-icon-circle-btn" onclick="stepRoadmapWeekPreview(-1)" aria-label="Semana anterior">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button type="button" id="stride-week-next-btn" class="stride-icon-circle-btn" onclick="stepRoadmapWeekPreview(1)" aria-label="Semana siguiente">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+            </div>
+          </div>
         </div>
 
         <div id="training-race-countdown-banner" class="stride-stitch-race-banner" style="display:none;"></div>
 
-        <!-- Bloque 1 (Principal en /plan): Calendario Semanal de Entrenamientos (7 días) -->
+        <!-- Bloque 1 (Vista Semana): Calendario Semanal de Entrenamientos (7 días) -->
         <div class="glass-card" id="training-calendar-card">
           <div class="stride-plan-actions-bar">
             <h2 class="headline-sm" style="margin:0;">Calendario Semanal (L–D)</h2>
@@ -1229,10 +1238,14 @@
           <div id="plan-warnings-banner" style="display:none; flex-direction:column; gap:6px; margin-bottom:10px;"></div>
           <div id="plan-athlete-state-card" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#F5F5F4; border:1px solid #ECECEA;"></div>
           <div id="plan-starting-point-card" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#FFFFFF; border:1px solid #ECECEA;"></div>
-          <div id="plan-roadmap-card" style="display:none; margin-bottom:12px; padding:12px 14px; border-radius:16px; background:#FFFFFF; border:1px solid #ECECEA;"></div>
           <div id="training-weekly-calendar" class="training-weekly-calendar">
             <div class="skeleton-shimmer" style="height:90px;"></div>
           </div>
+        </div>
+
+        <!-- Vista Plan completo: Gráfica por fases + Fases plegables del roadmap -->
+        <div id="stride-full-plan-view" class="stride-full-plan-view">
+          <div id="plan-roadmap-card" class="stride-card" style="display:none; margin-bottom:16px; padding:20px;"></div>
         </div>
 
         <div class="training-top-grid">
@@ -2468,8 +2481,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=153"></script>
-  <script src="/chart-animations.js?v=153"></script>
-  <script src="/app.js?v=153"></script>
+  <script src="/shadcn-charts.js?v=154"></script>
+  <script src="/chart-animations.js?v=154"></script>
+  <script src="/app.js?v=154"></script>
 </body>
 </html>

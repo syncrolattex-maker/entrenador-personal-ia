@@ -2600,8 +2600,30 @@ function renderTrainingTab(plan) {
     "21k_mtn": "21K MONTAÑA / TRAIL",
     "25k_mtn": "25K MONTAÑA / TRAIL"
   };
+  const rmWeeks = (plan.roadmap && Array.isArray(plan.roadmap.weeks)) ? plan.roadmap.weeks : [];
+  if (typeof window._roadmapPreviewIdx !== "number" || window._roadmapPreviewIdx < 0 || window._roadmapPreviewIdx >= rmWeeks.length) {
+    window._roadmapPreviewIdx = 0;
+  }
+  const previewWeek = rmWeeks[window._roadmapPreviewIdx] || null;
   const badge = document.getElementById("training-plan-badge");
-  if (badge) badge.textContent = planLabels[planType] || "BASE / MANTENIMIENTO";
+  if (badge) {
+    if (previewWeek && rmWeeks.length > 0) {
+      const phRaw = String(previewWeek.phase_label || previewWeek.phase || plan.phase_label || plan.phase || "BASE").toUpperCase();
+      badge.textContent = `SEMANA ${previewWeek.week_num || (window._roadmapPreviewIdx + 1)} DE ${rmWeeks.length} · ${phRaw}`;
+    } else {
+      badge.textContent = planLabels[planType] || "BASE / MANTENIMIENTO";
+    }
+  }
+  const hdrRange = document.getElementById("training-week-header-range");
+  if (hdrRange) {
+    const sIso = (previewWeek && previewWeek.semana_inicio) || plan.semana_inicio;
+    const eIso = (previewWeek && previewWeek.semana_fin) || plan.semana_fin;
+    hdrRange.textContent = _formatWeekDateRangeES(sIso, eIso) || "Plan Semanal";
+  }
+  const prevBtn = document.getElementById("stride-week-prev-btn");
+  const nextBtn = document.getElementById("stride-week-next-btn");
+  if (prevBtn) prevBtn.disabled = window._roadmapPreviewIdx <= 0;
+  if (nextBtn) nextBtn.disabled = rmWeeks.length <= 1 || window._roadmapPreviewIdx >= rmWeeks.length - 1;
 
   populateUnifiedGoalForm(plan.goal_config || {
     discipline: planType,
@@ -2752,15 +2774,19 @@ function renderTrainingTab(plan) {
   const bikeGoalKm = Number(gObj.goal_bike_km || 35);
   const totDoneKm = Math.round((runDoneKm + bikeDoneKm) * 10) / 10;
   const totGoalKm = Math.max(1, Math.round((runGoalKm + bikeGoalKm) * 10) / 10);
-  const overallPct = plan.weekly_compliance ? Math.min(100, Math.max(0, Number(plan.weekly_compliance.overall_pct || 0))) : Math.min(100, Math.round((totDoneKm / totGoalKm) * 100));
+  const fmtComma = (n) => Number(n || 0).toFixed(1).replace(".", ",");
+  const activeSessions = plan.dias.filter(d => d.tipo !== "Descanso" && !d.cancelado);
+  const segHtml = (activeSessions.length > 0 ? activeSessions : [{ completado: false, es_hoy: false }]).map(d => {
+    const cls = d.completado ? "is-done" : (d.es_hoy ? "is-today" : "is-pending");
+    return `<span class="stride-seg-chunk ${cls}" title="${d.dia || ""}: ${d.titulo || ""}"></span>`;
+  }).join("");
   const weekHeroHtml = `
     <div class="stride-plan-week-summary">
-      <div class="stride-plan-week-summary-head">
-        <span class="tabular-num"><strong>${totDoneKm.toFixed(1)}</strong> de ${totGoalKm.toFixed(1)} km</span>
-        <span class="tabular-num">${doneDaysCount} de ${totalActiveDays} sesiones · ${overallPct}%</span>
+      <div class="stride-plan-seg-bar stride-segmented-bar" role="progressbar" aria-label="Progreso semanal">
+        ${segHtml}
       </div>
-      <div class="stride-plan-seg-bar">
-        <div class="stride-plan-seg-fill" style="width:${overallPct}%;"></div>
+      <div class="stride-plan-week-summary-head">
+        <span class="tabular-num" style="color:var(--stride-ink-secondary); font-size:13px;">${fmtComma(totDoneKm)} de ${fmtComma(totGoalKm)} km · ${doneDaysCount} de ${totalActiveDays} salidas</span>
       </div>
     </div>`;
 
@@ -2806,7 +2832,7 @@ function renderTrainingTab(plan) {
         ? "is-other"
         : (isNotDone || isCancelled)
           ? "is-missed"
-          : (d.es_hoy && !isCancelled ? "is-today" : "");
+          : (d.es_hoy && !isCancelled ? "is-today" : (isRest ? "is-rest" : "is-pending"));
     const reales = Array.isArray(d.actividades_reales) ? d.actividades_reales : [];
     const realChipHtml = (isSubstituted || isExtra) && reales.length > 0
       ? `<div style="margin-top:6px; padding:6px 10px; border-radius:10px; background:${isExtra ? "var(--stitch-accent-soft)" : "var(--stitch-info-soft)"}; color:${isExtra ? "var(--stitch-accent-hover)" : "var(--stitch-info)"}; font-size:0.78rem; font-weight:600;">
@@ -2839,26 +2865,32 @@ function renderTrainingTab(plan) {
          </svg>`
       : "";
 
+    const checkSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+    const rightMetricHtml = d.distancia_km > 0
+      ? `<span class="stride-plan-right-km tabular-num">${Number(d.distancia_km).toFixed(1).replace(".", ",")} <span class="stride-unit">km</span></span>`
+      : (d.duracion_min > 0 ? `<span class="stride-plan-right-km tabular-num">${d.duracion_min} <span class="stride-unit">min</span></span>` : "");
     return `
-      <div class="training-day-card ${stateCardCls} ${isTodayActive ? "is-today" : ""}">
+      <div class="training-day-card ${stateCardCls} ${isTodayActive ? "is-today stride-hero-card" : ""}">
         <div class="stride-day-row-main">
           <div class="stride-day-datecol">
             <span class="stride-day-abbr">${dayAbbr}</span>
             <span class="stride-day-num-col">${dayNum}</span>
           </div>
           <div class="stride-day-nodecol">
-            <span class="stride-timeline-dot ${dotCls}">${estadoDia === "completado" ? "✓" : (isSubstituted || isExtra) ? "~" : isNotDone ? "–" : ""}</span>
+            <span class="stride-timeline-dot ${dotCls}">${estadoDia === "completado" ? checkSvg : (isSubstituted || isExtra) ? "~" : isNotDone ? "–" : ""}</span>
           </div>
           <div class="training-day-info" style="${!isRest && !isCancelled ? "cursor:pointer;" : ""}" ${!isRest && !isCancelled ? `onclick="startPlannedWorkout(${idx})"` : ""}>
             <div class="training-day-head">
-              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;">
                 <span class="training-day-title">${d.titulo}</span>
-                ${!isTodayActive ? `<span class="pill-tag ${badgeCls}">${d.tipo}</span>` : ""}
+                ${!isTodayActive && !isRest ? `<span class="pill-tag ${badgeCls}">${d.tipo}</span>` : ""}
                 ${d.opcional ? `<span class="pill-tag">OPCIONAL</span>` : ""}
               </div>
-              ${isTodayActive && distInfo !== "Descanso" ? `<span class="stride-plan-today-dist tabular-num">${distInfo}</span>` : statusBadgeHtml}
+              <div class="stride-day-rightcol">
+                ${rightMetricHtml}
+              </div>
             </div>
-            <div class="stride-plan-day-sub">${d.detalle}</div>
+            <div class="stride-plan-day-sub">${isTodayActive ? statusBadgeHtml : (d.detalle || "")}</div>
             ${todayWaveHtml}
             ${realChipHtml}
             ${breakdownPreview && !isCancelled && !isNotDone && !isTodayActive ? `<div class="stride-plan-breakdown">${breakdownPreview}</div>` : ""}
@@ -2881,6 +2913,29 @@ function renderTrainingTab(plan) {
       </div>
     `;
   }).join("");
+}
+
+function _formatWeekDateRangeES(startIso, endIso) {
+  if (!startIso || !endIso) return "";
+  const months = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+  const parse = (s) => {
+    const p = String(s).slice(0, 10).split("-");
+    if (p.length !== 3) return null;
+    return { d: parseInt(p[2], 10), m: months[parseInt(p[1], 10) - 1] || "" };
+  };
+  const a = parse(startIso);
+  const b = parse(endIso);
+  if (!a || !b) return `${startIso} – ${endIso}`;
+  return a.m === b.m ? `${a.d} – ${b.d} ${b.m}` : `${a.d} ${a.m} – ${b.d} ${b.m}`;
+}
+
+function stepRoadmapWeekPreview(delta) {
+  if (!_latestWeeklyPlan) return;
+  const wks = (_latestWeeklyPlan.roadmap && Array.isArray(_latestWeeklyPlan.roadmap.weeks)) ? _latestWeeklyPlan.roadmap.weeks : [];
+  if (wks.length === 0) return;
+  const next = Math.max(0, Math.min(wks.length - 1, (window._roadmapPreviewIdx || 0) + delta));
+  window._roadmapPreviewIdx = next;
+  renderTrainingTab(_latestWeeklyPlan);
 }
 
 function switchTrainingSubView(mode, btnEl) {
@@ -3189,62 +3244,160 @@ function renderPlanRoadmapCard(plan) {
   card.innerHTML = "";
   card.style.display = "block";
 
-  const details = document.createElement("details");
-  const summary = document.createElement("summary");
-  summary.className = "body-xs tabular-num";
-  summary.style.cursor = "pointer";
-  summary.style.fontWeight = "700";
-  const peakElevTxt = rm.projected_peak_elev_m ? ` · Pico D+: ${rm.projected_peak_elev_m} m` : "";
-  const viableTxt = rm.viable === false ? " · ⚠️ Viabilidad ajustada" : "";
-  summary.textContent = `🗺️ Hoja de ruta (${wks.length} semanas) · Pico proyectado: ${rm.projected_peak_km} km/sem (larga ${rm.projected_peak_long_km} km)${peakElevTxt}${viableTxt}`;
-  details.appendChild(summary);
+  const hdr = document.createElement("div");
+  hdr.style.display = "flex";
+  hdr.style.justifyContent = "space-between";
+  hdr.style.alignItems = "baseline";
+  hdr.style.flexWrap = "wrap";
+  hdr.style.gap = "8px";
+  hdr.style.marginBottom = "14px";
 
-  const table = document.createElement("table");
-  table.className = "body-xs tabular-num";
-  table.style.width = "100%";
-  table.style.marginTop = "8px";
-  table.style.borderCollapse = "collapse";
+  const titleWrap = document.createElement("div");
+  const ey = document.createElement("span");
+  ey.className = "stride-eyebrow";
+  ey.textContent = `PLAN COMPLETO · ${wks.length} SEMANAS`;
+  const h2 = document.createElement("h2");
+  h2.className = "headline-sm";
+  h2.style.margin = "2px 0 0";
+  h2.textContent = "Volumen semanal por fases";
+  titleWrap.appendChild(ey);
+  titleWrap.appendChild(h2);
 
-  const thead = document.createElement("thead");
-  const hr = document.createElement("tr");
-  ["Sem", "Fase", "Volumen", "Larga", "D+", "Salidas", "Tipo"].forEach((col) => {
-    const th = document.createElement("th");
-    th.style.textAlign = "left";
-    th.style.padding = "4px 6px";
-    th.style.borderBottom = "1px solid #ECECEA";
-    th.textContent = col;
-    hr.appendChild(th);
+  const peakTag = document.createElement("span");
+  peakTag.className = "stride-chip tabular-num";
+  peakTag.textContent = `Pico ${rm.projected_peak_km} km/sem${rm.projected_peak_elev_m ? ` · +${rm.projected_peak_elev_m} m D+` : ""}`;
+  hdr.appendChild(titleWrap);
+  hdr.appendChild(peakTag);
+  card.appendChild(hdr);
+
+  // Gráfica de barras por fases con marcador "Ahora" y pico etiquetado
+  const maxKm = Math.max(...wks.map(w => Number(w.target_km || 0)), 1);
+  let peakIdx = 0;
+  wks.forEach((w, i) => {
+    if (Number(w.target_km || 0) >= Number(wks[peakIdx].target_km || 0)) peakIdx = i;
   });
-  thead.appendChild(hr);
-  table.appendChild(thead);
 
-  const tbody = document.createElement("tbody");
-  wks.forEach((w) => {
-    const tr = document.createElement("tr");
-    const largaTxt = w.phase === "carrera"
-      ? `🏁 Carrera ${w.race_km || w.target_km} km`
-      : `${w.target_long_km} km`;
-    const cells = [
-      `S${w.week_num} (${String(w.semana_inicio || "").slice(5)})`,
-      w.phase_label || w.phase || "—",
-      `${w.target_km} km`,
-      largaTxt,
-      w.target_elev_m != null ? `${w.target_elev_m} m` : "—",
-      String(w.sessions_count || "—"),
-      w.note || (w.is_taper ? "Taper" : (w.is_deload ? "Descarga" : "Carga"))
-    ];
-    cells.forEach((val) => {
-      const td = document.createElement("td");
-      td.style.padding = "4px 6px";
-      td.style.borderBottom = "1px solid #F5F5F4";
-      td.textContent = val;
-      tr.appendChild(td);
+  const chartWrap = document.createElement("div");
+  chartWrap.className = "stride-roadmap-bars";
+  wks.forEach((w, i) => {
+    const km = Number(w.target_km || 0);
+    const pct = Math.max(12, Math.round((km / maxKm) * 100));
+    const isNow = i === 0 || (plan.semana_inicio && w.semana_inicio === plan.semana_inicio);
+    const isPeak = i === peakIdx;
+    const ph = String(w.phase || "base").toLowerCase();
+    const phaseCls = ph.includes("base") ? "phase-base"
+      : (ph.includes("construc") || ph.includes("build")) ? "phase-build"
+      : (ph.includes("espec") || ph.includes("peak")) ? "phase-peak"
+      : "phase-taper";
+
+    const col = document.createElement("div");
+    col.className = `stride-roadmap-col ${phaseCls}${isNow ? " is-now" : ""}${isPeak ? " is-peak" : ""}`;
+
+    if (isNow) {
+      const nowLbl = document.createElement("span");
+      nowLbl.className = "stride-roadmap-marker is-now";
+      nowLbl.textContent = "Ahora";
+      col.appendChild(nowLbl);
+    } else if (isPeak) {
+      const pkLbl = document.createElement("span");
+      pkLbl.className = "stride-roadmap-marker is-peak tabular-num";
+      pkLbl.textContent = `${km.toFixed(0)} km`;
+      col.appendChild(pkLbl);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "stride-roadmap-bar";
+    bar.style.height = `${pct}%`;
+    bar.title = `S${w.week_num} (${w.phase_label || w.phase}): ${km} km`;
+    col.appendChild(bar);
+
+    const lbl = document.createElement("span");
+    lbl.className = "stride-roadmap-xlbl tabular-num";
+    lbl.textContent = `S${w.week_num}`;
+    col.appendChild(lbl);
+    chartWrap.appendChild(col);
+  });
+  card.appendChild(chartWrap);
+
+  // Leyenda de fases
+  const legend = document.createElement("div");
+  legend.className = "stride-roadmap-legend body-xs";
+  [
+    ["phase-base", "Base"],
+    ["phase-build", "Build"],
+    ["phase-peak", "Peak"],
+    ["phase-taper", "Taper / Carrera"]
+  ].forEach(([cls, label]) => {
+    const item = document.createElement("span");
+    item.className = "stride-roadmap-leg-item";
+    const dot = document.createElement("span");
+    dot.className = `stride-roadmap-leg-dot ${cls}`;
+    item.appendChild(dot);
+    item.appendChild(document.createTextNode(label));
+    legend.appendChild(item);
+  });
+  card.appendChild(legend);
+
+  // Fases plegables con km completados
+  const groups = [];
+  const runDoneNow = Number((plan.week_progress && plan.week_progress.run_km) || 0);
+  wks.forEach((w, i) => {
+    const lbl = String(w.phase_label || w.phase || "Fase");
+    const last = groups[groups.length - 1];
+    const doneInWeek = (i === 0 || (plan.semana_inicio && w.semana_inicio === plan.semana_inicio)) ? runDoneNow : 0;
+    if (last && last.label === lbl) {
+      last.weeks.push(w);
+      last.totalKm += Number(w.target_km || 0);
+      last.doneKm += doneInWeek;
+    } else {
+      groups.push({ label: lbl, weeks: [w], totalKm: Number(w.target_km || 0), doneKm: doneInWeek });
+    }
+  });
+
+  const phasesWrap = document.createElement("div");
+  phasesWrap.className = "stride-roadmap-phases";
+  groups.forEach((g, gi) => {
+    const details = document.createElement("details");
+    details.className = "stride-phase-details";
+    if (gi === 0) details.open = true;
+
+    const summary = document.createElement("summary");
+    summary.className = "stride-phase-summary tabular-num";
+    const sRange = g.weeks.length > 1 ? `S${g.weeks[0].week_num}–S${g.weeks[g.weeks.length - 1].week_num}` : `S${g.weeks[0].week_num}`;
+    const left = document.createElement("span");
+    left.textContent = `${g.label} (${sRange})`;
+    const right = document.createElement("span");
+    right.className = "stride-phase-km";
+    right.textContent = g.doneKm > 0
+      ? `${g.doneKm.toFixed(1)} / ${g.totalKm.toFixed(1)} km`
+      : `${g.totalKm.toFixed(1)} km`;
+    summary.appendChild(left);
+    summary.appendChild(right);
+    details.appendChild(summary);
+
+    const list = document.createElement("div");
+    list.className = "stride-phase-rows";
+    g.weeks.forEach((w) => {
+      const row = document.createElement("div");
+      row.className = "stride-list-row";
+      const lCol = document.createElement("div");
+      lCol.style.fontSize = "13px";
+      lCol.textContent = `S${w.week_num} · ${_formatWeekDateRangeES(w.semana_inicio, w.semana_fin)}`;
+      const rCol = document.createElement("div");
+      rCol.className = "tabular-num";
+      rCol.style.fontSize = "13px";
+      rCol.style.color = "var(--stride-ink-secondary)";
+      rCol.textContent = w.phase === "carrera"
+        ? `${w.race_km || w.target_km} km`
+        : `${w.target_km} km · Larga ${w.target_long_km} km`;
+      row.appendChild(lCol);
+      row.appendChild(rCol);
+      list.appendChild(row);
     });
-    tbody.appendChild(tr);
+    details.appendChild(list);
+    phasesWrap.appendChild(details);
   });
-  table.appendChild(tbody);
-  details.appendChild(table);
-  card.appendChild(details);
+  card.appendChild(phasesWrap);
 }
 
 const _MOUNTAIN_DISCIPLINES = new Set(["10k_mtn", "21k_mtn", "25k_mtn"]);

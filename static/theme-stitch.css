@@ -3868,3 +3868,262 @@ svg[data-lucide],
     animation: none !important;
   }
 }
+
+/* ==========================================================================
+   VISTA SEMANA & PLAN COMPLETO (STRIDE RUNNING COACH)
+   ========================================================================== */
+#tab-training .stride-week-range-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+#tab-training .stride-week-arrows {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#tab-training .stride-week-arrows .stride-icon-circle-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 9999px;
+  background: var(--stride-surface);
+  border: 1px solid var(--stride-hairline);
+  color: var(--stride-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+#tab-training .stride-week-arrows .stride-icon-circle-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+#tab-training:not([data-plan-view="full"]) #stride-full-plan-view {
+  display: none;
+}
+
+#tab-training[data-plan-view="full"] #training-calendar-card {
+  display: none;
+}
+
+#tab-training[data-plan-view="full"] #stride-full-plan-view,
+#tab-training[data-plan-view="full"] .training-top-grid {
+  display: block;
+}
+
+/* Barra segmentada de progreso semanal */
+#tab-training .stride-plan-week-summary {
+  margin: 8px 0 16px;
+}
+
+#tab-training .stride-plan-seg-bar.stride-segmented-bar {
+  display: flex;
+  gap: 4px;
+  height: 8px;
+  background: transparent;
+  margin-bottom: 8px;
+}
+
+#tab-training .stride-seg-chunk {
+  flex: 1;
+  height: 100%;
+  border-radius: 9999px;
+  background: #E7E5E0;
+}
+
+#tab-training .stride-seg-chunk.is-done {
+  background: #111111;
+}
+
+#tab-training .stride-seg-chunk.is-today {
+  background: var(--stride-accent-gradient);
+}
+
+/* Línea de tiempo vertical */
+#tab-training .stride-timeline-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #D6D3CB;
+  color: #FFFFFF;
+  font-size: 11px;
+}
+
+#tab-training .stride-timeline-dot.is-done {
+  background: #111111;
+}
+
+#tab-training .stride-timeline-dot.is-today {
+  width: 12px;
+  height: 12px;
+  background: #E8532B;
+  box-shadow: 0 0 0 5px rgba(232, 83, 43, 0.20);
+}
+
+#tab-training .stride-timeline-dot.is-rest {
+  width: 14px;
+  height: 14px;
+  background: transparent;
+  border: 1.5px solid #C9C6BE;
+}
+
+#tab-training .stride-day-rightcol {
+  margin-left: auto;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+#tab-training .stride-plan-right-km {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--stride-ink);
+}
+
+#tab-training .training-day-card.is-today.stride-hero-card {
+  padding: 18px;
+  margin: 6px 0;
+}
+
+#tab-training .training-day-card.is-today.stride-hero-card .training-day-title,
+#tab-training .training-day-card.is-today.stride-hero-card .stride-plan-right-km,
+#tab-training .training-day-card.is-today.stride-hero-card .stride-day-num-col {
+  color: var(--stride-hero-text);
+}
+
+#tab-training .training-day-card.is-today.stride-hero-card .stride-day-abbr,
+#tab-training .training-day-card.is-today.stride-hero-card .stride-unit {
+  color: var(--stride-hero-text-muted);
+}
+
+/* Plan completo: Gráfica de barras por fases + Fases plegables */
+.stride-roadmap-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 156px;
+  padding: 26px 4px 4px;
+  border-bottom: 1px solid var(--stride-hairline);
+}
+
+.stride-roadmap-col {
+  flex: 1;
+  min-width: 14px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  position: relative;
+}
+
+.stride-roadmap-bar {
+  width: 100%;
+  max-width: 24px;
+  border-radius: 6px 6px 2px 2px;
+  background: #D6D3CB;
+  min-height: 8px;
+}
+
+.stride-roadmap-col.phase-base .stride-roadmap-bar { background: #B8B4AA; }
+.stride-roadmap-col.phase-build .stride-roadmap-bar { background: #625F59; }
+.stride-roadmap-col.phase-peak .stride-roadmap-bar { background: #111111; }
+.stride-roadmap-col.phase-taper .stride-roadmap-bar { background: var(--stride-accent-gradient); }
+.stride-roadmap-col.is-now .stride-roadmap-bar {
+  background: var(--stride-accent-gradient);
+  box-shadow: 0 0 0 2px rgba(232, 83, 43, 0.25);
+}
+
+.stride-roadmap-marker {
+  position: absolute;
+  top: 0;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 9999px;
+}
+
+.stride-roadmap-marker.is-now {
+  background: #111111;
+  color: #FFFFFF;
+}
+
+.stride-roadmap-marker.is-peak {
+  background: var(--stride-surface-muted);
+  color: var(--stride-ink);
+}
+
+.stride-roadmap-xlbl {
+  font-size: 10px;
+  color: var(--stride-ink-secondary);
+  margin-top: 4px;
+}
+
+.stride-roadmap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 10px;
+  color: var(--stride-ink-secondary);
+}
+
+.stride-roadmap-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.stride-roadmap-leg-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  display: inline-block;
+}
+
+.stride-roadmap-leg-dot.phase-base { background: #B8B4AA; }
+.stride-roadmap-leg-dot.phase-build { background: #625F59; }
+.stride-roadmap-leg-dot.phase-peak { background: #111111; }
+.stride-roadmap-leg-dot.phase-taper { background: var(--stride-accent-gradient); }
+
+.stride-roadmap-phases {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stride-phase-details {
+  border: 1px solid var(--stride-hairline);
+  border-radius: 18px;
+  padding: 10px 14px;
+  background: var(--stride-surface);
+}
+
+.stride-phase-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--stride-ink);
+}
+
+.stride-phase-km {
+  color: var(--stride-ink-secondary);
+  font-size: 13px;
+}
+
+.stride-phase-rows {
+  margin-top: 8px;
+}
