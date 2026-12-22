@@ -29,26 +29,54 @@
 :root {
   /* Superficies */
   --surface: #FFFFFF;
-  --surface-muted: #F5F5F4;
-  --surface-subtle: #F2F2F0;
-  --surface-elevated: #F0F0EE;
-  --surface-dark: #111111;
+  --surface-muted: #F4F3F0;
+  --surface-subtle: #F0EFEA;
+  --surface-elevated: #ECEAE4;
+  --surface-dark: #141414;
 
   /* Bordes */
-  --border-default: #ECECEA;
-  --border-subtle: #E2E2DF;
-  --border-strong: #D6D6D3;
-  --dot-inactive: #C9C9C6;
+  --border-default: rgba(17, 17, 17, 0.08);
+  --border-subtle: #E7E5E0;
+  --border-strong: #D6D3CB;
+  --dot-inactive: #C9C6BE;
 
-  /* Texto */
+  /* Texto (AA >= 4.5:1 sobre #F4F3F0 y #FFFFFF) */
   --text-primary: #111111;
   --text-ink-alt: #1A1A1A;
   --text-dark-secondary: #333333;
-  --text-secondary: #6B6B6B;
-  --text-muted: #8C8C8C;
-  --text-caption: #9A9A9A;
-  --text-on-dark-muted: #A3A3A3;
-  --text-faint: #A8A8A5;
+  --text-secondary: #625F59;
+  --text-muted: #625F59;
+  --text-caption: #625F59;
+  --text-on-dark-muted: rgba(247, 246, 243, 0.72);
+  --text-faint: #76726B;
+
+  /* Stride Running Coach Base Tokens */
+  --stride-bg: #F4F3F0;
+  --stride-surface: #FFFFFF;
+  --stride-surface-muted: #ECEAE4;
+  --stride-ink: #111111;
+  --stride-ink-secondary: #625F59;
+  --stride-hairline: rgba(17, 17, 17, 0.08);
+  --stride-accent-start: #E8532B;
+  --stride-accent-end: #FF8A4C;
+  --stride-accent-gradient: linear-gradient(135deg, #E8532B 0%, #FF8A4C 100%);
+  --stride-hero-bg: #141414;
+  --stride-hero-glow: radial-gradient(circle at 88% 92%, rgba(232, 83, 43, 0.34) 0%, rgba(255, 138, 76, 0.14) 28%, rgba(20, 20, 20, 0) 60%);
+  --stride-hero-text: #F7F6F3;
+  --stride-hero-text-muted: rgba(247, 246, 243, 0.72);
+  --stride-font-sans: 'Geist', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --stride-title-lg: clamp(32px, 4vw, 36px);
+  --stride-metric-hero: clamp(64px, 8vw, 72px);
+  --stride-eyebrow-size: 11.5px;
+  --stride-eyebrow-tracking: 0.08em;
+  --stride-gutter: 20px;
+  --stride-space-1: 8px;
+  --stride-space-2: 16px;
+  --stride-space-3: 24px;
+  --stride-space-4: 32px;
+  --stride-radius-card: 26px;
+  --stride-radius-pill: 9999px;
+  --stride-icon-stroke: 1.5;
 
   /* Acento */
   --accent-orange: #EE5A2B;
@@ -3572,3 +3600,234 @@ body.auth-locked .flyover-modal-overlay {
 .adaptive-status-badge.is-invalid,
 .adaptive-status-badge.is-expired,
 .adaptive-status-badge.is-failed { background: rgba(107, 114, 128, 0.32); color: #D1D5DB; }
+
+/* ==========================================================================
+   STRIDE RUNNING COACH — BASE UI LAYER (SOLO PRESENTACIÓN)
+   ========================================================================== */
+
+body {
+  background-color: var(--stride-bg);
+  color: var(--stride-ink);
+  font-family: var(--stride-font-sans);
+}
+
+.app-main,
+.main-content {
+  padding-left: var(--stride-gutter);
+  padding-right: var(--stride-gutter);
+}
+
+/* 1. Tipografía y Eyebrow */
+.stride-title-lg {
+  font-family: var(--stride-font-sans);
+  font-size: var(--stride-title-lg);
+  font-weight: 300;
+  line-height: 1.12;
+  letter-spacing: -0.025em;
+  color: var(--stride-ink);
+}
+
+.stride-metric-hero {
+  font-family: var(--stride-font-sans);
+  font-size: var(--stride-metric-hero);
+  font-weight: 300;
+  line-height: 1;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stride-unit {
+  font-size: 0.68em;
+  font-weight: 400;
+  color: var(--stride-ink-secondary);
+  margin-left: 3px;
+}
+
+.stride-eyebrow,
+.label-caps {
+  font-family: var(--stride-font-sans);
+  font-size: var(--stride-eyebrow-size);
+  font-weight: 500;
+  letter-spacing: var(--stride-eyebrow-tracking);
+  text-transform: uppercase;
+  color: var(--stride-ink-secondary);
+  line-height: 1.3;
+}
+
+.tabular-num,
+.kpi-value,
+.hero-value {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 2. Tarjeta blanca + Lista con divisores hairline */
+.stride-card,
+.glass-card {
+  background: var(--stride-surface);
+  border: 1px solid var(--stride-hairline);
+  border-radius: var(--stride-radius-card);
+}
+
+.stride-list-card {
+  background: var(--stride-surface);
+  border: 1px solid var(--stride-hairline);
+  border-radius: var(--stride-radius-card);
+  padding: var(--stride-space-1) var(--stride-gutter);
+}
+
+.stride-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--stride-space-2);
+  padding: var(--stride-space-2) 0;
+  border-bottom: 1px solid var(--stride-hairline);
+}
+
+.stride-list-row:last-child {
+  border-bottom: none;
+}
+
+/* 3. Superficie Héroe oscura (#141414 + grano sutil + brillo cálido esquina inferior) */
+.stride-hero-card,
+.stride-exp-dark-card,
+.stride-progress-hero,
+.hero-card.dark-hero {
+  position: relative;
+  overflow: hidden;
+  background-color: var(--stride-hero-bg);
+  background-image: var(--stride-hero-glow);
+  color: var(--stride-hero-text);
+  border-radius: var(--stride-radius-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.stride-hero-card::before,
+.stride-exp-dark-card::before,
+.stride-progress-hero::before,
+.hero-card.dark-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.045;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  border-radius: inherit;
+}
+
+.stride-hero-card > *,
+.stride-exp-dark-card > *,
+.stride-progress-hero > *,
+.hero-card.dark-hero > * {
+  position: relative;
+  z-index: 1;
+}
+
+.stride-hero-card .stride-eyebrow,
+.stride-hero-card .stride-unit,
+.stride-exp-dark-card .stride-unit {
+  color: var(--stride-hero-text-muted);
+}
+
+/* 4. Chips / Píldoras (sin texto pequeño en naranja claro para mantener AA) */
+.stride-chip,
+.pill-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: var(--stride-radius-pill);
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  background: var(--stride-surface-muted);
+  color: var(--stride-ink);
+  border: 1px solid var(--stride-hairline);
+}
+
+/* 5. Acento degradado (#E8532B -> #FF8A4C) SOLO para sesión hoy, progreso, esfuerzo y punto sparkline */
+.stride-today-session,
+.session-today-badge {
+  background: var(--stride-accent-gradient);
+  color: #111111;
+  font-weight: 600;
+  border-radius: var(--stride-radius-pill);
+}
+
+.stride-progress-fill,
+.stride-segmented-bar-fill,
+.stride-effort-fill,
+.split-bar-fill {
+  background: var(--stride-accent-gradient);
+}
+
+.stride-segmented-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 8px;
+}
+
+.stride-segmented-bar-seg {
+  flex: 1;
+  height: 100%;
+  border-radius: var(--stride-radius-pill);
+  background: var(--stride-surface-muted);
+}
+
+.stride-segmented-bar-seg.is-active {
+  background: var(--stride-accent-gradient);
+}
+
+.stride-sparkline-dot {
+  fill: var(--stride-accent-start);
+  stroke: var(--stride-surface);
+  stroke-width: 2;
+}
+
+/* 6. Iconos de línea (Lucide, trazo 1.5px) */
+.lucide,
+svg[data-lucide],
+.stride-icon,
+.bottom-dock-nav .tab-icon {
+  stroke-width: var(--stride-icon-stroke);
+}
+
+/* 7. Navegación inferior flotante en píldora blanca; activa = píldora negra */
+.bottom-dock-nav.stride-bottom-dock {
+  left: var(--stride-gutter);
+  right: var(--stride-gutter);
+  border-radius: var(--stride-radius-pill);
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--stride-hairline);
+  box-shadow: 0 12px 32px rgba(17, 17, 17, 0.10);
+  padding: 6px;
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn {
+  border-radius: var(--stride-radius-pill);
+  color: var(--stride-ink-secondary);
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn.active {
+  background: var(--stride-ink);
+  color: #FFFFFF;
+}
+
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn.active .tab-icon,
+.bottom-dock-nav.stride-bottom-dock .nav-tab-btn.active .tab-label {
+  color: #FFFFFF;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stride-card,
+  .stride-chip,
+  .stride-list-row,
+  .stride-progress-fill,
+  .stride-segmented-bar-seg,
+  .bottom-dock-nav.stride-bottom-dock .nav-tab-btn {
+    transition: none !important;
+    animation: none !important;
+  }
+}
