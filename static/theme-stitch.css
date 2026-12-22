@@ -2395,21 +2395,23 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
 }
 
 #tab-dashboard .stride-date-caption {
-  font-family: var(--font-family);
-  font-size: 13px;
+  font-family: var(--stride-font-sans);
+  font-size: var(--stride-eyebrow-size);
   font-weight: 500;
   line-height: 1.3;
-  color: #6B6B6B;
+  letter-spacing: var(--stride-eyebrow-tracking);
+  text-transform: uppercase;
+  color: var(--stride-ink-secondary);
 }
 
 #tab-dashboard .stride-greeting-title {
-  font-family: var(--font-family);
-  font-size: 26px;
-  font-weight: 400;
-  line-height: 1.15;
-  letter-spacing: -0.03em;
-  color: #111111;
-  margin: 0;
+  font-family: var(--stride-font-sans);
+  font-size: clamp(30px, 5vw, 36px);
+  font-weight: 300;
+  line-height: 1.12;
+  letter-spacing: -0.025em;
+  color: var(--stride-ink);
+  margin: 2px 0 0;
 }
 
 #tab-dashboard .stride-icon-circle-btn,
@@ -2464,8 +2466,9 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
 }
 
 #tab-dashboard .stride-day-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
 }
 
 #tab-dashboard .stride-day-col.is-done .stride-day-dot {
@@ -2473,23 +2476,52 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
 }
 
 #tab-dashboard .stride-day-col.is-today .stride-day-dot {
-  background: #EE5A2B;
+  background: var(--stride-accent-gradient);
 }
 
 #tab-dashboard .stride-day-col.is-planned .stride-day-dot {
-  background: #C9C9C6;
+  background: #C9C6BE;
 }
 
 /* Hero oscuro principal (82:61) */
 #tab-dashboard .stride-hero-card {
-  background:
-    radial-gradient(circle at 100% 100%, rgba(238, 90, 43, 0.55) 0%, rgba(238, 90, 43, 0.18) 36%, rgba(238, 90, 43, 0) 66%),
-    radial-gradient(circle at 0% 0%, rgba(122, 34, 12, 0.42) 0%, rgba(122, 34, 12, 0) 70%),
-    linear-gradient(160deg, #1D1815 0%, #121212 52%, #0A0A0A 100%);
-  border-radius: 28px;
-  min-height: 321px;
-  padding: 12px 18px 18px;
+  background-color: var(--stride-hero-bg);
+  background-image: var(--stride-hero-glow);
+  border-radius: var(--stride-radius-card);
+  min-height: 204px;
+  padding: 20px 20px 18px;
   box-shadow: 0px 16px 32px 0px rgba(17, 17, 17, 0.16);
+}
+
+#tab-dashboard .stride-hero-title {
+  font-family: var(--stride-font-sans);
+  font-size: clamp(26px, 4.5vw, 32px);
+  font-weight: 300;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  color: var(--stride-hero-text);
+  margin: 6px 0 4px;
+}
+
+#tab-dashboard .stride-hero-subtitle {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--stride-hero-text-muted);
+  margin: 0;
+}
+
+#tab-dashboard .stride-hero-play-btn {
+  width: 52px;
+  height: 52px;
+  border-radius: 9999px;
+  background: #FFFFFF;
+  color: #111111;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
 }
 
 #tab-dashboard .stride-hero-route-svg {
@@ -2589,19 +2621,24 @@ h1, h2, h3, h4, .headline-md, .headline-sm, .greeting-title, .stride-greeting-ti
 }
 
 #tab-dashboard #stride-up-next-card.stride-white-card {
-  background: #FFFFFF;
-  border: 1px solid #ECECEA;
-  border-radius: 24px;
+  background: var(--stride-surface);
+  border: 1px solid var(--stride-hairline);
+  border-radius: var(--stride-radius-card);
   box-shadow: none;
+  padding: 4px 18px;
 }
 
 #tab-dashboard .stride-up-next-item {
-  padding: 12px 14px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 14px 0;
   gap: 12px;
+  cursor: pointer;
 }
 
 #tab-dashboard .stride-up-next-item + .stride-up-next-item {
-  border-top: 1px solid #ECECEA;
+  border-top: 1px solid var(--stride-hairline);
 }
 
 #tab-dashboard .stride-mini-route {

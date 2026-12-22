@@ -4876,36 +4876,56 @@ function renderWeeklyPlan(plan) {
       const metricsParts = [];
       if (todayDay.distancia_km > 0) metricsParts.push(`${todayDay.distancia_km} km`);
       if (todayDay.duracion_min > 0) metricsParts.push(`${todayDay.duracion_min} min`);
-      if (todayDay.zona_objetivo) metricsParts.push(todayDay.zona_objetivo);
-      if (hSub && metricsParts.length > 0) hSub.textContent = metricsParts.join(" · ");
-      if (hBadge) hBadge.textContent = todayDay.completado ? "Hoy · Completado en Garmin" : `Hoy · ${todayDay.tipo}`;
-      if (hPlay && todayIdx >= 0 && todayDay.tipo !== "Descanso") {
-        hPlay.onclick = () => startPlannedWorkout(todayIdx);
+      if (hSub) {
+        if (metricsParts.length > 0) {
+          hSub.textContent = metricsParts.join(" · ");
+          hSub.style.display = "block";
+        } else {
+          hSub.textContent = "";
+          hSub.style.display = "none";
+        }
+      }
+      if (hBadge) {
+        const horaStr = String(todayDay.hora || todayDay.start_time || "").trim();
+        hBadge.textContent = horaStr ? `HOY · ${horaStr}` : "HOY";
+      }
+      if (hPlay) {
+        if (todayIdx >= 0 && todayDay.tipo !== "Descanso") {
+          hPlay.style.display = "inline-flex";
+          hPlay.onclick = () => startPlannedWorkout(todayIdx);
+        } else {
+          hPlay.style.display = "none";
+        }
       }
       const heroCard = document.getElementById("stride-hero-card");
       if (heroCard) {
         const waveSvg = heroCard.querySelector(".stride-hero-wave-svg");
-        if (waveSvg && Array.isArray(todayDay.phases) && todayDay.phases.length > 0) {
-          const totalSec = todayDay.phases.reduce((s, p) => s + Math.max(30, Number(p.duration_seconds || 60)), 0) || 1;
-          let curX = 0;
-          const pts = ["M0 30"];
-          todayDay.phases.forEach((p) => {
-            const w = (Math.max(30, Number(p.duration_seconds || 60)) / totalSec) * 340;
-            const isWork = p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo/i.test(p.name || "");
-            const isWarmCool = p.type === "WARMUP" || p.type === "COOLDOWN";
-            const y = isWork ? 8 : isWarmCool ? 28 : 22;
-            const xEnd = Math.min(340, curX + w);
-            pts.push(`L${(curX + 3).toFixed(1)} ${y} L${Math.max(curX + 3, xEnd - 3).toFixed(1)} ${y}`);
-            curX = xEnd;
-          });
-          pts.push("L340 30");
-          waveSvg.innerHTML = `<defs><linearGradient id="strideWaveGradDyn" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#FFA463"/><stop offset="50%" stop-color="#EE5A2B"/><stop offset="100%" stop-color="#C93218"/></linearGradient></defs><path d="${pts.join(" ")}" fill="none" stroke="url(#strideWaveGradDyn)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+        if (waveSvg) {
+          if (todayDay.tipo !== "Descanso" && Array.isArray(todayDay.phases) && todayDay.phases.length > 0) {
+            const totalSec = todayDay.phases.reduce((s, p) => s + Math.max(30, Number(p.duration_seconds || 60)), 0) || 1;
+            let curX = 0;
+            const pts = ["M0 30"];
+            todayDay.phases.forEach((p) => {
+              const w = (Math.max(30, Number(p.duration_seconds || 60)) / totalSec) * 340;
+              const isWork = p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo/i.test(p.name || "");
+              const isWarmCool = p.type === "WARMUP" || p.type === "COOLDOWN";
+              const y = isWork ? 8 : isWarmCool ? 28 : 22;
+              const xEnd = Math.min(340, curX + w);
+              pts.push(`L${(curX + 3).toFixed(1)} ${y} L${Math.max(curX + 3, xEnd - 3).toFixed(1)} ${y}`);
+              curX = xEnd;
+            });
+            pts.push("L340 30");
+            waveSvg.style.display = "block";
+            waveSvg.innerHTML = `<defs><linearGradient id="strideWaveGradDyn" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#E8532B"/><stop offset="100%" stop-color="#FF8A4C"/></linearGradient></defs><path d="${pts.join(" ")}" fill="none" stroke="url(#strideWaveGradDyn)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
+          } else {
+            waveSvg.style.display = "none";
+          }
         }
         if (window.AaronCharts) window.AaronCharts.animate(heroCard);
       }
     }
 
-    // 3. Render Stride "Up next" (Próximos entrenos)
+    // 3. Render Stride "Siguiente" (lista en tarjeta blanca con filas de 2 líneas y chevron)
     const upNextWrap = document.getElementById("stride-up-next-wrap");
     const upNextCard = document.getElementById("stride-up-next-card");
     if (upNextWrap && upNextCard) {
@@ -4913,7 +4933,7 @@ function renderWeeklyPlan(plan) {
       const upcoming = plan.dias
         .map((d, idx) => ({ d, idx }))
         .filter(({ d, idx }) => idx > todayIdx && d.tipo !== "Descanso")
-        .slice(0, 2);
+        .slice(0, 3);
 
       if (upcoming.length > 0) {
         upNextWrap.style.display = "flex";
@@ -4922,24 +4942,14 @@ function renderWeeklyPlan(plan) {
           const dayNum = (d.fecha || "").split("-")[2] ? parseInt(d.fecha.split("-")[2], 10) : "";
           const metaParts = [`${dayShort} ${dayNum}`.trim()];
           if (d.distancia_km > 0) metaParts.push(`${d.distancia_km} km`);
-          else if (d.duracion_min > 0) metaParts.push(`${d.duracion_min} min`);
-          if (d.zona_objetivo) metaParts.push(d.zona_objetivo);
-          const isFuerzaNext = d.tipo === "Fuerza";
-          const isBiciNext = d.tipo === "Ciclismo";
-          const strokeCol = isFuerzaNext ? "#111113" : isBiciNext ? "#0066B3" : "#EE5A2B";
-          const miniIcon = isFuerzaNext
-            ? `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6.5 6.5 11 11"/><path d="m21 21-1-1"/><path d="m3 3 1 1"/><path d="m18 22 4-4"/><path d="m2 6 4-4"/></svg>`
-            : isBiciNext
-            ? `<svg width="28" height="28" viewBox="0 0 48 48" fill="none"><path d="M4 14H44M14 4V44M34 4V44M4 32H44" stroke="#E2E2DF" stroke-width="1"/><path d="M10 34 C16 28, 22 14, 30 18 C36 21, 38 12, 40 12" stroke="${strokeCol}" stroke-width="2.6" stroke-linecap="round"/><circle cx="10" cy="34" r="3" fill="${strokeCol}"/></svg>`
-            : `<svg width="48" height="48" viewBox="0 0 48 48" fill="none"><path d="M0 14H48M16 0V48M32 0V48M0 34H48" stroke="#E2E2DF" stroke-width="1"/><path d="M12 31 L16 17 L28 14 L36 23 L32 34 L19 35 Z" stroke="${strokeCol}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+          if (d.duracion_min > 0) metaParts.push(`${d.duracion_min} min`);
           return `
-            <button type="button" class="stride-up-next-item" onclick="startPlannedWorkout(${idx})">
-              <div class="stride-mini-route">${miniIcon}</div>
-              <div style="flex:1; min-width:0;">
-                <div style="font-weight:600; font-size:15px; line-height:1.3; color:#111111; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${d.titulo}</div>
-                <div style="font-weight:400; font-size:13px; line-height:1.3; color:#6B6B6B; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${metaParts.join(" · ")}</div>
+            <button type="button" class="stride-up-next-item stride-list-row" onclick="startPlannedWorkout(${idx})">
+              <div style="flex:1; min-width:0; text-align:left;">
+                <div style="font-weight:500; font-size:15px; line-height:1.3; color:#111111; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${d.titulo}</div>
+                <div class="tabular-num" style="font-weight:400; font-size:13px; line-height:1.3; color:#625F59; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${metaParts.join(" · ")}</div>
               </div>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9A9A9A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#625F59" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
             </button>
           `;
         }).join("");
