@@ -8691,6 +8691,174 @@ function renderWellnessTodayDashboard(data) {
     const conf = r.confianza ? r.confianza.toUpperCase() : "BAJA";
     elConf.textContent = `Confianza: ${conf}`;
   }
+
+  renderStrideMorningReadiness(data);
+}
+
+function _buildStrideHatchedSparkline(values, patternId) {
+  const pts = (Array.isArray(values) ? values : []).map(Number).filter(v => Number.isFinite(v));
+  const series = pts.length >= 2 ? pts : pts.length === 1 ? [pts[0], pts[0]] : [];
+  if (series.length < 2) return "";
+  const w = 78;
+  const h = 28;
+  const padX = 5;
+  const padY = 5;
+  const minV = Math.min(...series);
+  const maxV = Math.max(...series);
+  const span = maxV - minV || 1;
+  const coords = series.map((v, idx) => {
+    const x = padX + (idx / (series.length - 1)) * (w - padX * 2);
+    const y = (h - padY) - ((v - minV) / span) * (h - padY * 2);
+    return [Number(x.toFixed(1)), Number(y.toFixed(1))];
+  });
+  const lineD = coords.map((c, i) => `${i === 0 ? "M" : "L"}${c[0]} ${c[1]}`).join(" ");
+  const last = coords[coords.length - 1];
+  const first = coords[0];
+  const areaD = `${lineD} L${last[0]} ${h - 2} L${first[0]} ${h - 2} Z`;
+  return `
+    <svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true">
+      <defs>
+        <pattern id="${patternId}" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="5" stroke="rgba(17,17,17,0.16)" stroke-width="1.2"/>
+        </pattern>
+      </defs>
+      <path d="${areaD}" fill="url(#${patternId})" stroke="none"/>
+      <path d="${lineD}" fill="none" stroke="#111111" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="4.5" fill="rgba(232,83,43,0.22)"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="2.6" fill="#E8532B" stroke="#FFFFFF" stroke-width="1.2"/>
+    </svg>`;
+}
+
+function renderStrideMorningReadiness(data) {
+  const wrap = document.getElementById("stride-morning-readiness");
+  if (!wrap || !data) return;
+  const w = data.wellness || {};
+  const b = data.baselines || {};
+  const r = data.readiness || {};
+  const bSleep = b.sleep || {};
+  const bRec = b.recovery || {};
+
+  // 1. Marcas de graduación alrededor del anillo (36 ticks)
+  const ticksG = document.getElementById("stride-mr-ticks");
+  if (ticksG && ticksG.childElementCount === 0) {
+    let ticksHtml = "";
+    for (let i = 0; i < 36; i++) {
+      const deg = i * 10;
+      const major = i % 3 === 0;
+      const r1 = major ? 89 : 91;
+      const r2 = 95;
+      ticksHtml += `<line x1="100" y1="${100 - r2}" x2="100" y2="${100 - r1}" stroke="rgba(17,17,17,${major ? "0.22" : "0.10"})" stroke-width="${major ? "1.5" : "1"}" transform="rotate(${deg} 100 100)"/>`;
+    }
+    ticksG.innerHTML = ticksHtml;
+  }
+
+  // 2. Score central + arco degradado naranja
+  const rawScore = r.score ?? r.readiness_score ?? w.body_battery_most_recent ?? w.sleep_score;
+  const scoreNum = rawScore != null && Number.isFinite(Number(rawScore)) ? Math.max(0, Math.min(100, Math.round(Number(rawScore)))) : null;
+  const elScore = document.getElementById("stride-mr-score");
+  const elArc = document.getElementById("stride-mr-arc");
+  const elDelta = document.getElementById("stride-mr-delta");
+  const circ = 2 * Math.PI * 76; // 477.52
+
+  if (elScore) elScore.textContent = scoreNum != null ? String(scoreNum) : "—";
+  if (elArc) {
+    const pct = scoreNum != null ? scoreNum / 100 : 0;
+    elArc.style.strokeDasharray = String(circ.toFixed(2));
+    elArc.style.strokeDashoffset = String((circ * (1 - pct)).toFixed(2));
+  }
+  if (elDelta) {
+    const deltaVal = r.delta_vs_yesterday ?? r.score_delta ?? w.readiness_delta;
+    if (deltaVal != null && Number.isFinite(Number(deltaVal))) {
+      const d = Math.round(Number(deltaVal));
+      elDelta.textContent = `${d >= 0 ? "+" : ""}${d} vs ayer`;
+      elDelta.style.display = "inline-block";
+    } else {
+      elDelta.style.display = "none";
+    }
+  }
+
+  // 3. Tarjeta blanca con 3 filas (oculta si falta dato)
+  const hist = (typeof _wellnessCache !== "undefined" && Array.isArray(_wellnessCache.history)) ? _wellnessCache.history : (Array.isArray(data.history) ? data.history : []);
+  const rowsCard = document.getElementById("stride-mr-rows-card");
+  let visibleRows = 0;
+
+  // Sueño
+  const rowSleep = document.getElementById("stride-mr-row-sleep");
+  if (rowSleep) {
+    if (w.sleep_total_sec != null && Number(w.sleep_total_sec) > 0) {
+      const hrs = Number(w.sleep_total_sec) / 3600;
+      const stEl = document.getElementById("stride-mr-sleep-state");
+      const valEl = document.getElementById("stride-mr-sleep-val");
+      const spEl = document.getElementById("stride-mr-sleep-spark");
+      if (stEl) stEl.textContent = (w.sleep_score >= 80 || hrs >= 7.2) ? "Óptimo" : (hrs >= 6.2 ? "Aceptable" : "Corto");
+      if (valEl) valEl.innerHTML = `${hrs.toFixed(1).replace(".", ",")} <span class="stride-unit">h</span>`;
+      if (spEl) {
+        const sSeries = hist.map(d => d.sleep_total_sec ? Number(d.sleep_total_sec) / 3600 : null).filter(v => v != null).slice(-6);
+        if (sSeries.length < 2 && bSleep.avg_hours_7d != null) sSeries.unshift(Number(bSleep.avg_hours_7d));
+        if (!sSeries.length || sSeries[sSeries.length - 1] !== hrs) sSeries.push(hrs);
+        spEl.innerHTML = _buildStrideHatchedSparkline(sSeries, "strideHatchSleep");
+      }
+      rowSleep.style.display = "flex";
+      visibleRows += 1;
+    } else {
+      rowSleep.style.display = "none";
+    }
+  }
+
+  // HRV
+  const rowHrv = document.getElementById("stride-mr-row-hrv");
+  if (rowHrv) {
+    if (w.hrv_last_night != null && Number(w.hrv_last_night) > 0) {
+      const hrv = Math.round(Number(w.hrv_last_night));
+      const stEl = document.getElementById("stride-mr-hrv-state");
+      const valEl = document.getElementById("stride-mr-hrv-val");
+      const spEl = document.getElementById("stride-mr-hrv-spark");
+      if (stEl) stEl.textContent = w.hrv_status_garmin || "Equilibrada";
+      if (valEl) valEl.innerHTML = `${hrv} <span class="stride-unit">ms</span>`;
+      if (spEl) {
+        const hSeries = hist.map(d => d.hrv_last_night != null ? Number(d.hrv_last_night) : null).filter(v => v != null).slice(-6);
+        if (hSeries.length < 2 && bRec.hrv_baseline_28d != null) hSeries.unshift(Number(bRec.hrv_baseline_28d));
+        if (!hSeries.length || hSeries[hSeries.length - 1] !== hrv) hSeries.push(hrv);
+        spEl.innerHTML = _buildStrideHatchedSparkline(hSeries, "strideHatchHrv");
+      }
+      rowHrv.style.display = "flex";
+      visibleRows += 1;
+    } else {
+      rowHrv.style.display = "none";
+    }
+  }
+
+  // FC reposo
+  const rowRhr = document.getElementById("stride-mr-row-rhr");
+  if (rowRhr) {
+    if (w.resting_hr != null && Number(w.resting_hr) > 0) {
+      const rhr = Math.round(Number(w.resting_hr));
+      const stEl = document.getElementById("stride-mr-rhr-state");
+      const valEl = document.getElementById("stride-mr-rhr-val");
+      const spEl = document.getElementById("stride-mr-rhr-spark");
+      const baseRhr = bRec.rhr_baseline_28d != null ? Number(bRec.rhr_baseline_28d) : null;
+      if (stEl) stEl.textContent = (baseRhr != null && rhr > baseRhr + 4) ? "Elevada" : "Estable";
+      if (valEl) valEl.innerHTML = `${rhr} <span class="stride-unit">bpm</span>`;
+      if (spEl) {
+        const rSeries = hist.map(d => d.resting_hr != null ? Number(d.resting_hr) : null).filter(v => v != null).slice(-6);
+        if (rSeries.length < 2 && baseRhr != null) rSeries.unshift(baseRhr);
+        if (!rSeries.length || rSeries[rSeries.length - 1] !== rhr) rSeries.push(rhr);
+        spEl.innerHTML = _buildStrideHatchedSparkline(rSeries, "strideHatchRhr");
+      }
+      rowRhr.style.display = "flex";
+      visibleRows += 1;
+    } else {
+      rowRhr.style.display = "none";
+    }
+  }
+
+  if (rowsCard) rowsCard.style.display = visibleRows > 0 ? "block" : "none";
+
+  // 4. Tarjeta oscura inferior con el mensaje del backend
+  const darkEyebrow = document.getElementById("stride-mr-dark-eyebrow");
+  const darkMsg = document.getElementById("stride-mr-dark-msg");
+  if (darkEyebrow) darkEyebrow.textContent = r.estado ? `ESTADO · ${String(r.estado).toUpperCase()}` : "ESTADO DIARIO";
+  if (darkMsg) darkMsg.textContent = r.recomendacion || "Sincroniza tu reloj Garmin tras levantarte para ver tu recomendación.";
 }
 
 /**

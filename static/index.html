@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=155">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=155">
-  <link rel="stylesheet" href="/theme-stitch.css?v=155">
+  <link rel="stylesheet" href="/style.css?v=156">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=156">
+  <link rel="stylesheet" href="/theme-stitch.css?v=156">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -294,6 +294,80 @@
                   </div>
                 </div>
                 <a href="/perfil" class="strava-chip-btn" style="text-decoration:none; padding:6px 12px; font-size:0.76rem; white-space:nowrap;" onclick="navigateTo(event, '/perfil', 'tab-profile')">Conectar Garmin →</a>
+              </div>
+
+              <!-- Stride · Preparación Matutina (Anillo 200px + 3 filas + Tarjeta oscura backend) -->
+              <div id="stride-morning-readiness" class="stride-mr-wrap">
+                <div class="stride-mr-hero-ring-card stride-card">
+                  <span class="stride-eyebrow">PREPARACIÓN MATUTINA</span>
+                  <div class="stride-mr-ring-box">
+                    <svg id="stride-mr-ring-svg" class="stride-mr-ring-svg" viewBox="0 0 200 200" width="200" height="200" aria-label="Índice de preparación matutina">
+                      <defs>
+                        <linearGradient id="strideReadinessGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                          <stop offset="0%" stop-color="#E8532B"/>
+                          <stop offset="100%" stop-color="#FF8A4C"/>
+                        </linearGradient>
+                      </defs>
+                      <g id="stride-mr-ticks"></g>
+                      <circle cx="100" cy="100" r="76" fill="none" stroke="#E7E5E0" stroke-width="10"/>
+                      <circle id="stride-mr-arc" cx="100" cy="100" r="76" fill="none" stroke="url(#strideReadinessGrad)" stroke-width="10" stroke-linecap="round" stroke-dasharray="477.52" stroke-dashoffset="477.52" transform="rotate(-90 100 100)"/>
+                      <circle cx="100" cy="24" r="6.5" fill="#FFFFFF" stroke="#E8532B" stroke-width="3"/>
+                    </svg>
+                    <div class="stride-mr-ring-center">
+                      <strong id="stride-mr-score" class="stride-mr-score tabular-num">—</strong>
+                      <span id="stride-mr-delta" class="stride-mr-delta tabular-num" style="display:none;"></span>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="stride-mr-rows-card" class="stride-list-card" style="display:none;">
+                  <div id="stride-mr-row-sleep" class="stride-list-row stride-mr-row" style="display:none;">
+                    <div class="stride-mr-row-left">
+                      <span class="stride-mr-icon-circle" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                      </span>
+                      <div class="stride-mr-row-labels">
+                        <span class="stride-mr-row-title">Sueño</span>
+                        <span id="stride-mr-sleep-state" class="stride-mr-row-state">—</span>
+                      </div>
+                    </div>
+                    <div id="stride-mr-sleep-spark" class="stride-mr-spark"></div>
+                    <div id="stride-mr-sleep-val" class="stride-mr-row-val tabular-num">—</div>
+                  </div>
+
+                  <div id="stride-mr-row-hrv" class="stride-list-row stride-mr-row" style="display:none;">
+                    <div class="stride-mr-row-left">
+                      <span class="stride-mr-icon-circle" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+                      </span>
+                      <div class="stride-mr-row-labels">
+                        <span class="stride-mr-row-title">HRV</span>
+                        <span id="stride-mr-hrv-state" class="stride-mr-row-state">—</span>
+                      </div>
+                    </div>
+                    <div id="stride-mr-hrv-spark" class="stride-mr-spark"></div>
+                    <div id="stride-mr-hrv-val" class="stride-mr-row-val tabular-num">—</div>
+                  </div>
+
+                  <div id="stride-mr-row-rhr" class="stride-list-row stride-mr-row" style="display:none;">
+                    <div class="stride-mr-row-left">
+                      <span class="stride-mr-icon-circle" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+                      </span>
+                      <div class="stride-mr-row-labels">
+                        <span class="stride-mr-row-title">FC reposo</span>
+                        <span id="stride-mr-rhr-state" class="stride-mr-row-state">—</span>
+                      </div>
+                    </div>
+                    <div id="stride-mr-rhr-spark" class="stride-mr-spark"></div>
+                    <div id="stride-mr-rhr-val" class="stride-mr-row-val tabular-num">—</div>
+                  </div>
+                </div>
+
+                <div id="stride-mr-dark-card" class="stride-hero-card stride-mr-dark-card">
+                  <span id="stride-mr-dark-eyebrow" class="stride-eyebrow">ESTADO DIARIO</span>
+                  <p id="stride-mr-dark-msg" class="stride-mr-dark-msg">Sincroniza tu reloj Garmin tras levantarte para ver tu recomendación.</p>
+                </div>
               </div>
 
               <!-- 4 Modular Cards Grid -->
@@ -2481,8 +2555,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=155"></script>
-  <script src="/chart-animations.js?v=155"></script>
-  <script src="/app.js?v=155"></script>
+  <script src="/shadcn-charts.js?v=156"></script>
+  <script src="/chart-animations.js?v=156"></script>
+  <script src="/app.js?v=156"></script>
 </body>
 </html>
