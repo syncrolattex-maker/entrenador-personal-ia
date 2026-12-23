@@ -2605,6 +2605,25 @@ function renderTrainingTab(plan) {
     window._roadmapPreviewIdx = 0;
   }
   const previewWeek = rmWeeks[window._roadmapPreviewIdx] || null;
+  const calEl = document.getElementById("training-weekly-calendar");
+  if (calEl && window._roadmapPreviewIdx > 0 && previewWeek) {
+    const elevTxt = previewWeek.target_elev_m ? ` · +${previewWeek.target_elev_m} m D+` : "";
+    const longTxt = previewWeek.phase === "carrera"
+      ? `Carrera ${previewWeek.race_km || previewWeek.target_km} km`
+      : `Tirada larga ${Number(previewWeek.target_long_km || 0).toFixed(1).replace(".", ",")} km`;
+    calEl.innerHTML = `
+      <div class="stride-card" style="padding:20px; display:flex; flex-direction:column; gap:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="stride-eyebrow">${String(previewWeek.phase_label || previewWeek.phase || "").toUpperCase()}</span>
+          <button type="button" class="stride-chip" style="cursor:pointer;" onclick="stepRoadmapWeekPreview(-${window._roadmapPreviewIdx})">Volver a semana actual</button>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:baseline; gap:12px;">
+          <strong style="font-size:24px; font-weight:300; color:var(--stride-ink);" class="tabular-num">${Number(previewWeek.target_km || 0).toFixed(1).replace(".", ",")} <span class="stride-unit">km</span></strong>
+          <span class="body-xs tabular-num" style="color:var(--stride-ink-secondary);">${previewWeek.sessions_count || "—"} salidas${elevTxt}</span>
+        </div>
+        <div class="body-xs" style="color:var(--stride-ink-secondary);">${longTxt} · ${previewWeek.note || "Carga"}</div>
+      </div>`;
+  }
   const badge = document.getElementById("training-plan-badge");
   if (badge) {
     if (previewWeek && rmWeeks.length > 0) {
@@ -2742,8 +2761,10 @@ function renderTrainingTab(plan) {
     }
   }
 
-  const calEl = document.getElementById("training-weekly-calendar");
   if (!calEl || !Array.isArray(plan.dias)) return;
+  if (typeof window._roadmapPreviewIdx === "number" && window._roadmapPreviewIdx > 0 && plan.roadmap && Array.isArray(plan.roadmap.weeks) && plan.roadmap.weeks[window._roadmapPreviewIdx]) {
+    return;
+  }
 
   const isReadonlyMode = Boolean(plan.garmin_readonly || window._garminReadonlyMode);
   window._garminReadonlyMode = isReadonlyMode;
@@ -3237,8 +3258,8 @@ function renderPlanRoadmapCard(plan) {
   const rm = plan && plan.roadmap;
   const wks = rm && Array.isArray(rm.weeks) ? rm.weeks : [];
   if (wks.length === 0) {
-    card.style.display = "none";
-    card.innerHTML = "";
+    card.style.display = "block";
+    card.innerHTML = `<div class="stride-eyebrow">PLAN COMPLETO</div><p class="body-xs" style="margin:6px 0 0; color:var(--stride-ink-secondary);">Fija un objetivo con fecha (10K, 21K, 42K o Montaña) para ver la gráfica semanal por fases.</p>`;
     return;
   }
   card.innerHTML = "";

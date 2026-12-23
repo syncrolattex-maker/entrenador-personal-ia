@@ -3905,7 +3905,8 @@ svg[data-lucide],
   cursor: default;
 }
 
-#tab-training:not([data-plan-view="full"]) #stride-full-plan-view {
+#tab-training:not([data-plan-view="full"]) #stride-full-plan-view,
+#tab-training:not([data-plan-view="full"]) .training-top-grid {
   display: none;
 }
 
@@ -3913,9 +3914,12 @@ svg[data-lucide],
   display: none;
 }
 
-#tab-training[data-plan-view="full"] #stride-full-plan-view,
-#tab-training[data-plan-view="full"] .training-top-grid {
+#tab-training[data-plan-view="full"] #stride-full-plan-view {
   display: block;
+}
+
+#tab-training[data-plan-view="full"] .training-top-grid {
+  display: grid;
 }
 
 /* Barra segmentada de progreso semanal */
@@ -3946,7 +3950,27 @@ svg[data-lucide],
   background: var(--stride-accent-gradient);
 }
 
-/* Línea de tiempo vertical */
+/* Línea de tiempo vertical con conector */
+#tab-training .stride-day-nodecol {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  flex-shrink: 0;
+}
+
+#tab-training .training-day-card:not(:last-child) .stride-day-nodecol::after {
+  content: "";
+  position: absolute;
+  top: calc(50% + 14px);
+  bottom: -24px;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: var(--stride-hairline);
+}
+
 #tab-training .stride-timeline-dot {
   width: 22px;
   height: 22px;
@@ -4013,6 +4037,7 @@ svg[data-lucide],
   height: 156px;
   padding: 26px 4px 4px;
   border-bottom: 1px solid var(--stride-hairline);
+  overflow-x: auto;
 }
 
 .stride-roadmap-col {
