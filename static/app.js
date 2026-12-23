@@ -5308,6 +5308,158 @@ function renderSummitExplorations(summit) {
     const expRow = document.getElementById("summit-explorations-row");
     if (expRow) window.AaronCharts.animate(expRow);
   }
+  renderStrideProgressPanel();
+}
+
+let _strideProgressRange = "week";
+function setStrideProgressRange(range, btnEl) {
+  _strideProgressRange = (range === "month" || range === "year") ? range : "week";
+  document.querySelectorAll("#tab-metrics [data-prog-range]").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-prog-range") === _strideProgressRange);
+  });
+  if (btnEl) btnEl.classList.add("active");
+  renderStrideProgressPanel();
+}
+
+function renderStrideProgressPanel() {
+  const panel = document.getElementById("stride-progress-panel");
+  if (!panel) return;
+  const days = _strideProgressRange === "year" ? 365 : _strideProgressRange === "month" ? 30 : 7;
+  const now = new Date();
+  const curStart = new Date(now);
+  curStart.setDate(curStart.getDate() - days);
+  const prevStart = new Date(curStart);
+  prevStart.setDate(prevStart.getDate() - days);
+
+  // Usar actividades reales ya cargadas en memoria (sin guardar nada nuevo)
+  const rawActs = Array.isArray(_activitiesFeedCache) && _activitiesFeedCache.length > 0
+    ? _activitiesFeedCache
+    : (Array.isArray(window._latestActivities) ? window._latestActivities : []);
+  const parseDate = (a) => {
+    const s = String(a.start_date || a.fecha || "").slice(0, 10);
+    const d = s ? new Date(s + "T12:00:00") : null;
+    return (d && !isNaN(d.getTime())) ? d : null;
+  };
+  const isRun = (a) => /carrera|run|trail/i.test(String(a.sport_type || a.tipo || ""));
+
+  let curDist = 0, curMin = 0, prevDist = 0, prevMin = 0;
+  rawActs.forEach((a) => {
+    if (!isRun(a)) return;
+    const dt = parseDate(a);
+    if (!dt) return;
+    const dkm = Number(a.distance_km || a.distancia_km || 0);
+    const dmin = Number(a.duration_min || a.duracion_minutos || 0);
+    if (dt >= curStart && dt <= now) {
+      curDist += dkm;
+      curMin += dmin;
+    } else if (dt >= prevStart && dt < curStart) {
+      prevDist += dkm;
+      prevMin += dmin;
+    }
+  });
+
+  // Fallback a training_log del _summitData si no había actividades en caché
+  if (curDist === 0 && curMin === 0 && _summitData && Array.isArray(_summitData.training_log)) {
+    _summitData.training_log.forEach((day) => {
+      const dt = day.date ? new Date(day.date + "T12:00:00") : null;
+      if (!dt || isNaN(dt.getTime())) return;
+      (day.entries || []).forEach((e) => {
+        if (!/carrera|run|trail/i.test(String(e.sport || ""))) return;
+        const dkm = Number(e.km || 0);
+        const dmin = Number(e.min || 0);
+        if (dt >= curStart && dt <= now) {
+          curDist += dkm;
+          curMin += dmin;
+        } else if (dt >= prevStart && dt < curStart) {
+          prevDist += dkm;
+          prevMin += dmin;
+        }
+      });
+    });
+  }
+
+  const fmtPace = (sec) => {
+    if (!sec || !Number.isFinite(sec)) return "—";
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+  };
+  const fmtHrs = (mins) => {
+    if (!mins || mins <= 0) return "0 h";
+    const h = Math.floor(mins / 60);
+    const m = Math.round(mins % 60);
+    return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m} min`;
+  };
+
+  const curPaceSec = (curDist > 0.2 && curMin > 0) ? (curMin * 60) / curDist : 0;
+  const prevPaceSec = (prevDist > 0.2 && prevMin > 0) ? (prevMin * 60) / prevDist : 0;
+
+  const elPace = document.getElementById("stride-prog-pace");
+  const elPaceDelta = document.getElementById("stride-prog-pace-delta");
+  const elTime = document.getElementById("stride-prog-time");
+  const elTimeDelta = document.getElementById("stride-prog-time-delta");
+
+  if (elPace) {
+    elPace.innerHTML = curPaceSec > 0 ? `${fmtPace(curPaceSec)} <span class="stride-unit">/km</span>` : "—";
+  }
+  if (elPaceDelta) {
+    if (curPaceSec > 0 && prevPaceSec > 0) {
+      const diff = Math.round(curPaceSec - prevPaceSec);
+      elPaceDelta.textContent = `${diff > 0 ? "+" : ""}${diff} s/km`;
+      elPaceDelta.style.display = "inline-flex";
+    } else {
+      elPaceDelta.style.display = "none";
+    }
+  }
+  if (elTime) elTime.textContent = fmtHrs(curMin);
+  if (elTimeDelta) {
+    if (prevMin > 0) {
+      const pct = Math.round(((curMin - prevMin) / prevMin) * 100);
+      elTimeDelta.textContent = `${pct >= 0 ? "+" : ""}${pct}%`;
+      elTimeDelta.style.display = "inline-flex";
+    } else {
+      elTimeDelta.style.display = "none";
+    }
+  }
+
+  // Zonas Z1-Z5 si ya existen en _summitData.hr_zones
+  const zonesCard = document.getElementById("stride-prog-zones-card");
+  const zonesBar = document.getElementById("stride-prog-zones-bar");
+  const zonesLeg = document.getElementById("stride-prog-zones-legend");
+  const zonesTot = document.getElementById("stride-prog-zones-total");
+  const zSource = (_summitData && (_summitData.hr_zones || _summitData.zones_z1_z5)) || null;
+  if (zonesCard && zonesBar && zonesLeg) {
+    const zColors = ["#B8B4AA", "#625F59", "#0066B3", "#EE5A2B", "#111111"];
+    let zPcts = null;
+    if (Array.isArray(zSource) && zSource.length >= 5) {
+      const vals = zSource.slice(0, 5).map(z => Number(z.pct ?? z.minutes ?? z.seconds ?? z ?? 0));
+      const tot = vals.reduce((a, b) => a + b, 0);
+      if (tot > 0) zPcts = vals.map(v => Math.round((v / tot) * 100));
+    }
+    if (zPcts) {
+      zonesBar.innerHTML = zPcts.map((p, i) => p > 0 ? `<div style="width:${p}%; background:${zColors[i]};"></div>` : "").join("");
+      zonesLeg.innerHTML = zPcts.map((p, i) => `<span class="stride-zone-leg-item"><span class="stride-zone-dot" style="background:${zColors[i]};"></span>Z${i + 1} ${p}%</span>`).join("");
+      if (zonesTot) zonesTot.textContent = _strideProgressRange === "year" ? "Año" : _strideProgressRange === "month" ? "30 días" : "7 días";
+      zonesCard.style.display = "block";
+    } else {
+      zonesCard.style.display = "none";
+    }
+  }
+
+  // Insignia récord personal si ya existe en _summitData.personal_records
+  const prCard = document.getElementById("stride-prog-pr-badge");
+  const prLbl = document.getElementById("stride-prog-pr-label");
+  const prVal = document.getElementById("stride-prog-pr-val");
+  const prs = (_summitData && Array.isArray(_summitData.personal_records)) ? _summitData.personal_records : [];
+  if (prCard && prLbl && prVal) {
+    if (prs.length > 0 && prs[0].best_value) {
+      prLbl.textContent = prs[0].label || "Mejor marca";
+      prVal.textContent = prs[0].best_value;
+      prCard.style.display = "block";
+    } else {
+      prCard.style.display = "none";
+    }
+  }
 }
 
 function renderOfficialRecords(records) {
@@ -7232,6 +7384,16 @@ function _paintActivityDetailHeaderAndMap(act) {
   const dtHeader = document.getElementById("detail-header-datetime");
   if (dtHeader) dtHeader.textContent = `${act.start_date || ""} • ${act.sport_type || ""}`;
   document.getElementById("detail-modal-title").textContent = act.name || "Actividad";
+  const verdictEl = document.getElementById("detail-verdict-line");
+  if (verdictEl) {
+    const verdictTxt = act.verdict || act.workout_eval || act.resumen || "";
+    if (verdictTxt) {
+      verdictEl.textContent = verdictTxt;
+      verdictEl.style.display = "block";
+    } else {
+      verdictEl.style.display = "none";
+    }
+  }
 
   const descEl = document.getElementById("detail-input-description");
   const notesEl = document.getElementById("detail-input-notes");
@@ -7246,6 +7408,8 @@ function _paintActivityDetailHeaderAndMap(act) {
     ? `${((act.distance_km || 0) / (act.duration_min / 60)).toFixed(1)} km/h`
     : (act.avg_pace_str || "—");
   document.getElementById("detail-stat-elev").textContent = `+${Math.round(act.elevation_gain || 0)} m`;
+  const hrEl = document.getElementById("detail-stat-hr");
+  if (hrEl) hrEl.textContent = act.avg_hr ? `${Math.round(act.avg_hr)} bpm` : "—";
   const elapsedEl = document.getElementById("detail-stat-elapsed");
   if (elapsedEl) elapsedEl.textContent = _fmtDurationHMS(act.elapsed_duration_min || act.duration_min || 0);
   const calEl = document.getElementById("detail-stat-calories");
@@ -7262,6 +7426,8 @@ function _paintActivityDetailHeaderAndMap(act) {
     flyoverBtn.style.display = (act.polyline && act.polyline.length >= 2) ? "inline-flex" : "none";
   }
   if (window.L && act.polyline && act.polyline.length > 2) {
+    const mapCard = mapCont ? mapCont.closest(".glass-card") : null;
+    if (mapCard) mapCard.style.display = "flex";
     mapCont.style.display = "block";
     if (segBtn) {
       segBtn.style.display = "inline-flex";
@@ -7384,6 +7550,54 @@ async function openActivityDetail(externalId, updateUrl = true) {
     _detailSelectedSplitIdx = null;
     const splitInspector = document.getElementById("detail-split-inspector");
     if (splitInspector) splitInspector.style.display = "none";
+    const splitsChartEl = document.getElementById("detail-splits-bar-chart");
+    if (splitsChartEl) {
+      if (act.splits && act.splits.length > 0) {
+        const paces = act.splits.map(s => Number(s.pace_sec || 0)).filter(p => p > 0);
+        const minP = Math.min(...paces);
+        const maxP = Math.max(...paces);
+        const avgP = paces.reduce((a, b) => a + b, 0) / Math.max(1, paces.length);
+        const bandLo = Number((act.target_pace_min_sec || (avgP - 8)));
+        const bandHi = Number((act.target_pace_max_sec || (avgP + 8)));
+        const span = Math.max(10, maxP - minP);
+        const W = 320, H = 96, padB = 18, padT = 8;
+        const plotH = H - padB - padT;
+        const yOf = (p) => padT + ((p - minP) / span) * plotH;
+        const yBandTop = Math.max(padT, Math.min(padT + plotH, yOf(bandLo)));
+        const yBandBot = Math.max(padT, Math.min(padT + plotH, yOf(bandHi)));
+        const barW = Math.max(8, Math.floor((W - 12) / act.splits.length) - 4);
+        const barsSvg = act.splits.map((s, idx) => {
+          const p = Number(s.pace_sec || avgP);
+          const x = 6 + idx * ((W - 12) / act.splits.length);
+          const h = Math.max(12, Math.round((1 - (p - minP) / span) * (plotH - 8) + 8));
+          const y = (padT + plotH) - h;
+          const inBandOrFast = p <= bandHi;
+          const fill = inBandOrFast ? "url(#strideSplitGrad)" : "#D6D3CB";
+          return `
+            <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${h}" rx="4" fill="${fill}">
+              <title>Km ${s.km}: ${s.pace_str}</title>
+            </rect>
+            <text x="${(x + barW / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="9" fill="#625F59">${s.km}</text>
+          `;
+        }).join("");
+        splitsChartEl.style.display = "block";
+        splitsChartEl.innerHTML = `
+          <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:96px; display:block;" aria-label="Ritmo por kilómetro con banda objetivo">
+            <defs>
+              <linearGradient id="strideSplitGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#FF8A4C"/>
+                <stop offset="100%" stop-color="#E8532B"/>
+              </linearGradient>
+            </defs>
+            <rect x="0" y="${Math.min(yBandTop, yBandBot).toFixed(1)}" width="${W}" height="${Math.max(10, Math.abs(yBandBot - yBandTop)).toFixed(1)}" fill="rgba(17,17,17,0.06)"/>
+            ${barsSvg}
+          </svg>`;
+      } else {
+        splitsChartEl.style.display = "none";
+        splitsChartEl.innerHTML = "";
+      }
+    }
+
     const splitsList = document.getElementById("detail-splits-list");
     if (act.splits && act.splits.length > 0) {
       const minPace = Math.min(...act.splits.map(s => s.pace_sec));

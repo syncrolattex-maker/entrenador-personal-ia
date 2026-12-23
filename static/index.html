@@ -17,9 +17,9 @@
   <!-- Stylesheet & Leaflet Maps -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <link rel="stylesheet" href="/style.css?v=157">
-  <link rel="stylesheet" href="/shadcn-charts.css?v=157">
-  <link rel="stylesheet" href="/theme-stitch.css?v=157">
+  <link rel="stylesheet" href="/style.css?v=158">
+  <link rel="stylesheet" href="/shadcn-charts.css?v=158">
+  <link rel="stylesheet" href="/theme-stitch.css?v=158">
 
   <!-- Icons & Local Geist Font -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -660,9 +660,53 @@
       <!-- TAB 2: ENTRENAMIENTO / SUMMIT ANALYTICS                           -->
       <!-- ================================================================= -->
       <section id="tab-metrics" class="tab-view">
-        <div class="greeting-header">
-          <h1 class="greeting-title">Entrenamiento y Summit</h1>
-          <p class="body-sm-muted">Curva Fitness & Freshness (90 días), Training Log, PRs e historial real de Garmin</p>
+        <div class="greeting-header" style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px;">
+          <div>
+            <span class="stride-eyebrow">PROGRESO</span>
+            <h1 class="greeting-title stride-title-lg" style="margin:2px 0 0;">Progreso y Tendencia</h1>
+          </div>
+          <div class="stride-segmented-pill" role="tablist" aria-label="Periodo de progreso">
+            <button type="button" class="stride-seg-btn active" data-prog-range="week" onclick="setStrideProgressRange('week', this)">Semana</button>
+            <button type="button" class="stride-seg-btn" data-prog-range="month" onclick="setStrideProgressRange('month', this)">Mes</button>
+            <button type="button" class="stride-seg-btn" data-prog-range="year" onclick="setStrideProgressRange('year', this)">Año</button>
+          </div>
+        </div>
+
+        <!-- Stride Progreso: Ritmo medio + Tiempo corriendo + Zonas Z1-Z5 + PR -->
+        <div id="stride-progress-panel" class="stride-progress-panel">
+          <div class="stride-progress-grid">
+            <div class="stride-card stride-prog-kpi-card">
+              <span class="stride-eyebrow">RITMO MEDIO</span>
+              <div class="stride-prog-kpi-row">
+                <strong id="stride-prog-pace" class="stride-prog-val tabular-num">—</strong>
+                <span id="stride-prog-pace-delta" class="stride-chip tabular-num" style="display:none;"></span>
+              </div>
+            </div>
+            <div class="stride-card stride-prog-kpi-card">
+              <span class="stride-eyebrow">TIEMPO CORRIENDO</span>
+              <div class="stride-prog-kpi-row">
+                <strong id="stride-prog-time" class="stride-prog-val tabular-num">—</strong>
+                <span id="stride-prog-time-delta" class="stride-chip tabular-num" style="display:none;"></span>
+              </div>
+            </div>
+          </div>
+
+          <div id="stride-prog-zones-card" class="stride-card stride-prog-zones-card" style="display:none;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+              <span class="stride-eyebrow">ZONAS Z1–Z5</span>
+              <span id="stride-prog-zones-total" class="body-xs tabular-num" style="color:var(--stride-ink-secondary);"></span>
+            </div>
+            <div id="stride-prog-zones-bar" class="stride-zones-stacked"></div>
+            <div id="stride-prog-zones-legend" class="stride-zones-legend body-xs tabular-num"></div>
+          </div>
+
+          <div id="stride-prog-pr-badge" class="stride-card stride-pr-badge" style="display:none;">
+            <span class="stride-eyebrow" style="color:var(--stride-ink-secondary);">RÉCORD PERSONAL</span>
+            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin-top:4px;">
+              <strong id="stride-prog-pr-label" style="font-size:16px; font-weight:500; color:var(--stride-ink);">—</strong>
+              <span id="stride-prog-pr-val" class="tabular-num" style="font-size:20px; font-weight:300; color:var(--stride-ink);">—</span>
+            </div>
+          </div>
         </div>
 
         <!-- Stride 12 · Plan Explorations Top Summary Row -->
@@ -2026,8 +2070,9 @@
             <div class="detail-header-split">
               <!-- Mitad Izquierda: Fecha, Título, Descripción y Notas privadas -->
               <div class="detail-header-left">
-                <span id="detail-header-datetime" class="body-xs tabular-num">—</span>
-                <h2 id="detail-modal-title" class="headline-md" style="margin:2px 0 8px 0;">—</h2>
+                <span id="detail-header-datetime" class="stride-eyebrow tabular-num">—</span>
+                <h2 id="detail-modal-title" class="stride-title-lg" style="margin:4px 0 6px 0;">—</h2>
+                <p id="detail-verdict-line" class="body-sm" style="display:none; margin:0 0 8px 0; color:var(--stride-ink-secondary);"></p>
                 <textarea id="detail-input-description" class="strava-input" rows="2" placeholder="Añade una descripción pública de esta sesión..."></textarea>
                 <textarea id="detail-input-notes" class="strava-input" rows="2" placeholder="Notas privadas (sensaciones, molestias, terreno...)"></textarea>
                 <div style="display:flex; justify-content:flex-end;">
@@ -2056,6 +2101,10 @@
                   <div>
                     <span class="body-xs">Desnivel</span>
                     <strong id="detail-stat-elev" class="tabular-num" style="display:block;">—</strong>
+                  </div>
+                  <div>
+                    <span class="body-xs">FC media</span>
+                    <strong id="detail-stat-hr" class="tabular-num" style="display:block;">—</strong>
                   </div>
                   <div>
                     <span class="body-xs">Transcurrido</span>
@@ -2097,9 +2146,10 @@
           <section id="detail-sec-splits" class="detail-center-block">
             <div class="glass-card" id="detail-splits-card">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                <h3 class="headline-sm" style="margin:0;">Parciales</h3>
-                <span class="body-xs">Toca un km</span>
+                <h3 class="headline-sm" style="margin:0;">Ritmo por km</h3>
+                <span class="body-xs">Banda objetivo sombreada</span>
               </div>
+              <div id="detail-splits-bar-chart" class="stride-splits-bar-chart" style="display:none;"></div>
               <div class="splits-table-head">
                 <span>KM</span>
                 <span>RITMO</span>
@@ -2555,8 +2605,8 @@
   </div>
 
   <!-- App Logic script -->
-  <script src="/shadcn-charts.js?v=157"></script>
-  <script src="/chart-animations.js?v=157"></script>
-  <script src="/app.js?v=157"></script>
+  <script src="/shadcn-charts.js?v=158"></script>
+  <script src="/chart-animations.js?v=158"></script>
+  <script src="/app.js?v=158"></script>
 </body>
 </html>
