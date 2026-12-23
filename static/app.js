@@ -3609,8 +3609,15 @@ function startPlannedWorkout(dayIdx) {
   const exercises = Array.isArray(d.ejercicios) ? d.ejercicios : [];
   const totalSec = phases.reduce((acc, p) => acc + Number(p.duration_seconds || 0), 0);
   const totalMins = d.duracion_min || Math.max(1, Math.round(totalSec / 60));
+  const horaStr = String(d.hora || d.start_time || "").trim();
+  const eyebrowTxt = horaStr ? `${(d.tipo || "ENTRENO").toUpperCase()} · ${horaStr}` : `${(d.tipo || "ENTRENO").toUpperCase()}`;
 
-  // Build proportional Stride interval bar SVG from phases
+  // Extraer ritmo y RPE si existen en las fases o en el día
+  const workPhase = phases.find(p => p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo|umbral/i.test(p.name || ""));
+  const paceChip = d.ritmo_objetivo || (workPhase && workPhase.target_pace ? `${workPhase.target_pace} /km` : "");
+  const rpeChip = d.rpe ? `RPE ${d.rpe}` : (workPhase && /RPE\s*[\d-]+/i.test(workPhase.target_zone || "") ? workPhase.target_zone.match(/RPE\s*[\d-]+/i)[0] : "");
+
+  // Silueta del esfuerzo: tramos suaves en gris, trabajo con relleno naranja degradado + etiqueta distancia
   let profileSvg = "";
   if (phases.length > 0) {
     const safeTotal = Math.max(1, totalSec);
@@ -3619,39 +3626,64 @@ function startPlannedWorkout(dayIdx) {
       const dur = Math.max(1, Number(p.duration_seconds || 60));
       const w = (dur / safeTotal) * 336;
       const isWork = p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo|umbral/i.test(p.name || "");
-      const isWarmCool = p.type === "WARMUP" || p.type === "COOLDOWN" || p.type === "REST";
-      const h = isWork ? 28 : isWarmCool ? 12 : 20;
-      const y = 34 - h;
-      const fill = isWork ? "#FF5500" : isWarmCool ? "rgba(255,255,255,0.28)" : "rgba(255,85,0,0.65)";
+      const h = isWork ? 34 : 14;
+      const y = 40 - h;
+      const fill = isWork ? "url(#strideEffortWorkGrad)" : "rgba(255,255,255,0.20)";
       const rect = `<rect x="${xAcc.toFixed(1)}" y="${y}" width="${Math.max(3, w - 2).toFixed(1)}" height="${h}" rx="3" fill="${fill}"/>`;
       xAcc += w;
       return rect;
     }).join("");
-    profileSvg = `<svg viewBox="0 0 336 36" preserveAspectRatio="none" style="width:100%; height:36px;">${bars}</svg>`;
+    const workDistKm = phases.reduce((acc, p) => {
+      const isWork = p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo|umbral/i.test(p.name || "");
+      if (!isWork) return acc;
+      if (p.distance_km > 0) return acc + Number(p.distance_km);
+      if (d.distancia_km > 0 && safeTotal > 0) return acc + (Number(d.distancia_km) * (Number(p.duration_seconds || 0) / safeTotal));
+      return acc;
+    }, 0);
+    const distTag = workDistKm > 0 ? `<div class="stride-effort-dist-lbl tabular-num">Trabajo: ${workDistKm.toFixed(1).replace(".", ",")} km</div>` : "";
+    profileSvg = `
+      <div class="stride-effort-wrap">
+        <svg viewBox="0 0 336 42" preserveAspectRatio="none" style="width:100%; height:42px; display:block;">
+          <defs>
+            <linearGradient id="strideEffortWorkGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#FF8A4C"/>
+              <stop offset="100%" stop-color="#E8532B"/>
+            </linearGradient>
+          </defs>
+          ${bars}
+        </svg>
+        ${distTag}
+      </div>`;
   }
 
   let breakdownHtml = "";
   if (phases.length > 0) {
     breakdownHtml = `
-      <h3 class="stride-section-title" style="margin:4px 0 0;">Desglose por fases (${phases.length})</h3>
-      <div class="stride-steps-card">
+      <h3 class="stride-section-title" style="margin:4px 0 0;">Pasos</h3>
+      <div class="stride-steps-card stride-list-card">
         ${phases.map((p, i) => {
           const sec = Number(p.duration_seconds || 0);
           const m = Math.floor(sec / 60);
           const s = sec % 60;
           const isWork = p.type === "WORK" || /interval|tempo|serie|fartlek|velocidad|ritmo|umbral/i.test(p.name || "");
-          const typeLbl = p.type === "WARMUP" ? "Calentamiento" : p.type === "COOLDOWN" ? "Vuelta a la calma" : p.type === "REST" ? "Recuperación" : "Bloque principal";
+          const typeLbl = p.type === "WARMUP" ? "Calentamiento" : p.type === "COOLDOWN" ? "Vuelta a la calma" : p.type === "REST" ? "Recuperación" : "Trabajo";
+          const descParts = [typeLbl, `${m}:${String(s).padStart(2, "0")}`];
+          if (p.target_pace) descParts.push(p.target_pace);
+          else if (p.target_zone) descParts.push(p.target_zone);
+          const phaseDist = p.distance_km > 0
+            ? Number(p.distance_km)
+            : (d.distancia_km > 0 && totalSec > 0 ? Number(d.distancia_km) * (sec / totalSec) : 0);
+          const rightVal = phaseDist > 0
+            ? `${phaseDist.toFixed(1).replace(".", ",")} <span class="stride-unit">km</span>`
+            : `${m}:${String(s).padStart(2, "0")}`;
           return `
-            <div class="stride-step-row">
+            <div class="stride-step-row stride-list-row">
               <span class="stride-step-bar ${isWork ? "work" : ""}"></span>
               <div style="flex:1; min-width:0;">
-                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                  <strong style="font-size:0.92rem; color:var(--on-surface);">${i + 1}. ${p.name}</strong>
-                  ${isWork ? `<span class="stride-step-repeat-pill">CALIDAD</span>` : ""}
-                </div>
-                <span class="body-xs">${typeLbl}${p.target_zone ? ` · ${p.target_zone}` : ""}</span>
+                <div style="font-weight:500; font-size:15px; color:var(--stride-ink);">${i + 1}. ${p.name}</div>
+                <div class="body-xs" style="color:var(--stride-ink-secondary); margin-top:2px;">${descParts.join(" · ")}</div>
               </div>
-              <strong class="tabular-num" style="font-size:0.9rem; color:var(--on-surface);">${m}:${String(s).padStart(2, "0")}</strong>
+              <strong class="tabular-num" style="font-size:14px; font-weight:500; color:var(--stride-ink); flex-shrink:0;">${rightVal}</strong>
             </div>
           `;
         }).join("")}
@@ -3659,70 +3691,65 @@ function startPlannedWorkout(dayIdx) {
     `;
   } else if (exercises.length > 0) {
     breakdownHtml = `
-      <h3 class="stride-section-title" style="margin:4px 0 0;">Desglose de ejercicios (${exercises.length})</h3>
-      <div class="stride-steps-card">
+      <h3 class="stride-section-title" style="margin:4px 0 0;">Pasos</h3>
+      <div class="stride-steps-card stride-list-card">
         ${exercises.map((ex, i) => `
-          <div class="stride-step-row">
+          <div class="stride-step-row stride-list-row">
             <span class="stride-step-bar work"></span>
             <div style="flex:1; min-width:0;">
-              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                <strong style="font-size:0.92rem; color:var(--on-surface);">${i + 1}. ${ex.nombre}</strong>
-                <span class="stride-step-repeat-pill tabular-num">${ex.series} × ${ex.repeticiones}</span>
-              </div>
-              <span class="body-xs">${ex.target_muscle || "Full Body"} · ${ex.equipment || "Mancuernas 5 kg / Cintas"}${ex.descanso_seg ? ` · Descanso ${ex.descanso_seg}s` : ""}</span>
-              ${ex.descripcion ? `<div class="body-xs" style="margin-top:3px; color:var(--text-primary);">${ex.descripcion}</div>` : ""}
+              <div style="font-weight:500; font-size:15px; color:var(--stride-ink);">${i + 1}. ${ex.nombre}</div>
+              <div class="body-xs" style="color:var(--stride-ink-secondary); margin-top:2px;">${ex.target_muscle || "Full Body"} · ${ex.equipment || "Mancuernas 5 kg / Cintas"}${ex.descanso_seg ? ` · Descanso ${ex.descanso_seg}s` : ""}</div>
             </div>
+            <strong class="tabular-num" style="font-size:14px; font-weight:500; color:var(--stride-ink); flex-shrink:0;">${ex.series} × ${ex.repeticiones}</strong>
           </div>
         `).join("")}
       </div>
     `;
   } else {
     breakdownHtml = `
-      <div class="glass-card" style="padding:14px;">
-        <p class="body-md" style="margin:0;">${d.detalle || "Día de descanso y asimilación muscular."}</p>
+      <div class="stride-card" style="padding:16px 20px;">
+        <p class="body-md" style="margin:0; color:var(--stride-ink-secondary);">${d.detalle || "Día de descanso y asimilación muscular."}</p>
       </div>
     `;
   }
 
   const bigMetric = d.distancia_km > 0
-    ? `<span class="tabular-num" style="font-size:2.4rem; font-weight:800; line-height:1; letter-spacing:-0.04em;">${d.distancia_km}</span><span style="font-size:1rem; font-weight:500; color:rgba(255,255,255,0.72);">km</span>`
-    : `<span class="tabular-num" style="font-size:2.4rem; font-weight:800; line-height:1; letter-spacing:-0.04em;">${totalMins}</span><span style="font-size:1rem; font-weight:500; color:rgba(255,255,255,0.72);">min</span>`;
+    ? `<span class="stride-metric-hero tabular-num" style="color:var(--stride-hero-text);">${Number(d.distancia_km).toFixed(1).replace(".", ",")}</span><span class="stride-unit" style="font-size:18px; color:var(--stride-hero-text-muted);">km</span>`
+    : `<span class="stride-metric-hero tabular-num" style="color:var(--stride-hero-text);">${totalMins}</span><span class="stride-unit" style="font-size:18px; color:var(--stride-hero-text-muted);">min</span>`;
 
   body.innerHTML = `
-    <div class="stride-workout-detail-hero">
+    <div class="stride-workout-detail-hero stride-hero-card">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-        <span style="font-size:0.72rem; font-weight:700; letter-spacing:0.06em; color:rgba(255,255,255,0.78); display:inline-flex; align-items:center; gap:6px;">
-          <span class="stride-dot-orange"></span> ${d.dia.toUpperCase()} · ${d.tipo.toUpperCase()}
-        </span>
+        <span class="stride-eyebrow" style="color:var(--stride-hero-text-muted);">${eyebrowTxt}</span>
         ${d.completado
-          ? `<span style="font-size:0.72rem; color:#4ADE80; font-weight:700;">✓ Completado en Garmin</span>`
+          ? `<span style="font-size:12px; color:#4ADE80; font-weight:600;">✓ Completado</span>`
           : d.garmin_scheduled
-            ? `<span style="font-size:0.72rem; color:#4ADE80; font-weight:700;">📅 En Calendario Garmin</span>`
+            ? `<span style="font-size:12px; color:#4ADE80; font-weight:600;">📅 En Garmin</span>`
             : ""}
       </div>
-      <h2 style="margin:0; font-size:1.35rem; font-weight:700; letter-spacing:-0.02em; color:#FFFFFF;">${d.titulo}</h2>
-      <div style="display:flex; align-items:baseline; gap:6px;">${bigMetric}</div>
+      <h2 style="margin:4px 0 0; font-size:22px; font-weight:300; letter-spacing:-0.02em; color:var(--stride-hero-text);">${d.titulo}</h2>
+      <div style="display:flex; align-items:baseline; gap:6px; margin-top:4px;">${bigMetric}</div>
       <div class="stride-detail-pills">
         ${totalMins > 0 ? `<span class="stride-detail-pill tabular-num">${totalMins} min</span>` : ""}
+        ${paceChip ? `<span class="stride-detail-pill tabular-num">${paceChip}</span>` : ""}
         ${d.zona_objetivo ? `<span class="stride-detail-pill">${d.zona_objetivo}</span>` : ""}
-        ${phases.length > 0 ? `<span class="stride-detail-pill">${phases.length} fases</span>` : ""}
-        ${exercises.length > 0 ? `<span class="stride-detail-pill">${exercises.length} ejercicios</span>` : ""}
+        ${rpeChip ? `<span class="stride-detail-pill">${rpeChip}</span>` : ""}
       </div>
       ${profileSvg}
     </div>
 
     ${breakdownHtml}
 
-    <div style="display:flex; flex-direction:column; gap:8px; margin-top:4px;">
+    <div class="stride-detail-actions-bar">
       ${d.tipo !== "Descanso" ? `
-        <button type="button" class="btn btn-primary stride-btn-dark" style="width:100%; padding:13px;" onclick="startGuidedFromPlannedDay(${dayIdx})">
-          Comenzar Entrenamiento Guiado
+        <button type="button" class="btn btn-primary stride-btn-dark" style="border-radius:9999px; padding:12px 18px;" onclick="startGuidedFromPlannedDay(${dayIdx})">
+          Comenzar Guiado
         </button>
-        <button type="button" data-garmin-write-btn="true" class="btn btn-ghost" style="width:100%; border-radius:9999px;${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendPlannedDayToGarmin(${dayIdx})">
-          ⌚ Enviar a Garmin Connect
+        <button type="button" data-garmin-write-btn="true" class="btn btn-ghost" style="border-radius:9999px; padding:11px 16px; border:1px solid var(--stride-hairline);${isGarminReadonlyActive() ? ' opacity:0.55; cursor:not-allowed;' : ''}" ${isGarminReadonlyActive() ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos"' : ''} onclick="sendPlannedDayToGarmin(${dayIdx})">
+          ⌚ Garmin
         </button>
       ` : ""}
-      <button type="button" class="btn btn-ghost" style="width:100%; border-radius:9999px;" onclick="closePlannedWorkoutModal()">Cerrar</button>
+      <button type="button" class="btn btn-ghost" style="border-radius:9999px; padding:11px 16px; border:1px solid var(--stride-hairline);" onclick="closePlannedWorkoutModal()">Cerrar</button>
     </div>
   `;
 
