@@ -8993,12 +8993,14 @@ function renderStrideMorningReadiness(data) {
     ticksG.innerHTML = ticksHtml;
   }
 
-  // 2. Score central + arco degradado naranja
-  const rawScore = r.score ?? r.readiness_score ?? w.body_battery_most_recent ?? w.sleep_score;
+  // 2. Score central + arco degradado naranja (Body Battery o Sleep Score real de Garmin)
+  const bbVal = w.body_battery_most_recent ?? w.body_battery_actual ?? w.body_battery_max;
+  const rawScore = r.score ?? r.readiness_score ?? bbVal ?? w.sleep_score;
   const scoreNum = rawScore != null && Number.isFinite(Number(rawScore)) ? Math.max(0, Math.min(100, Math.round(Number(rawScore)))) : null;
   const elScore = document.getElementById("stride-mr-score");
   const elArc = document.getElementById("stride-mr-arc");
   const elDelta = document.getElementById("stride-mr-delta");
+  const elExplain = document.getElementById("stride-mr-explain");
   const circ = 2 * Math.PI * 76; // 477.52
 
   if (elScore) elScore.textContent = scoreNum != null ? String(scoreNum) : "—";
@@ -9006,6 +9008,16 @@ function renderStrideMorningReadiness(data) {
     const pct = scoreNum != null ? scoreNum / 100 : 0;
     elArc.style.strokeDasharray = String(circ.toFixed(2));
     elArc.style.strokeDashoffset = String((circ * (1 - pct)).toFixed(2));
+  }
+  if (elExplain) {
+    if (scoreNum != null) {
+      const srcLabel = bbVal != null ? "Body Battery de Garmin" : "Puntuación de sueño de Garmin";
+      elExplain.textContent = `${srcLabel} (${scoreNum}/100) · Estado: ${r.estado || "Evaluado"}`;
+    } else if (Array.isArray(r.datos_faltantes) && r.datos_faltantes.length > 0) {
+      elExplain.textContent = `Sin Body Battery ni puntuación de sueño en Garmin hoy (${r.datos_faltantes.join(", ")}).`;
+    } else {
+      elExplain.textContent = "Pendiente de recibir Body Battery o puntuación de sueño desde Garmin Connect.";
+    }
   }
   if (elDelta) {
     const deltaVal = r.delta_vs_yesterday ?? r.score_delta ?? w.readiness_delta;
