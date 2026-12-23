@@ -5332,8 +5332,8 @@ function renderStrideProgressPanel() {
   prevStart.setDate(prevStart.getDate() - days);
 
   // Usar actividades reales ya cargadas en memoria (sin guardar nada nuevo)
-  const rawActs = Array.isArray(_activitiesFeedCache) && _activitiesFeedCache.length > 0
-    ? _activitiesFeedCache
+  const rawActs = (typeof _feedActivitiesCache !== "undefined" && Array.isArray(_feedActivitiesCache) && _feedActivitiesCache.length > 0)
+    ? _feedActivitiesCache
     : (Array.isArray(window._latestActivities) ? window._latestActivities : []);
   const parseDate = (a) => {
     const s = String(a.start_date || a.fecha || "").slice(0, 10);
