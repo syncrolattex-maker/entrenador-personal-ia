@@ -4896,37 +4896,51 @@ async function submitGarminMfa() {
 
 async function syncGarminNow() {
   try {
-    showSuccessBanner("🔄 Sincronizando actividades y telemetría de Garmin...");
-    const res = await aaronfitAuthFetch("/api/garmin/sync");
+    showSuccessBanner("🔄 Sincronizando actividades, puente (Intervals.icu) y telemetría...");
+    const res = await aaronfitAuthFetch("/api/garmin/sync?force=true");
     if (!res.ok) {
-      showSuccessBanner("⚠️ No se pudo sincronizar con Garmin.");
+      let errMsg = "No se pudo sincronizar.";
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.detail) errMsg = String(errBody.detail);
+      } catch (_) {}
+      showSuccessBanner(`⚠️ ${errMsg}`);
       return;
     }
     const data = await res.json();
     const syncStatus = String(data.sync_status || data.status || "ok");
-    const newActs = Number(data.inserted_garmin || 0);
+    const newActs = Number(data.inserted_garmin || 0) + Number(data.inserted_providers || 0);
     const existingActs = Number(data.already_existing_garmin || 0);
     if (syncStatus === "throttled") {
       showSuccessBanner(`ℹ️ ${data.message || "Protección de cuota Garmin activa."}`);
       if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       return;
     }
-    if (["auth_error", "network_error", "parse_error"].includes(syncStatus)) {
+    if (["auth_error", "network_error", "parse_error"].includes(syncStatus) && newActs === 0) {
       showSuccessBanner(`⚠️ ${data.message || "Error al sincronizar con Garmin Connect (" + syncStatus + ")."}`);
       if (typeof loadMultiDeviceProviders === "function") await loadMultiDeviceProviders();
       return;
     }
     if (syncStatus === "partial") {
-      showSuccessBanner(`⚠️ ${data.message || "Sincronización Garmin parcial: revisa el historial."}`);
-    } else if (syncStatus === "empty_from_garmin") {
+      showSuccessBanner(`⚠️ ${data.message || "Sincronización parcial: revisa el historial."}`);
+    } else if (syncStatus === "empty_from_garmin" && newActs === 0) {
       showSuccessBanner(`ℹ️ ${data.message || "Garmin Connect devolvió 0 actividades en la consulta."}`);
+    } else if (newActs > 0) {
+      showSuccessBanner(`✅ Sincronizado: ${newActs} actividades nuevas · Parámetros y plan actualizados.`);
     } else {
-      showSuccessBanner(`✅ Garmin: ${newActs} actividades nuevas · ${existingActs} ya existentes (telemetría actualizada).`);
+      showSuccessBanner(`✅ Al día (${existingActs} actividades ya existentes · telemetría actualizada).`);
     }
     _summitLoadedOnce = false;
+    if (typeof _wellnessCache !== "undefined") {
+      _wellnessCache.today = null;
+      _wellnessCache.history = {};
+    }
     await Promise.all([
       loadDashboardSummary(true),
       loadActivitiesFeed(),
+      typeof loadWeeklyPlanAndRaceGoal === "function" ? loadWeeklyPlanAndRaceGoal() : Promise.resolve(),
+      typeof loadWellnessToday === "function" ? loadWellnessToday(true) : Promise.resolve(),
+      typeof loadSummitAnalytics === "function" ? loadSummitAnalytics() : Promise.resolve(),
       initApp(),
       typeof loadMultiDeviceProviders === "function" ? loadMultiDeviceProviders() : Promise.resolve(),
     ]);
@@ -4934,7 +4948,7 @@ async function syncGarminNow() {
       await loadWellnessHistory(state.wellnessHistoryDays, true);
     }
   } catch (e) {
-    showSuccessBanner("⚠️ Error de conexión al sincronizar Garmin.");
+    showSuccessBanner("⚠️ Error de conexión al sincronizar.");
   }
 }
 

@@ -2119,32 +2119,100 @@ async def garmin_sync(
     from concurrent.futures import ThreadPoolExecutor
     from datetime import date
 
+    def _sync_bridge_providers(uid: str, is_backfill: bool = False) -> Dict[str, Any]:
+        import device_providers
+        conns = database.get_device_connections(user_id=uid) or []
+        bridge_res: Dict[str, Any] = {}
+        total_ins = 0
+        synced_provs = set()
+        for c in conns:
+            prov = str(c.get("provider") or "").strip().lower()
+            st = str(c.get("status") or "").strip().lower()
+            if not prov or prov == "garmin" or st not in ("connected", "syncing", "ok"):
+                continue
+            synced_provs.add(prov)
+            try:
+                r_prov = device_providers.sync_provider_activities(uid, prov, limit=50 if is_backfill else 30)
+                ins = int(r_prov.get("inserted") or 0)
+                total_ins += ins
+                bridge_res[prov] = {"status": "ok", "inserted": ins, "fetched": int(r_prov.get("fetched") or 0)}
+            except Exception as p_err:
+                safe_p = device_providers._sanitize_provider_error(str(p_err)) or "error"
+                bridge_res[prov] = {"status": "error", "error": safe_p}
+        return {"inserted": total_ins, "providers": bridge_res, "synced_providers": synced_provs}
+
+    def _refresh_plan_after_sync(uid: str):
+        if uid != "aaron":
+            return
+        try:
+            st_data = _load_plan_state()
+            hist_60 = _load_activities_history_window(days=60)
+            _get_or_create_locked_weekly_plan(hist_60, st_data.get("carrera_objetivo"), force_rebuild=True, sync_garmin=False)
+        except Exception as plan_err:
+            print(f"[Sync] Plan rebuild note: {plan_err}")
+
     with garmin_client.garmin_user_context(owner):
-        if not garmin_client.is_garmin_connected(user_id=owner):
-            raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+        garmin_connected = garmin_client.is_garmin_connected(user_id=owner)
+        if not garmin_connected:
+            bridge = _sync_bridge_providers(owner, backfill)
+            if not bridge["providers"]:
+                raise HTTPException(status_code=401, detail="Garmin Connect no está vinculado todavía.")
+            if bridge["inserted"] > 0:
+                invalidate_dashboard_cache()
+                ai_coach.invalidate_ai_cache()
+                _refresh_plan_after_sync(owner)
+                background_tasks.add_task(_trigger_autonomous_coach_safe, "bridge_sync", owner, use_gemini=True)
+            return {
+                "status": "ok",
+                "sync_status": "ok",
+                "message": f"Sincronizado vía puente ({bridge['inserted']} actividades nuevas).",
+                "activities_count": bridge["inserted"],
+                "inserted_garmin": 0,
+                "inserted_providers": bridge["inserted"],
+                "provider_sync": bridge["providers"],
+                "already_existing_garmin": 0,
+                "inserted_strava": int((bridge["providers"].get("strava") or {}).get("inserted") or 0),
+                "backfill": backfill,
+                "wellness": {},
+                "wellness_sync": None,
+                "profile": {},
+            }
 
         budget = garmin_client.check_garmin_sync_budget(user_id=owner, manual=True, force=force)
         if not budget.get("allowed"):
+            bridge = _sync_bridge_providers(owner, backfill)
+            if bridge["inserted"] > 0:
+                invalidate_dashboard_cache()
+                ai_coach.invalidate_ai_cache()
+                _refresh_plan_after_sync(owner)
+                background_tasks.add_task(_trigger_autonomous_coach_safe, "bridge_sync", owner, use_gemini=True)
             cached_prof = garmin_client.get_garmin_athlete_profile(use_cache=True, user_id=owner, db_only=True)
             cached_well = (database.get_daily_wellness(date.today().isoformat()) or {}) if owner == "aaron" else {}
             mins = max(1, (int(budget.get("retry_after_sec") or 60) + 59) // 60)
             reason = budget.get("reason")
             msg = (
-                f"Garmin limitó temporalmente las peticiones OAuth (429). Enfriamiento protector activo ({mins} min restantes)."
-                if reason == "rate_limit_429"
-                else f"Protección de cuota Garmin activa: próxima sincronización disponible en {mins} min."
+                f"Garmin en pausa ({mins} min); puente sincronizado ({bridge['inserted']} nuevas)."
+                if bridge["providers"]
+                else (
+                    f"Garmin limitó temporalmente las peticiones OAuth (429). Enfriamiento protector activo ({mins} min restantes)."
+                    if reason == "rate_limit_429"
+                    else f"Protección de cuota Garmin activa: próxima sincronización disponible en {mins} min."
+                )
             )
+            st_out = "ok" if bridge["inserted"] > 0 else "throttled"
             return {
-                "status": "throttled",
-                "sync_status": "throttled",
-                "throttled": True,
+                "status": st_out,
+                "sync_status": st_out,
+                "throttled": st_out == "throttled",
                 "reason": reason,
                 "retry_after_sec": int(budget.get("retry_after_sec") or 0),
                 "message": msg,
-                "activities_count": 0,
+                "activities_count": bridge["inserted"],
                 "inserted_garmin": 0,
+                "inserted_providers": bridge["inserted"],
+                "provider_sync": bridge["providers"],
                 "already_existing_garmin": 0,
-                "inserted_strava": 0,
+                "inserted_strava": int((bridge["providers"].get("strava") or {}).get("inserted") or 0),
                 "backfill": backfill,
                 "wellness": cached_well,
                 "wellness_sync": None,
@@ -2192,8 +2260,10 @@ async def garmin_sync(
                             det.get("elevation_gain", 0),
                         )
 
-        inserted_strava = 0
-        if owner == "aaron" and strava_client.is_strava_configured():
+        bridge = _sync_bridge_providers(owner, backfill)
+        inserted_providers = int(bridge["inserted"] or 0)
+        inserted_strava = int((bridge["providers"].get("strava") or {}).get("inserted") or 0)
+        if owner == "aaron" and "strava" not in bridge["synced_providers"] and strava_client.is_strava_configured():
             strava_acts = strava_client.get_strava_activities(per_page=30, page=1)
             if strava_acts:
                 inserted_strava = database.upsert_activities(strava_acts, user_id=owner)
@@ -2220,19 +2290,22 @@ async def garmin_sync(
     ai_coach.invalidate_ai_cache()
 
     has_new_wellness = bool(isinstance(wellness_sync, dict) and (wellness_sync.get("days_synced") or 0) > 0)
-    if (inserted_garmin or 0) > 0 or (inserted_strava or 0) > 0 or has_new_wellness:
+    total_inserted = (inserted_garmin or 0) + (inserted_providers or 0) + (inserted_strava or 0)
+    if total_inserted > 0:
+        _refresh_plan_after_sync(owner)
+    if total_inserted > 0 or has_new_wellness:
         background_tasks.add_task(_trigger_autonomous_coach_safe, "garmin_sync", owner, use_gemini=True)
 
     already_existing_garmin = max(0, len(activities) - inserted_garmin)
 
     diag_status = str(sync_diag.get("sync_status") or "ok")
-    if diag_status in ("auth_error", "network_error", "parse_error"):
+    if diag_status in ("auth_error", "network_error", "parse_error") and inserted_providers == 0:
         final_status = diag_status
     elif diag_status == "partial":
         final_status = "partial"
-    elif diag_status == "empty_from_garmin" and inserted_strava == 0:
+    elif diag_status == "empty_from_garmin" and inserted_strava == 0 and inserted_providers == 0:
         final_status = "empty_from_garmin"
-    elif inserted_garmin == 0 and inserted_strava == 0 and already_existing_garmin > 0:
+    elif total_inserted == 0 and already_existing_garmin > 0:
         final_status = "no_new_activities"
     else:
         final_status = "ok"
@@ -2253,6 +2326,8 @@ async def garmin_sync(
         "message": msg_map.get(final_status, ""),
         "activities_count": len(activities),
         "inserted_garmin": inserted_garmin,
+        "inserted_providers": inserted_providers,
+        "provider_sync": bridge["providers"],
         "already_existing_garmin": already_existing_garmin,
         "inserted_strava": inserted_strava,
         "backfill": backfill,
