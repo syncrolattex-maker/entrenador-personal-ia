@@ -7037,6 +7037,44 @@ def _build_daily_wellness_context(
         checkin=checkin,
         planned_day=planned_session,
     )
+    # Optional delta vs yesterday when both days have numeric score
+    try:
+        yday_str = (ref_dt - timedelta(days=1)).isoformat()
+        yday_row = next((r for r in (history_rows or []) if str(r.get("date", ""))[:10] == yday_str), None)
+        if yday_row and readiness.get("score") is not None:
+            yday_r = wellness_engine.evaluate_daily_readiness(
+                today_wellness=yday_row,
+                trends=baselines,
+                training_load_latest=training_ctx,
+            )
+            if yday_r.get("score") is not None:
+                readiness["delta_vs_yesterday"] = int(readiness["score"]) - int(yday_r["score"])
+    except Exception:
+        pass
+
+    # Fallback to most recent day with real metrics when today has none yet
+    fallback_wellness: Optional[Dict[str, Any]] = None
+    fallback_readiness: Optional[Dict[str, Any]] = None
+    today_has_metrics = any(
+        row.get(k) is not None
+        for k in ("sleep_total_sec", "sleep_score", "hrv_last_night", "resting_hr", "body_battery_max", "body_battery_most_recent", "steps")
+    )
+    if not today_has_metrics and history_rows:
+        for h_row in reversed(history_rows):
+            if str(h_row.get("date", ""))[:10] == date_str:
+                continue
+            if any(
+                h_row.get(k) is not None
+                for k in ("sleep_total_sec", "sleep_score", "hrv_last_night", "resting_hr", "body_battery_max", "body_battery_most_recent")
+            ):
+                fallback_wellness = h_row
+                fallback_readiness = wellness_engine.evaluate_daily_readiness(
+                    today_wellness=h_row,
+                    trends=baselines,
+                    training_load_latest=training_ctx,
+                )
+                break
+
     snapshot = wellness_engine.build_ai_wellness_snapshot(
         today_wellness=row,
         trends=baselines,
@@ -7051,6 +7089,8 @@ def _build_daily_wellness_context(
         "checkin": checkin,
         "baselines": baselines,
         "readiness": readiness,
+        "fallback_wellness": fallback_wellness,
+        "fallback_readiness": fallback_readiness,
         "snapshot": snapshot,
     }
     if include_ai:

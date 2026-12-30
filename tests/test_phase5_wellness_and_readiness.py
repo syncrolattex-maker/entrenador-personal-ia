@@ -446,7 +446,9 @@ class TestPhase5WellnessAndReadiness(unittest.TestCase):
         self.assertIsNotNone(body_ready["ai_interpretation"])
 
         # 6) POST /api/wellness/sync
-        with patch("garmin_client.is_garmin_connected", return_value=False):
+        with patch("garmin_client.is_garmin_connected", return_value=False), patch(
+            "wellness_engine._fetch_intervals_wellness_map", return_value=({}, False)
+        ):
             r_sync = self.client.post("/api/wellness/sync", json={"days": 7, "end_date": target_date})
         self.assertEqual(r_sync.status_code, 200)
         self.assertEqual(r_sync.json()["sync"]["status"], "not_connected")
@@ -543,6 +545,45 @@ class TestPhase5WellnessAndReadiness(unittest.TestCase):
         readiness = wellness_engine.evaluate_daily_readiness(today_autonomic_only, trends)
         self.assertEqual(readiness["estado"], wellness_engine.READINESS_NORMAL)
         self.assertIn("reglas_y_umbrales", readiness)
+
+    # 12. Intervals.icu wellness fallback, numeric readiness score without Body Battery & fallback_wellness
+    def test_12_intervals_wellness_fallback_and_readiness_score(self):
+        target_date = "2026-07-24"
+        prev_date = "2026-07-23"
+        iv_norm_prev = wellness_engine.normalize_intervals_wellness_row(
+            {
+                "id": prev_date,
+                "sleepSecs": 27000,
+                "hrv": 58.0,
+                "restingHR": 51,
+                "steps": 8400,
+            },
+            target_date=prev_date,
+        )
+        self.assertEqual(iv_norm_prev["sleep_total_sec"], 27000)
+        self.assertEqual(iv_norm_prev["hrv_last_night"], 58.0)
+        self.assertEqual(iv_norm_prev["resting_hr"], 51)
+        self.assertEqual(iv_norm_prev["sources"]["sleep"], "intervals_icu")
+
+        with patch("garmin_client.is_garmin_connected", return_value=False), patch(
+            "wellness_engine._fetch_intervals_wellness_map",
+            return_value=({prev_date: iv_norm_prev}, True),
+        ):
+            r_sync = self.client.post("/api/wellness/sync", json={"days": 2, "end_date": target_date})
+        self.assertEqual(r_sync.status_code, 200)
+        sync_body = r_sync.json()["sync"]
+        self.assertEqual(sync_body["status"], "ok")
+        self.assertEqual(sync_body["source"], "intervals_icu")
+        self.assertEqual(sync_body["days_with_data"], 1)
+
+        # Today (target_date) has no metrics yet, so /api/wellness/today exposes fallback_wellness (prev_date)
+        r_today = self.client.get(f"/api/wellness/today?date={target_date}")
+        self.assertEqual(r_today.status_code, 200)
+        today_body = r_today.json()
+        self.assertIsNotNone(today_body["fallback_wellness"])
+        self.assertEqual(today_body["fallback_wellness"]["date"], prev_date)
+        self.assertIsNotNone(today_body["fallback_readiness"])
+        self.assertIsInstance(today_body["fallback_readiness"]["score"], int)
 
 
 if __name__ == "__main__":

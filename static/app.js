@@ -586,19 +586,14 @@ async function loadDashboardSummary(force = false) {
     if (data.weekly_plan) {
       renderWeeklyPlan(data.weekly_plan);
     }
+    if (data.updated_at) {
+      window._dashboardUpdatedAt = data.updated_at;
+    }
     if (data.wellness_today) {
       _wellnessCache.today = data.wellness_today;
       _wellnessCache.todayFetchedAt = Date.now();
       state.wellnessToday = data.wellness_today;
       renderWellnessTodayDashboard(data.wellness_today);
-    }
-    if (data.updated_at) {
-      const pill = document.getElementById("wellness-dash-status-pill");
-      if (pill) {
-        const dt = new Date(data.updated_at);
-        const hhmm = isNaN(dt.getTime()) ? "" : dt.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
-        pill.textContent = hhmm ? `GARMIN REAL · ${hhmm}` : "GARMIN REAL";
-      }
     }
     if (data.training_load) {
       renderHomeTrainingLoad(data.training_load, data.training_load.aerobic_efficiency);
@@ -9092,9 +9087,38 @@ function renderStrideMorningReadiness(data) {
     ticksG.innerHTML = ticksHtml;
   }
 
-  // 2. Score central + arco degradado naranja (Body Battery o Sleep Score real de Garmin)
-  const bbVal = w.body_battery_most_recent ?? w.body_battery_actual ?? w.body_battery_max;
-  const rawScore = r.score ?? r.readiness_score ?? bbVal ?? w.sleep_score;
+  // 2. Score central + arco degradado naranja (Body Battery, Sleep Score o Readiness AaronFit)
+  const todayHasMetrics = (
+    w.sleep_total_sec != null ||
+    w.sleep_score != null ||
+    w.hrv_last_night != null ||
+    w.resting_hr != null ||
+    w.body_battery_most_recent != null ||
+    w.body_battery_max != null
+  );
+  const isFallback = !todayHasMetrics && !!data.fallback_wellness;
+  const dw = isFallback ? (data.fallback_wellness || {}) : w;
+  const dr = isFallback ? (data.fallback_readiness || r) : r;
+
+  const pill = document.getElementById("wellness-dash-status-pill");
+  if (pill) {
+    const dt = window._dashboardUpdatedAt ? new Date(window._dashboardUpdatedAt) : new Date();
+    const hhmm = isNaN(dt.getTime()) ? "" : dt.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+    const srcObj = dw.sources || {};
+    const srcStr = `${srcObj.sleep || ""} ${srcObj.recovery || ""} ${srcObj.mobility || ""}`.toLowerCase();
+    if (isFallback) {
+      pill.textContent = `ÚLTIMO REGISTRO · ${String(dw.date || "").slice(5) || "RECIENTE"}`;
+    } else if (!todayHasMetrics) {
+      pill.textContent = hhmm ? `SIN DATOS HOY · ${hhmm}` : "SIN DATOS HOY";
+    } else if (srcStr.includes("intervals") && !srcStr.includes("garmin") && !srcStr.includes("personal_api")) {
+      pill.textContent = hhmm ? `INTERVALS.ICU · ${hhmm}` : "INTERVALS.ICU";
+    } else {
+      pill.textContent = hhmm ? `GARMIN REAL · ${hhmm}` : "GARMIN REAL";
+    }
+  }
+
+  const bbVal = dw.body_battery_most_recent ?? dw.body_battery_actual ?? dw.body_battery_max;
+  const rawScore = dr.score ?? dr.readiness_score ?? bbVal ?? dw.sleep_score;
   const scoreNum = rawScore != null && Number.isFinite(Number(rawScore)) ? Math.max(0, Math.min(100, Math.round(Number(rawScore)))) : null;
   const elScore = document.getElementById("stride-mr-score");
   const elArc = document.getElementById("stride-mr-arc");
@@ -9108,18 +9132,8 @@ function renderStrideMorningReadiness(data) {
     elArc.style.strokeDasharray = String(circ.toFixed(2));
     elArc.style.strokeDashoffset = String((circ * (1 - pct)).toFixed(2));
   }
-  if (elExplain) {
-    if (scoreNum != null) {
-      const srcLabel = bbVal != null ? "Body Battery de Garmin" : "Puntuación de sueño de Garmin";
-      elExplain.textContent = `${srcLabel} (${scoreNum}/100) · Estado: ${r.estado || "Evaluado"}`;
-    } else if (Array.isArray(r.datos_faltantes) && r.datos_faltantes.length > 0) {
-      elExplain.textContent = `Sin Body Battery ni puntuación de sueño en Garmin hoy (${r.datos_faltantes.join(", ")}).`;
-    } else {
-      elExplain.textContent = "Pendiente de recibir Body Battery o puntuación de sueño desde Garmin Connect.";
-    }
-  }
   if (elDelta) {
-    const deltaVal = r.delta_vs_yesterday ?? r.score_delta ?? w.readiness_delta;
+    const deltaVal = !isFallback ? (dr.delta_vs_yesterday ?? dr.score_delta ?? dw.readiness_delta) : null;
     if (deltaVal != null && Number.isFinite(Number(deltaVal))) {
       const d = Math.round(Number(deltaVal));
       elDelta.textContent = `${d >= 0 ? "+" : ""}${d} vs ayer`;
@@ -9137,12 +9151,12 @@ function renderStrideMorningReadiness(data) {
   // Sueño
   const rowSleep = document.getElementById("stride-mr-row-sleep");
   if (rowSleep) {
-    if (w.sleep_total_sec != null && Number(w.sleep_total_sec) > 0) {
-      const hrs = Number(w.sleep_total_sec) / 3600;
+    if (dw.sleep_total_sec != null && Number(dw.sleep_total_sec) > 0) {
+      const hrs = Number(dw.sleep_total_sec) / 3600;
       const stEl = document.getElementById("stride-mr-sleep-state");
       const valEl = document.getElementById("stride-mr-sleep-val");
       const spEl = document.getElementById("stride-mr-sleep-spark");
-      if (stEl) stEl.textContent = (w.sleep_score >= 80 || hrs >= 7.2) ? "Óptimo" : (hrs >= 6.2 ? "Aceptable" : "Corto");
+      if (stEl) stEl.textContent = (dw.sleep_score >= 80 || hrs >= 7.2) ? "Óptimo" : (hrs >= 6.2 ? "Aceptable" : "Corto");
       if (valEl) valEl.innerHTML = `${hrs.toFixed(1).replace(".", ",")} <span class="stride-unit">h</span>`;
       if (spEl) {
         const sSeries = hist.map(d => d.sleep_total_sec ? Number(d.sleep_total_sec) / 3600 : null).filter(v => v != null).slice(-6);
@@ -9160,12 +9174,12 @@ function renderStrideMorningReadiness(data) {
   // HRV
   const rowHrv = document.getElementById("stride-mr-row-hrv");
   if (rowHrv) {
-    if (w.hrv_last_night != null && Number(w.hrv_last_night) > 0) {
-      const hrv = Math.round(Number(w.hrv_last_night));
+    if (dw.hrv_last_night != null && Number(dw.hrv_last_night) > 0) {
+      const hrv = Math.round(Number(dw.hrv_last_night));
       const stEl = document.getElementById("stride-mr-hrv-state");
       const valEl = document.getElementById("stride-mr-hrv-val");
       const spEl = document.getElementById("stride-mr-hrv-spark");
-      if (stEl) stEl.textContent = w.hrv_status_garmin || "Equilibrada";
+      if (stEl) stEl.textContent = dw.hrv_status_garmin || dw.hrv_status || "Equilibrada";
       if (valEl) valEl.innerHTML = `${hrv} <span class="stride-unit">ms</span>`;
       if (spEl) {
         const hSeries = hist.map(d => d.hrv_last_night != null ? Number(d.hrv_last_night) : null).filter(v => v != null).slice(-6);
@@ -9183,8 +9197,8 @@ function renderStrideMorningReadiness(data) {
   // FC reposo
   const rowRhr = document.getElementById("stride-mr-row-rhr");
   if (rowRhr) {
-    if (w.resting_hr != null && Number(w.resting_hr) > 0) {
-      const rhr = Math.round(Number(w.resting_hr));
+    if (dw.resting_hr != null && Number(dw.resting_hr) > 0) {
+      const rhr = Math.round(Number(dw.resting_hr));
       const stEl = document.getElementById("stride-mr-rhr-state");
       const valEl = document.getElementById("stride-mr-rhr-val");
       const spEl = document.getElementById("stride-mr-rhr-spark");
@@ -9206,11 +9220,24 @@ function renderStrideMorningReadiness(data) {
 
   if (rowsCard) rowsCard.style.display = visibleRows > 0 ? "block" : "none";
 
+  if (elExplain) {
+    if (isFallback) {
+      elExplain.textContent = `Sin datos de hoy todavía · Mostrando último registro (${dw.date || "reciente"}): ${dr.estado || "Evaluado"}${scoreNum != null ? ` (${scoreNum}/100)` : ""}.`;
+    } else if (scoreNum != null) {
+      const srcLabel = bbVal != null ? "Body Battery de Garmin" : (dw.sleep_score != null ? "Puntuación de sueño" : "Preparación AaronFit");
+      elExplain.textContent = `${srcLabel} (${scoreNum}/100) · Estado: ${dr.estado || "Evaluado"}`;
+    } else if (visibleRows > 0) {
+      elExplain.textContent = `${dr.estado || "Evaluado"} · Métricas fisiológicas cargadas.`;
+    } else {
+      elExplain.textContent = "Todavía no hay métricas de hoy. Sincroniza tu reloj en Garmin Connect o registra un check-in rápido (1–5).";
+    }
+  }
+
   // 4. Tarjeta oscura inferior con el mensaje del backend
   const darkEyebrow = document.getElementById("stride-mr-dark-eyebrow");
   const darkMsg = document.getElementById("stride-mr-dark-msg");
-  if (darkEyebrow) darkEyebrow.textContent = r.estado ? `ESTADO · ${String(r.estado).toUpperCase()}` : "ESTADO DIARIO";
-  if (darkMsg) darkMsg.textContent = r.recomendacion || "Sincroniza tu reloj Garmin tras levantarte para ver tu recomendación.";
+  if (darkEyebrow) darkEyebrow.textContent = dr.estado ? `ESTADO · ${String(dr.estado).toUpperCase()}` : "ESTADO DIARIO";
+  if (darkMsg) darkMsg.textContent = dr.recomendacion || "Sincroniza tu reloj Garmin tras levantarte para ver tu recomendación.";
 }
 
 /**
@@ -9363,19 +9390,22 @@ async function syncWellnessData(event) {
     const res = await aaronfitAuthFetch("/api/wellness/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ days: 14, force: true })
+      body: JSON.stringify({ days: 5, force: true })
     });
     if (!res.ok) throw new Error("Error en sincronización de bienestar");
     const data = await res.json();
     const syn = data.sync || {};
     if (syn.status === "not_connected") {
-      showSuccessBanner("⚠️ Garmin Connect no está conectado. Conecta tu cuenta en Perfil para sincronizar telemetría.");
+      showSuccessBanner("⚠️ Ni Garmin ni Intervals.icu están conectados. Conecta una plataforma en Perfil para sincronizar telemetría.");
       const dashDisBanner = document.getElementById("wellness-dash-disconnected-banner");
       if (dashDisBanner) dashDisBanner.style.display = "flex";
+    } else if ((syn.days_with_data ?? 0) > 0) {
+      const srcLabel = syn.source === "intervals_icu" ? "Intervals.icu" : (syn.source === "garmin+intervals_icu" ? "Garmin + Intervals.icu" : "Garmin");
+      showSuccessBanner(`✅ Bienestar sincronizado: ${syn.days_with_data} días con datos (${srcLabel}).`);
     } else {
-      const count = syn.days_synced ?? syn.synced_days ?? 0;
-      showSuccessBanner(`✅ Bienestar sincronizado: ${count} días actualizados de Garmin.`);
+      showSuccessBanner("ℹ️ Sin métricas de bienestar nuevas hoy en Garmin ni Intervals.icu. Asegúrate de sincronizar tu reloj.");
     }
+    window._dashboardUpdatedAt = new Date().toISOString();
     _wellnessCache.today = null;
     _wellnessCache.history = {};
     await loadWellnessToday(true);
@@ -9384,7 +9414,7 @@ async function syncWellnessData(event) {
     }
   } catch (err) {
     console.error("[Wellness] Sync error:", err);
-    showSuccessBanner("⚠️ No se pudo sincronizar el bienestar con Garmin.");
+    showSuccessBanner("⚠️ No se pudo sincronizar el bienestar. Revisa tu conexión en Perfil.");
   } finally {
     if (btn) btn.disabled = false;
     if (label) label.textContent = "Sincronizar";

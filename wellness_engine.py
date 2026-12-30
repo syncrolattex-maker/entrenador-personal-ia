@@ -603,6 +603,32 @@ def compute_wellness_baselines_and_trends(
 # 5 & 6 — DAILY READINESS ENGINE & TRAINING PLAN INTEGRATION
 # ==============================================================================
 
+def _compute_readiness_numeric_score(
+    estado: str,
+    bb_recent: Optional[int] = None,
+    bb_max: Optional[int] = None,
+    sleep_score: Optional[int] = None,
+    favorable_count: int = 0,
+    fatigue_count: int = 0,
+) -> Optional[int]:
+    """Computes a 0-100 readiness score prioritizing Garmin Body Battery or Sleep Score, then physiological signals."""
+    if bb_recent is not None:
+        return max(0, min(100, int(bb_recent)))
+    if bb_max is not None:
+        return max(0, min(100, int(bb_max)))
+    if sleep_score is not None:
+        return max(0, min(100, int(sleep_score)))
+    if estado == READINESS_FAVORABLE:
+        base = 82 + min(10, favorable_count * 3)
+    elif estado == READINESS_CAUTION:
+        base = 48 - min(18, fatigue_count * 5)
+    elif estado == READINESS_NORMAL:
+        base = 68 + min(8, favorable_count * 2) - min(8, fatigue_count * 3)
+    else:
+        return None
+    return max(25, min(95, int(base)))
+
+
 def evaluate_daily_readiness(
     today_wellness: Optional[Dict[str, Any]],
     trends: Dict[str, Any],
@@ -853,6 +879,14 @@ def evaluate_daily_readiness(
     return {
         "date": tw.get("date") or trends.get("reference_date") or date.today().isoformat(),
         "estado": estado,
+        "score": _compute_readiness_numeric_score(
+            estado=estado,
+            bb_recent=tw.get("body_battery_most_recent"),
+            bb_max=bb_max,
+            sleep_score=slp_scr,
+            favorable_count=len(favorable_signals),
+            fatigue_count=len(fatigue_signals),
+        ),
         "confianza": confianza,
         "motivos_principales": motivos,
         "metricas_justificativas": {
@@ -921,6 +955,154 @@ def build_ai_wellness_snapshot(
     }
 
 
+def normalize_intervals_wellness_row(
+    raw_row: Dict[str, Any],
+    target_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Normalizes an Intervals.icu /api/v1/athlete/0/wellness day object into a daily_wellness record.
+    Missing metrics remain None (never fabricated).
+    """
+    row = raw_row if isinstance(raw_row, dict) else {}
+    d_str = str(target_date or row.get("id") or row.get("date") or date.today().isoformat())[:10]
+    sleep_sec = _safe_int(row.get("sleepSecs"), min_val=1)
+    sleep_score = _safe_int(row.get("sleepScore"), min_val=1, max_val=100)
+    hrv_val = _safe_float(row.get("hrv") if row.get("hrv") is not None else row.get("hrvSDNN"), min_val=5.0, max_val=300.0, digits=1)
+    rhr = _safe_int(row.get("restingHR"), min_val=25, max_val=150)
+    steps = _safe_int(row.get("steps"), min_val=0)
+    spo2 = _safe_float(row.get("spo2"), min_val=70.0, max_val=100.0, digits=1)
+    bb_val = _safe_int(row.get("bodyBattery") if row.get("bodyBattery") is not None else row.get("readiness"), min_val=1, max_val=100)
+
+    has_sleep = sleep_sec is not None or sleep_score is not None
+    has_mobility = steps is not None
+    has_recovery = any(x is not None for x in (hrv_val, rhr, bb_val))
+    blocks_present = sum([1 if has_sleep else 0, 1 if has_mobility else 0, 1 if has_recovery else 0])
+    is_today = (d_str == date.today().isoformat())
+    if blocks_present == 3 and not is_today:
+        day_status = DAY_STATUS_COMPLETE
+    elif blocks_present >= 1:
+        day_status = DAY_STATUS_PARTIAL
+    elif is_today:
+        day_status = DAY_STATUS_PENDING
+    else:
+        day_status = DAY_STATUS_UNAVAILABLE
+
+    return {
+        "date": d_str,
+        "timezone": "Europe/Madrid",
+        "sleep_total_sec": sleep_sec,
+        "sleep_score": sleep_score,
+        "steps": steps,
+        "hrv_last_night": hrv_val,
+        "resting_hr": rhr,
+        "body_battery_most_recent": bb_val,
+        "body_battery_max": bb_val,
+        "spo2_avg": spo2,
+        "day_status": day_status,
+        "data_quality": {
+            "has_sleep": has_sleep,
+            "has_mobility": has_mobility,
+            "has_recovery": has_recovery,
+            "blocks_present": blocks_present,
+            "errors_count": 0,
+        },
+        "sources": {
+            "sleep": "intervals_icu" if has_sleep else None,
+            "mobility": "intervals_icu" if has_mobility else None,
+            "recovery": "intervals_icu" if has_recovery else None,
+            "endpoints_used": {"wellness": "intervals_icu:/api/v1/athlete/0/wellness"} if blocks_present > 0 else {},
+        },
+    }
+
+
+def _fetch_intervals_wellness_map(start_iso: str, end_iso: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    """
+    Fetches Intervals.icu wellness rows in one batch request for [start_iso, end_iso].
+    Returns (date_map, is_connected).
+    """
+    import os
+    import database
+    import device_providers
+
+    token: Optional[str] = None
+    try:
+        conn = database.get_device_connection_oauth("aaron", "intervals_icu")
+        if conn and conn.get("status") != "disconnected" and conn.get("access_token_enc"):
+            token = device_providers.decrypt_oauth_token(conn.get("access_token_enc"))
+    except Exception:
+        token = None
+
+    if not token:
+        env_key = (os.environ.get("INTERVALS_API_KEY") or "").strip()
+        if env_key and env_key != "YOUR_INTERVALS_API_KEY":
+            token = env_key
+
+    if not token:
+        return {}, False
+
+    try:
+        prov = device_providers.IntervalsIcuProvider()
+        rows = prov.fetch_wellness(token, oldest=start_iso, newest=end_iso)
+        out: Dict[str, Dict[str, Any]] = {}
+        for row in (rows or []):
+            if not isinstance(row, dict):
+                continue
+            d_key = str(row.get("id") or row.get("date") or "")[:10]
+            if d_key:
+                out[d_key] = normalize_intervals_wellness_row(row, target_date=d_key)
+        return out, True
+    except Exception as exc:
+        print(f"[Wellness Sync] Intervals.icu fallback note: {type(exc).__name__}")
+        return {}, True
+
+
+def _merge_wellness_records(primary: Dict[str, Any], fallback: Dict[str, Any]) -> Dict[str, Any]:
+    """Fills missing metrics in primary (Garmin) record using fallback (Intervals.icu) without overwriting real Garmin data."""
+    merged = dict(primary)
+    fill_fields = (
+        "sleep_total_sec",
+        "sleep_score",
+        "steps",
+        "hrv_last_night",
+        "resting_hr",
+        "body_battery_most_recent",
+        "body_battery_max",
+        "spo2_avg",
+    )
+    used_fallback = False
+    for k in fill_fields:
+        if merged.get(k) is None and fallback.get(k) is not None:
+            merged[k] = fallback[k]
+            used_fallback = True
+    if not used_fallback:
+        return merged
+
+    has_sleep = merged.get("sleep_total_sec") is not None or merged.get("sleep_score") is not None
+    has_mobility = merged.get("steps") is not None
+    has_recovery = any(merged.get(k) is not None for k in ("hrv_last_night", "resting_hr", "body_battery_max", "body_battery_charged", "stress_avg"))
+    blocks_present = sum([1 if has_sleep else 0, 1 if has_mobility else 0, 1 if has_recovery else 0])
+    is_today = (str(merged.get("date") or "")[:10] == date.today().isoformat())
+    if blocks_present == 3 and not is_today:
+        merged["day_status"] = DAY_STATUS_COMPLETE
+    elif blocks_present >= 1:
+        merged["day_status"] = DAY_STATUS_PARTIAL
+    dq = dict(merged.get("data_quality") or {})
+    dq.update({
+        "has_sleep": has_sleep,
+        "has_mobility": has_mobility,
+        "has_recovery": has_recovery,
+        "blocks_present": blocks_present,
+    })
+    merged["data_quality"] = dq
+    src = dict(merged.get("sources") or {})
+    fb_src = fallback.get("sources") or {}
+    for blk in ("sleep", "mobility", "recovery"):
+        if not src.get(blk) and fb_src.get(blk):
+            src[blk] = fb_src[blk]
+    merged["sources"] = src
+    return merged
+
+
 def sync_wellness_range(
     days: int = 14,
     force: bool = False,
@@ -931,7 +1113,8 @@ def sync_wellness_range(
     Section 4: Incremental wellness synchronization.
     - Always updates today (and yesterday if partial/pending).
     - Skips past dates already marked 'complete' in daily_wellness unless force=True.
-    - Supports up to 90 days backfill to establish 28d personal baselines.
+    - Caps forced Garmin deep-refresh to 5 most recent days to avoid serverless timeouts,
+      and supplements missing days/metrics via Intervals.icu in a single batch call.
     """
     import database
     import garmin_client
@@ -942,12 +1125,17 @@ def sync_wellness_range(
     start_iso = start_dt.isoformat()
     today_iso = today.isoformat()
 
-    if not garmin_client.is_garmin_connected():
+    garmin_ok = garmin_client.is_garmin_connected()
+    intervals_map, intervals_ok = _fetch_intervals_wellness_map(start_iso, today_iso)
+
+    if not garmin_ok and not intervals_ok:
         return {
             "status": "not_connected",
             "days_requested": safe_days,
             "days_synced": 0,
+            "days_with_data": 0,
             "days_skipped_complete": 0,
+            "source": "none",
             "date_from": start_iso,
             "date_to": today_iso,
         }
@@ -956,6 +1144,11 @@ def sync_wellness_range(
     records_to_save: List[Dict[str, Any]] = []
     skipped = 0
     api_calls = 0
+    garmin_days_with_data = 0
+    intervals_days_with_data = 0
+    garmin_errors: List[str] = []
+
+    garmin_force_cap = 5 if force else safe_days
 
     for offset in range(safe_days):
         target_dt = today - timedelta(days=offset)
@@ -964,19 +1157,59 @@ def sync_wellness_range(
         if offset > 0 and d_str in complete_dates:
             skipped += 1
             continue
-        if api_calls >= max_api_calls:
-            break
-        raw_bundle = garmin_client.fetch_garmin_daily_wellness_raw(d_str)
-        api_calls += 1
-        norm = normalize_garmin_daily_bundle(raw_bundle, target_date=d_str)
-        records_to_save.append(norm)
+
+        norm: Optional[Dict[str, Any]] = None
+        if garmin_ok and offset < garmin_force_cap and api_calls < max_api_calls:
+            raw_bundle = garmin_client.fetch_garmin_daily_wellness_raw(d_str)
+            api_calls += 1
+            if isinstance(raw_bundle, dict) and raw_bundle.get("errors"):
+                for err_tag in raw_bundle["errors"]:
+                    if err_tag not in garmin_errors and len(garmin_errors) < 6:
+                        garmin_errors.append(str(err_tag))
+            norm = normalize_garmin_daily_bundle(raw_bundle, target_date=d_str)
+            if ((norm.get("data_quality") or {}).get("blocks_present") or 0) > 0:
+                garmin_days_with_data += 1
+
+        iv_norm = intervals_map.get(d_str)
+        if norm is None:
+            if iv_norm is not None:
+                norm = iv_norm
+        elif iv_norm is not None:
+            before_blocks = (norm.get("data_quality") or {}).get("blocks_present") or 0
+            norm = _merge_wellness_records(norm, iv_norm)
+            after_blocks = (norm.get("data_quality") or {}).get("blocks_present") or 0
+            if after_blocks > before_blocks:
+                intervals_days_with_data += 1
+
+        if norm is not None:
+            if norm is iv_norm and ((iv_norm.get("data_quality") or {}).get("blocks_present") or 0) > 0:
+                intervals_days_with_data += 1
+            records_to_save.append(norm)
 
     saved_count = database.upsert_daily_wellness(records_to_save) if records_to_save else 0
+    days_with_data = sum(
+        1 for rec in records_to_save
+        if ((rec.get("data_quality") or {}).get("blocks_present") or 0) > 0
+    )
+    if garmin_days_with_data > 0 and intervals_days_with_data > 0:
+        src_label = "garmin+intervals_icu"
+    elif garmin_days_with_data > 0:
+        src_label = "garmin"
+    elif intervals_days_with_data > 0:
+        src_label = "intervals_icu"
+    else:
+        src_label = "none"
+
     return {
         "status": "ok",
         "days_requested": safe_days,
         "days_synced": saved_count,
+        "days_with_data": days_with_data,
+        "garmin_days_with_data": garmin_days_with_data,
+        "intervals_days_with_data": intervals_days_with_data,
         "days_skipped_complete": skipped,
+        "source": src_label,
+        "garmin_errors": garmin_errors,
         "date_from": start_iso,
         "date_to": today_iso,
     }
