@@ -2139,6 +2139,33 @@ async def garmin_sync(
             except Exception as p_err:
                 safe_p = device_providers._sanitize_provider_error(str(p_err)) or "error"
                 bridge_res[prov] = {"status": "error", "error": safe_p}
+        if uid == "aaron" and "intervals_icu" not in synced_provs:
+            env_iv = (os.environ.get("INTERVALS_API_KEY") or "").strip()
+            if env_iv and env_iv != "YOUR_INTERVALS_API_KEY":
+                synced_provs.add("intervals_icu")
+                try:
+                    iv_prov = device_providers.REGISTRY.get("intervals_icu") or device_providers.IntervalsIcuOAuthProvider()
+                    iv_acts = iv_prov.fetch_activities(env_iv, limit=50 if is_backfill else 30)
+                    unique_iv: List[Dict[str, Any]] = []
+                    for a in iv_acts:
+                        a["user_id"] = uid
+                        a.setdefault("fuente", "Intervals.icu")
+                        dup = database.find_duplicate_activity_for_user(
+                            uid,
+                            a.get("fecha") or "",
+                            float(a.get("distancia_km") or 0.0),
+                            float(a.get("duracion_min") or 0.0),
+                            a.get("tipo") or "",
+                            exclude_external_id=a.get("id"),
+                        )
+                        if not dup:
+                            unique_iv.append(a)
+                    ins = database.upsert_activities(unique_iv, user_id=uid) if unique_iv else 0
+                    total_ins += ins
+                    bridge_res["intervals_icu"] = {"status": "ok", "inserted": ins, "fetched": len(unique_iv), "source": "env"}
+                except Exception as p_err:
+                    safe_p = device_providers._sanitize_provider_error(str(p_err)) or "error"
+                    bridge_res["intervals_icu"] = {"status": "error", "error": safe_p}
         return {"inserted": total_ins, "providers": bridge_res, "synced_providers": synced_provs}
 
     def _refresh_plan_after_sync(uid: str):
@@ -2181,7 +2208,18 @@ async def garmin_sync(
         budget = garmin_client.check_garmin_sync_budget(user_id=owner, manual=True, force=force)
         if not budget.get("allowed"):
             bridge = _sync_bridge_providers(owner, backfill)
-            if bridge["inserted"] > 0:
+            bridge_ok = any(
+                isinstance(v, dict) and v.get("status") == "ok"
+                for v in (bridge.get("providers") or {}).values()
+            )
+            well_sync_bridge = None
+            if bridge_ok and owner == "aaron":
+                try:
+                    well_sync_bridge = wellness_engine.sync_wellness_range(days=3, force=False)
+                except Exception:
+                    pass
+            has_new_well = bool(isinstance(well_sync_bridge, dict) and (well_sync_bridge.get("days_with_data") or 0) > 0)
+            if bridge["inserted"] > 0 or has_new_well:
                 invalidate_dashboard_cache()
                 ai_coach.invalidate_ai_cache()
                 _refresh_plan_after_sync(owner)
@@ -2190,16 +2228,19 @@ async def garmin_sync(
             cached_well = (database.get_daily_wellness(date.today().isoformat()) or {}) if owner == "aaron" else {}
             mins = max(1, (int(budget.get("retry_after_sec") or 60) + 59) // 60)
             reason = budget.get("reason")
-            msg = (
-                f"Garmin en pausa ({mins} min); puente sincronizado ({bridge['inserted']} nuevas)."
-                if bridge["providers"]
-                else (
-                    f"Garmin limitó temporalmente las peticiones OAuth (429). Enfriamiento protector activo ({mins} min restantes)."
-                    if reason == "rate_limit_429"
-                    else f"Protección de cuota Garmin activa: próxima sincronización disponible en {mins} min."
+            if bridge_ok:
+                msg = (
+                    f"Sincronizado vía puente ({bridge['inserted']} nuevas); Garmin en enfriamiento ({mins} min)."
+                    if bridge["inserted"] > 0
+                    else f"Puente al día (0 nuevas); Garmin en enfriamiento ({mins} min)."
                 )
-            )
-            st_out = "ok" if bridge["inserted"] > 0 else "throttled"
+            elif bridge["providers"]:
+                msg = f"Garmin en pausa ({mins} min); puente sincronizado ({bridge['inserted']} nuevas)."
+            elif reason == "rate_limit_429":
+                msg = f"Garmin limitó temporalmente las peticiones OAuth (429). Enfriamiento protector activo ({mins} min restantes)."
+            else:
+                msg = f"Protección de cuota Garmin activa: próxima sincronización disponible en {mins} min."
+            st_out = "ok" if (bridge["inserted"] > 0 or bridge_ok) else "throttled"
             return {
                 "status": st_out,
                 "sync_status": st_out,
@@ -2215,7 +2256,7 @@ async def garmin_sync(
                 "inserted_strava": int((bridge["providers"].get("strava") or {}).get("inserted") or 0),
                 "backfill": backfill,
                 "wellness": cached_well,
-                "wellness_sync": None,
+                "wellness_sync": well_sync_bridge,
                 "profile": cached_prof,
             }
 

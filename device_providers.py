@@ -1037,10 +1037,15 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
                 else ("Fuerza" if ("weight" in raw_type or "strength" in raw_type) else "Carrera")
             )
             dist_km = round(float(a.get("distance") or 0) / 1000.0, 2)
+            has_gps_hint = bool(
+                a.get("start_latlng")
+                or a.get("has_gps")
+                or ("latlng" in (a.get("stream_types") or []))
+            )
             out.append({
                 "id": f"intervals_{a.get('id')}",
                 "_raw_intervals_id": str(a.get("id") or ""),
-                "_has_gps_candidate": bool(dist_km > 0.2 and tipo != "Fuerza" and not a.get("trainer")),
+                "_has_gps_candidate": bool(has_gps_hint and dist_km > 0.2 and tipo != "Fuerza" and not a.get("trainer")),
                 "fecha": a.get("start_date_local") or a.get("start_date") or "",
                 "tipo": tipo,
                 "nombre": a.get("name") or f"Intervals.icu {tipo}",

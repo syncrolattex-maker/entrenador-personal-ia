@@ -330,6 +330,7 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
                     "start_date_local": "2026-12-30T08:30:00",
                     "distance": 6200,
                     "moving_time": 1800,
+                    "start_latlng": [40.4168, -3.7038],
                 }])
             if url.endswith("/activities/i777888/map"):
                 return _mock_resp(ok=True, status_code=200, json_data={"latlngs": sample_coords})
@@ -364,6 +365,41 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
             r_det = client.get("/api/activities/intervals_i777888")
         self.assertEqual(r_det.status_code, 200)
         self.assertEqual(r_det.json()["polyline"], sample_coords)
+
+    def test_07_429_cooldown_uses_env_intervals_bridge_and_wellness(self):
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+
+        def _fake_get(url, headers=None, params=None, timeout=None, **kwargs):
+            if url.endswith("/activities"):
+                return _mock_resp(ok=True, status_code=200, json_data=[{
+                    "id": "i999111",
+                    "type": "Run",
+                    "name": "Puente Durante 429",
+                    "start_date_local": "2026-12-30T09:00:00",
+                    "distance": 5000,
+                    "moving_time": 1500,
+                }])
+            if url.endswith("/wellness"):
+                return _mock_resp(ok=True, status_code=200, json_data=[{
+                    "id": "2026-12-30",
+                    "sleepSecs": 26000,
+                    "hrv": 61,
+                    "restingHR": 50,
+                }])
+            return _mock_resp(ok=False, status_code=404, json_data={})
+
+        with patch.dict(os.environ, {"INTERVALS_API_KEY": "env_iv_key_999"}), \
+             patch("garmin_client.is_garmin_connected", return_value=True), \
+             patch("garmin_client.check_garmin_sync_budget", return_value={"allowed": False, "reason": "rate_limit_429", "retry_after_sec": 480}), \
+             patch("device_providers.requests.get", side_effect=_fake_get):
+            r_sync = client.get("/api/garmin/sync")
+        self.assertEqual(r_sync.status_code, 200)
+        body = r_sync.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertFalse(body["throttled"])
+        self.assertIn("intervals_icu", body["provider_sync"])
+        self.assertEqual(body["inserted_providers"], 1)
 
 
 if __name__ == "__main__":
