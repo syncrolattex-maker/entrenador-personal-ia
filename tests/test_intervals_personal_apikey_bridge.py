@@ -316,6 +316,55 @@ class TestIntervalsPersonalApiKeyBridge(unittest.TestCase):
         self.assertTrue(device_providers.has_intervals_write_bridge("aaron"))
         self.assertFalse(device_providers.has_intervals_write_bridge("otro_atleta"))
 
+    def test_06_intervals_activity_polyline_import_and_detail_backfill(self):
+        prov = device_providers.REGISTRY.get("intervals_icu")
+        tok = "apikey:poly_key_123"
+        sample_coords = [[40.4168, -3.7038], [40.4175, -3.7025], [40.4182, -3.7012]]
+
+        def _fake_get(url, headers=None, params=None, timeout=None, **kwargs):
+            if url.endswith("/activities"):
+                return _mock_resp(ok=True, status_code=200, json_data=[{
+                    "id": "i777888",
+                    "type": "Run",
+                    "name": "Rodaje Retiro",
+                    "start_date_local": "2026-12-30T08:30:00",
+                    "distance": 6200,
+                    "moving_time": 1800,
+                }])
+            if url.endswith("/activities/i777888/map"):
+                return _mock_resp(ok=True, status_code=200, json_data={"latlngs": sample_coords})
+            return _mock_resp(ok=False, status_code=404, json_data={})
+
+        with patch("device_providers.requests.get", side_effect=_fake_get):
+            acts = prov.fetch_activities(tok, since="2026-12-29")
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0]["polyline"], sample_coords)
+
+        # Existing activity saved without polyline should backfill on /api/activities/{external_id}
+        database.upsert_activities([{
+            "id": "intervals_i777888",
+            "fecha": "2026-12-30T08:30:00",
+            "tipo": "Carrera",
+            "nombre": "Rodaje Retiro",
+            "distancia_km": 6.2,
+            "duracion_min": 30.0,
+            "fuente": "Intervals.icu",
+        }], user_id="aaron")
+        database.upsert_device_connection_oauth(
+            "aaron",
+            "intervals_icu",
+            status="connected",
+            auth_type="api_key",
+            access_token_enc=device_providers.encrypt_oauth_token(tok),
+            external_user_id="i111",
+        )
+        main.app.dependency_overrides[auth.require_authenticated_athlete] = lambda: "aaron"
+        client = TestClient(main.app)
+        with patch("device_providers.requests.get", side_effect=_fake_get):
+            r_det = client.get("/api/activities/intervals_i777888")
+        self.assertEqual(r_det.status_code, 200)
+        self.assertEqual(r_det.json()["polyline"], sample_coords)
+
 
 if __name__ == "__main__":
     unittest.main()

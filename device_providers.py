@@ -1036,12 +1036,15 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
                 if ("ride" in raw_type or "cycl" in raw_type)
                 else ("Fuerza" if ("weight" in raw_type or "strength" in raw_type) else "Carrera")
             )
+            dist_km = round(float(a.get("distance") or 0) / 1000.0, 2)
             out.append({
                 "id": f"intervals_{a.get('id')}",
+                "_raw_intervals_id": str(a.get("id") or ""),
+                "_has_gps_candidate": bool(dist_km > 0.2 and tipo != "Fuerza" and not a.get("trainer")),
                 "fecha": a.get("start_date_local") or a.get("start_date") or "",
                 "tipo": tipo,
                 "nombre": a.get("name") or f"Intervals.icu {tipo}",
-                "distancia_km": round(float(a.get("distance") or 0) / 1000.0, 2),
+                "distancia_km": dist_km,
                 "duracion_min": round(float(a.get("moving_time") or a.get("elapsed_time") or 0) / 60.0, 1),
                 "elevacion_m": round(float(a.get("total_elevation_gain") or 0), 1),
                 "fc_media": int(a["average_hr"]) if a.get("average_hr") else None,
@@ -1051,7 +1054,91 @@ class IntervalsIcuOAuthProvider(_StandardOAuth2Provider):
                 "fuente": "Intervals.icu",
                 "source": "Intervals.icu",
             })
+
+        # Enrich up to 5 most recent GPS activities with route polylines in parallel
+        gps_targets = [item for item in out if item.get("_has_gps_candidate") and item.get("_raw_intervals_id")][:5]
+        if gps_targets:
+            from concurrent.futures import ThreadPoolExecutor
+            def _load_poly(item: Dict[str, Any]) -> None:
+                try:
+                    poly = self.fetch_activity_polyline(access_token, item["_raw_intervals_id"])
+                    if len(poly) >= 2:
+                        item["polyline"] = poly
+                except Exception:
+                    pass
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(_load_poly, gps_targets))
+
+        for item in out:
+            item.pop("_raw_intervals_id", None)
+            item.pop("_has_gps_candidate", None)
         return out
+
+    @staticmethod
+    def _clean_latlng_points(raw_pts: Any, max_points: int = 350) -> List[List[float]]:
+        if not isinstance(raw_pts, list):
+            return []
+        cleaned: List[List[float]] = []
+        for pt in raw_pts:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2 and pt[0] is not None and pt[1] is not None:
+                try:
+                    lat = float(pt[0])
+                    lon = float(pt[1])
+                    if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and (abs(lat) > 0.001 or abs(lon) > 0.001):
+                        cleaned.append([round(lat, 6), round(lon, 6)])
+                except (TypeError, ValueError):
+                    continue
+        if len(cleaned) > max_points:
+            step = max(1, len(cleaned) // max_points)
+            sampled = cleaned[::step]
+            if sampled[-1] != cleaned[-1]:
+                sampled.append(cleaned[-1])
+            return sampled
+        return cleaned
+
+    def fetch_activity_polyline(self, access_token: str, raw_activity_id: str) -> List[List[float]]:
+        aid = str(raw_activity_id or "").strip()
+        if not aid:
+            return []
+        headers = self._auth_headers(access_token)
+        # 1) Lightweight /map endpoint
+        try:
+            r_map = requests.get(
+                f"https://intervals.icu/api/v1/athlete/0/activities/{aid}/map",
+                headers=headers,
+                timeout=8,
+            )
+            if r_map.status_code == 200 and r_map.text:
+                m_json = r_map.json() or {}
+                pts = self._clean_latlng_points(m_json.get("latlngs") or m_json.get("latlng"))
+                if len(pts) >= 2:
+                    return pts
+        except Exception:
+            pass
+        # 2) Fallback /streams?types=latlng
+        try:
+            r_str = requests.get(
+                f"https://intervals.icu/api/v1/athlete/0/activities/{aid}/streams",
+                headers=headers,
+                params={"types": "latlng"},
+                timeout=8,
+            )
+            if r_str.status_code == 200 and r_str.text:
+                s_json = r_str.json()
+                raw_latlng = None
+                if isinstance(s_json, dict):
+                    raw_latlng = s_json.get("latlng") or s_json.get("latlngs")
+                elif isinstance(s_json, list):
+                    for stream_item in s_json:
+                        if isinstance(stream_item, dict) and stream_item.get("type") == "latlng":
+                            raw_latlng = stream_item.get("data")
+                            break
+                pts = self._clean_latlng_points(raw_latlng)
+                if len(pts) >= 2:
+                    return pts
+        except Exception:
+            pass
+        return []
 
     def fetch_wellness(self, access_token: str, oldest: Optional[str] = None, newest: Optional[str] = None) -> List[Dict[str, Any]]:
         params: Dict[str, Any] = {}

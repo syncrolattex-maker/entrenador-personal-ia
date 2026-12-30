@@ -1041,7 +1041,7 @@ def _fetch_intervals_wellness_map(start_iso: str, end_iso: str) -> Tuple[Dict[st
         return {}, False
 
     try:
-        prov = device_providers.IntervalsIcuProvider()
+        prov = device_providers.REGISTRY.get("intervals_icu") or device_providers.IntervalsIcuOAuthProvider()
         rows = prov.fetch_wellness(token, oldest=start_iso, newest=end_iso)
         out: Dict[str, Dict[str, Any]] = {}
         for row in (rows or []):

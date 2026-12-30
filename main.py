@@ -2235,7 +2235,7 @@ async def garmin_sync(
             streamed_ids = database.get_streamed_activity_ids()
             missing_eids = [
                 str(act.get("id"))
-                for act in activities[:2]
+                for act in activities[:5]
                 if act.get("id") and str(act.get("id")) not in streamed_ids
             ]
             if missing_eids:
@@ -2246,7 +2246,7 @@ async def garmin_sync(
                         print(f"[Garmin Sync] Parallel detail fetch failed for {eid}: {ex}")
                         return eid, {}
 
-                with ThreadPoolExecutor(max_workers=2) as pool:
+                with ThreadPoolExecutor(max_workers=3) as pool:
                     results = list(pool.map(_fetch_detail, missing_eids))
 
                 for eid, det in results:
@@ -5803,7 +5803,36 @@ async def api_activity_detail(external_id: str):
         or ("cadence" not in cs)
         or ("temp_c" not in cs)
     )
-    if needs_stream_refresh and garmin_client.is_garmin_connected():
+    if not detail.get("polyline") and str(external_id).startswith("intervals_"):
+        try:
+            import device_providers
+            raw_iv_id = str(external_id)[len("intervals_"):]
+            iv_token = None
+            iv_conn = database.get_device_connection_oauth("aaron", "intervals_icu")
+            if iv_conn and iv_conn.get("status") != "disconnected" and iv_conn.get("access_token_enc"):
+                iv_token = device_providers.decrypt_oauth_token(iv_conn.get("access_token_enc"))
+            if not iv_token:
+                env_iv = (os.environ.get("INTERVALS_API_KEY") or "").strip()
+                if env_iv and env_iv != "YOUR_INTERVALS_API_KEY":
+                    iv_token = env_iv
+            if iv_token and raw_iv_id:
+                iv_prov = device_providers.REGISTRY.get("intervals_icu") or device_providers.IntervalsIcuOAuthProvider()
+                iv_poly = iv_prov.fetch_activity_polyline(iv_token, raw_iv_id)
+                if len(iv_poly) >= 2:
+                    saved_iv = database.save_activity_stream(
+                        external_id,
+                        iv_poly,
+                        detail.get("splits") or [],
+                        detail.get("hr_zones") or [],
+                        detail.get("chart_series") or {},
+                        detail.get("elevation_gain") or 0,
+                        laps=detail.get("laps") or None,
+                    )
+                    if saved_iv:
+                        detail = saved_iv
+        except Exception as iv_poly_exc:
+            print(f"[Intervals Polyline] Detail fetch note for {external_id}: {iv_poly_exc}")
+    elif needs_stream_refresh and garmin_client.is_garmin_connected():
         det = garmin_client.get_garmin_activity_details(external_id)
         if det.get("polyline") or det.get("splits"):
             saved_detail = database.save_activity_stream(
