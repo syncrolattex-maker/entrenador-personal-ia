@@ -2166,6 +2166,44 @@ async def garmin_sync(
                 except Exception as p_err:
                     safe_p = device_providers._sanitize_provider_error(str(p_err)) or "error"
                     bridge_res["intervals_icu"] = {"status": "error", "error": safe_p}
+
+        # Backfill missing GPS polylines for up to 5 recent Intervals.icu activities already in DB
+        if "intervals_icu" in synced_provs:
+            try:
+                iv_tok = None
+                iv_conn = database.get_device_connection_oauth(uid, "intervals_icu")
+                if iv_conn and iv_conn.get("status") != "disconnected" and iv_conn.get("access_token_enc"):
+                    iv_tok = device_providers.decrypt_oauth_token(iv_conn.get("access_token_enc"))
+                if not iv_tok and uid == "aaron":
+                    env_iv = (os.environ.get("INTERVALS_API_KEY") or "").strip()
+                    if env_iv and env_iv != "YOUR_INTERVALS_API_KEY":
+                        iv_tok = env_iv
+                if iv_tok:
+                    iv_prov = device_providers.REGISTRY.get("intervals_icu") or device_providers.IntervalsIcuOAuthProvider()
+                    recent_db = database.get_activities_paginated(limit=15, offset=0, include_polyline=True, user_id=uid).get("activities") or []
+                    missing_iv_poly = [
+                        a for a in recent_db
+                        if str(a.get("external_id") or "").startswith("intervals_")
+                        and not a.get("polyline")
+                        and float(a.get("distance_km") or 0) > 0.2
+                        and str(a.get("sport_type") or "") not in ("Fuerza", "Yoga")
+                    ][:5]
+                    for a in missing_iv_poly:
+                        ext_id = str(a["external_id"])
+                        raw_iv_id = ext_id[len("intervals_"):]
+                        poly = iv_prov.fetch_activity_polyline(iv_tok, raw_iv_id)
+                        if len(poly) >= 2:
+                            database.save_activity_stream(
+                                ext_id,
+                                poly,
+                                [],
+                                [],
+                                {},
+                                float(a.get("elevation_gain") or 0),
+                            )
+            except Exception as bf_err:
+                print(f"[Bridge Polyline Backfill] note: {bf_err}")
+
         return {"inserted": total_ins, "providers": bridge_res, "synced_providers": synced_provs}
 
     def _refresh_plan_after_sync(uid: str):
