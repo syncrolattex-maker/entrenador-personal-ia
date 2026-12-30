@@ -4432,3 +4432,28 @@ svg[data-lucide],
   border-radius: 9999px;
   display: inline-block;
 }
+
+.stride-legacy-wellness-details {
+  margin-top: 8px;
+}
+
+.stride-info-notes {
+  border: 1px solid var(--stride-hairline);
+  border-radius: 14px;
+  padding: 8px 12px;
+  background: var(--stride-surface);
+}
+
+.stride-info-notes summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--stride-ink-secondary);
+}
+
+.stride-improvement-loop {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

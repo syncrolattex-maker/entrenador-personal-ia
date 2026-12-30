@@ -2658,9 +2658,13 @@ function renderTrainingTab(plan) {
   if (warnBox) {
     warnBox.innerHTML = "";
     const warns = Array.isArray(plan.warnings) ? plan.warnings : [];
+    const isCriticalWarn = (txt) => /hueco sin confirmar|lesión|molestia|médico|sincronización de garmin|insuficiente|viabilidad|difiere más de un 40/i.test(String(txt || ""));
+    const criticalWarns = warns.filter(isCriticalWarn);
+    const infoWarns = warns.filter(w => !isCriticalWarn(w));
+
     if (warns.length > 0) {
       warnBox.style.display = "flex";
-      warns.forEach((wText) => {
+      criticalWarns.forEach((wText) => {
         const div = document.createElement("div");
         div.className = "body-xs";
         div.style.padding = "10px 12px";
@@ -2672,6 +2676,22 @@ function renderTrainingTab(plan) {
         div.textContent = `⚠️ ${wText}`;
         warnBox.appendChild(div);
       });
+      if (infoWarns.length > 0) {
+        const details = document.createElement("details");
+        details.className = "stride-info-notes";
+        const sum = document.createElement("summary");
+        sum.textContent = `Notas del plan (${infoWarns.length})`;
+        details.appendChild(sum);
+        infoWarns.forEach((wText) => {
+          const p = document.createElement("div");
+          p.className = "body-xs";
+          p.style.marginTop = "6px";
+          p.style.color = "var(--stride-ink-secondary)";
+          p.textContent = `• ${wText}`;
+          details.appendChild(p);
+        });
+        warnBox.appendChild(details);
+      }
     } else {
       warnBox.style.display = "none";
     }
@@ -3659,7 +3679,10 @@ function startPlannedWorkout(dayIdx) {
   let breakdownHtml = "";
   if (phases.length > 0) {
     breakdownHtml = `
-      <h3 class="stride-section-title" style="margin:4px 0 0;">Pasos</h3>
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin:4px 0 0;">
+        <h3 class="stride-section-title" style="margin:0;">Pasos</h3>
+        <button type="button" class="stride-chip" style="cursor:pointer;" onclick="openExerciseVideoModal({nombre:'Técnica de Carrera y Cadencia', target_muscle:'Tobillo · Glúteo medio · Core', instructions:['Mantén el tronco ligeramente inclinado desde los tobillos sin doblar la cintura.','Aterriza con el pie debajo de tu centro de gravedad (cadencia viva ~170-180 ppm).','Lleva los codos atrás a ~90° evitando cruzar los brazos por delante del torso.'], tips:'Evita talonear lejos del cuerpo en los tramos rápidos.'})">Ver técnica</button>
+      </div>
       <div class="stride-steps-card stride-list-card">
         ${phases.map((p, i) => {
           const sec = Number(p.duration_seconds || 0);
@@ -3700,7 +3723,10 @@ function startPlannedWorkout(dayIdx) {
               <div style="font-weight:500; font-size:15px; color:var(--stride-ink);">${i + 1}. ${ex.nombre}</div>
               <div class="body-xs" style="color:var(--stride-ink-secondary); margin-top:2px;">${ex.target_muscle || "Full Body"} · ${ex.equipment || "Mancuernas 5 kg / Cintas"}${ex.descanso_seg ? ` · Descanso ${ex.descanso_seg}s` : ""}</div>
             </div>
-            <strong class="tabular-num" style="font-size:14px; font-weight:500; color:var(--stride-ink); flex-shrink:0;">${ex.series} × ${ex.repeticiones}</strong>
+            <div style="display:flex; flex-direction:column; align-items:flex-end; gap:4px; flex-shrink:0;">
+              <strong class="tabular-num" style="font-size:14px; font-weight:500; color:var(--stride-ink);">${ex.series} × ${ex.repeticiones}</strong>
+              <button type="button" class="stride-chip" style="cursor:pointer; padding:3px 9px; font-size:11px;" onclick="openExerciseVideoModal(_latestWeeklyPlan.dias[${dayIdx}].ejercicios[${i}])">Ver técnica</button>
+            </div>
           </div>
         `).join("")}
       </div>
@@ -4595,19 +4621,33 @@ function openExerciseVideoModal(arg1, arg2, arg3) {
     };
   }
 
-  // Reset media elements & ALWAYS start Articulated Strava/Runna Athlete Rig
+  // Media priority: real video > gif/photo > Articulated SVG fallback
   _stopStravaFrameAnim();
   _guidedPhotoUrl = gifUrl || "";
-  _guidedShowPhoto = false;
+  _guidedShowPhoto = Boolean(gifUrl || videoUrl);
   const animClass = match ? match.animClass : "anim-squat";
   const toggleBtn = document.getElementById("btn-toggle-ex-photo");
   if (toggleBtn) toggleBtn.style.display = _guidedPhotoUrl ? "inline-block" : "none";
-  if (toggleBtn) toggleBtn.textContent = "📷 Ver Foto";
+  if (toggleBtn) toggleBtn.textContent = _guidedShowPhoto ? "🏃 Ver Muñeco" : "📷 Ver Foto";
 
   if (videoEl) { videoEl.pause(); videoEl.src = ""; videoEl.style.display = "none"; }
   if (imgEl)   imgEl.style.display = "none";
 
-  if (canvasEl) {
+  if (videoUrl) {
+    _showVideo(videoUrl);
+    if (videoEl) {
+      videoEl.onerror = () => {
+        if (gifUrl) _showImage(gifUrl);
+        else if (canvasEl) {
+          canvasEl.dataset.anim = animClass;
+          canvasEl.style.display = "flex";
+          startStravaMotionRig(animClass);
+        }
+      };
+    }
+  } else if (gifUrl) {
+    _showImage(gifUrl);
+  } else if (canvasEl) {
     canvasEl.dataset.anim = animClass;
     canvasEl.style.display = "flex";
     startStravaMotionRig(animClass);
@@ -7477,6 +7517,50 @@ function _paintActivityDetailHeaderAndMap(act) {
   }
 }
 
+function _renderActivityImprovementLoop(act) {
+  const box = document.getElementById("detail-improvement-loop");
+  if (!box || !act) return;
+  const dist = Number(act.distance_km || 0);
+  const mins = Math.round(Number(act.duration_min || 0));
+  const rpe = act.rpe != null ? Number(act.rpe) : null;
+  const te = act.aerobic_te != null ? Number(act.aerobic_te) : null;
+  const hr = act.avg_hr != null ? Math.round(Number(act.avg_hr)) : null;
+
+  const doneParts = [];
+  if (dist > 0) doneParts.push(`${dist.toFixed(1)} km`);
+  if (mins > 0) doneParts.push(`${mins} min`);
+  if (act.avg_pace_str) doneParts.push(act.avg_pace_str);
+  if (hr) doneParts.push(`${hr} bpm`);
+
+  let reading = "Sesión registrada en tu historial.";
+  if (act.verdict || act.workout_eval) {
+    reading = String(act.verdict || act.workout_eval);
+  } else if (te != null && te >= 4.0) {
+    reading = `Impacto aeróbico alto (TE ${te.toFixed(1)}): exige asimilación.`;
+  } else if (te != null && te >= 2.5) {
+    reading = `Estímulo aeróbico productivo (TE ${te.toFixed(1)}).`;
+  } else if (rpe != null) {
+    reading = `Esfuerzo percibido registrado: RPE ${rpe}/10.`;
+  }
+
+  let nextStep = "Mantén tu progresión semanal según el plan.";
+  if (rpe != null && rpe >= 8) {
+    nextStep = "Prioriza 24–48 h suaves o descanso antes de tu próxima sesión de calidad.";
+  } else if (te != null && te >= 4.0) {
+    nextStep = "Asegura rodaje suave o descanso mañana para consolidar la mejora.";
+  } else if (rpe == null) {
+    nextStep = "Marca tu RPE (1–10) más abajo para ajustar el cálculo de fatiga.";
+  }
+
+  box.style.display = "flex";
+  box.innerHTML = `
+    <span class="stride-eyebrow">CIERRE Y MEJORA DE SESIÓN</span>
+    <div class="body-xs tabular-num" style="color:var(--stride-ink-secondary);"><strong>Realizado:</strong> ${doneParts.join(" · ") || "Sesión completada"}</div>
+    <div class="body-sm" style="color:var(--stride-ink);">${reading}</div>
+    <div class="body-xs" style="color:var(--stride-ink-secondary);"><strong>Siguiente paso:</strong> ${nextStep}</div>
+  `;
+}
+
 async function openActivityDetail(externalId, updateUrl = true) {
   const modal = document.getElementById("activity-detail-modal");
   if (!modal) return;
@@ -7514,6 +7598,7 @@ async function openActivityDetail(externalId, updateUrl = true) {
 
     // Re-paint header & map (with full-resolution polyline if available)
     _paintActivityDetailHeaderAndMap(act);
+    _renderActivityImprovementLoop(act);
 
     // Populate gear dropdown
     const gearSel = document.getElementById("detail-gear-select");
