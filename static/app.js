@@ -2653,12 +2653,25 @@ function renderTrainingTab(plan) {
   if (warnBox) {
     warnBox.innerHTML = "";
     const warns = Array.isArray(plan.warnings) ? plan.warnings : [];
+    const overlapAlerts = Array.isArray(plan.overlap_alerts) ? plan.overlap_alerts : [];
     const isCriticalWarn = (txt) => /hueco sin confirmar|lesión|molestia|médico|sincronización de garmin|insuficiente|viabilidad|difiere más de un 40/i.test(String(txt || ""));
     const criticalWarns = warns.filter(isCriticalWarn);
     const infoWarns = warns.filter(w => !isCriticalWarn(w));
 
-    if (warns.length > 0) {
+    if (warns.length > 0 || overlapAlerts.length > 0) {
       warnBox.style.display = "flex";
+      overlapAlerts.forEach((oText) => {
+        const div = document.createElement("div");
+        div.className = "body-xs";
+        div.style.padding = "10px 12px";
+        div.style.borderRadius = "12px";
+        div.style.background = "var(--stitch-info-soft, #EFF6FF)";
+        div.style.border = "1px solid rgba(0, 102, 179, 0.25)";
+        div.style.color = "var(--stitch-info, #0066B3)";
+        div.style.fontWeight = "600";
+        div.textContent = `🔄 ${oText}`;
+        warnBox.appendChild(div);
+      });
       criticalWarns.forEach((wText) => {
         const div = document.createElement("div");
         div.className = "body-xs";
@@ -2870,9 +2883,10 @@ function renderTrainingTab(plan) {
           ? "is-missed"
           : (d.es_hoy && !isCancelled ? "is-today" : (isRest ? "is-rest" : "is-pending"));
     const reales = Array.isArray(d.actividades_reales) ? d.actividades_reales : [];
-    const realChipHtml = (isSubstituted || isExtra) && reales.length > 0
-      ? `<div style="margin-top:6px; padding:6px 10px; border-radius:10px; background:${isExtra ? "var(--stitch-accent-soft)" : "var(--stitch-info-soft)"}; color:${isExtra ? "var(--stitch-accent-hover)" : "var(--stitch-info)"}; font-size:0.78rem; font-weight:600;">
-           Actividad real: ${reales.map(r => `${r.nombre} (${r.tipo}${r.distancia_km > 0 ? ` · ${r.distancia_km} km` : ""}${r.duracion_min > 0 ? ` · ${r.duracion_min} min` : ""})`).join(" + ")}
+    const realChipHtml = reales.length > 0 && (isSubstituted || isExtra || d.overlap_message)
+      ? `<div style="margin-top:6px; padding:6px 10px; border-radius:10px; background:${isExtra || d.overlap_status === "exceeded" || d.overlap_status === "double_session" ? "var(--stitch-accent-soft)" : d.completado ? "rgba(21,128,61,0.10)" : "var(--stitch-info-soft)"}; color:${isExtra || d.overlap_status === "exceeded" || d.overlap_status === "double_session" ? "var(--stitch-accent-hover)" : d.completado ? "#15803D" : "var(--stitch-info)"}; font-size:0.78rem; font-weight:600;">
+           ${d.overlap_message ? `<div>${d.overlap_message}</div>` : ""}
+           ${(isSubstituted || isExtra) ? `<div style="margin-top:2px; font-weight:500; opacity:0.9;">Real: ${reales.map(r => `${r.nombre} (${r.tipo}${r.distancia_km > 0 ? ` · ${r.distancia_km} km` : ""}${r.duracion_min > 0 ? ` · ${r.duracion_min} min` : ""})`).join(" + ")}</div>` : ""}
          </div>`
       : "";
 
@@ -2942,7 +2956,7 @@ function renderTrainingTab(plan) {
             ` : `
               <button type="button" class="stride-plan-btn-chip" onclick="startPlannedWorkout(${idx})">Ver</button>
               <button type="button" data-garmin-write-btn="true" class="stride-plan-btn-chip" ${isReadonlyMode ? 'disabled aria-disabled="true" title="Garmin está en modo solo lectura. No se pueden enviar entrenamientos" style="opacity:0.55; cursor:not-allowed;"' : ''} onclick="sendPlannedDayToGarmin(${idx})">⌚ Garmin</button>
-              ${!d.completado ? `<button type="button" class="stride-plan-btn-chip is-danger" onclick="toggleCancelPlannedDay('${d.fecha}', true)">Cancelar</button>` : ""}
+              ${!d.completado && !d.overlap_avoid_duplicate ? `<button type="button" class="stride-plan-btn-chip is-danger" onclick="toggleCancelPlannedDay('${d.fecha}', true)">Cancelar</button>` : ""}
             `}
           </div>
         ` : ""}
@@ -3119,7 +3133,7 @@ async function savePlanStartingPoint(weeklyVal, longVal, gapConfirmation = undef
     if (gapConfirmation !== undefined) {
       payload.gap_confirmation = gapConfirmation;
     }
-    const res = await authFetch("/api/plan/starting-point", {
+    const res = await aaronfitAuthFetch("/api/plan/starting-point", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -5127,7 +5141,10 @@ function renderWeeklyPlan(plan) {
       if (todayDay.distancia_km > 0) metricsParts.push(`${todayDay.distancia_km} km`);
       if (todayDay.duracion_min > 0) metricsParts.push(`${todayDay.duracion_min} min`);
       if (hSub) {
-        if (metricsParts.length > 0) {
+        if (todayDay.overlap_message) {
+          hSub.textContent = todayDay.overlap_message;
+          hSub.style.display = "block";
+        } else if (metricsParts.length > 0) {
           hSub.textContent = metricsParts.join(" · ");
           hSub.style.display = "block";
         } else {
@@ -5137,10 +5154,18 @@ function renderWeeklyPlan(plan) {
       }
       if (hBadge) {
         const horaStr = String(todayDay.hora || todayDay.start_time || "").trim();
-        hBadge.textContent = horaStr ? `HOY · ${horaStr}` : "HOY";
+        if (todayDay.completado && todayDay.estado_dia === "extra") {
+          hBadge.textContent = "HOY · EXTRA REALIZADO";
+        } else if (todayDay.completado) {
+          hBadge.textContent = "HOY · ✓ COMPLETADO";
+        } else if (todayDay.estado_dia === "sustituido") {
+          hBadge.textContent = "HOY · SUSTITUIDO";
+        } else {
+          hBadge.textContent = horaStr ? `HOY · ${horaStr}` : "HOY";
+        }
       }
       if (hPlay) {
-        if (todayIdx >= 0 && todayDay.tipo !== "Descanso") {
+        if (todayIdx >= 0 && todayDay.tipo !== "Descanso" && !todayDay.overlap_avoid_duplicate) {
           hPlay.style.display = "inline-flex";
           hPlay.onclick = () => startPlannedWorkout(todayIdx);
         } else {

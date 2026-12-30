@@ -2869,8 +2869,10 @@ def _evaluate_day_real_vs_planned(
     planned_tipo: str,
     acts_on_day: List[dict],
     is_cancelled: bool,
+    planned_km: float = 0.0,
+    planned_min: float = 0.0,
 ) -> dict:
-    """Separa estrictamente lo planificado de lo realmente ejecutado en Garmin/activities."""
+    """Separa estrictamente lo planificado de lo realmente ejecutado y resuelve solapamientos."""
     match_sport = "Carrera" if planned_tipo == "Carrera Objetivo" else planned_tipo
     acts_matching = [a for a in acts_on_day if a.get("tipo") == match_sport]
     acts_other = [a for a in acts_on_day if a.get("tipo") != match_sport]
@@ -2884,6 +2886,10 @@ def _evaluate_day_real_vs_planned(
         for a in acts_on_day
     ]
     garmin_names = [f"{a['nombre']} ({a['tipo']})" for a in actividades_reales]
+    actual_km = round(sum(float(a.get("distancia_km") or 0) for a in acts_on_day), 2)
+    actual_min = round(sum(float(a.get("duracion_minutos") or 0) for a in acts_on_day))
+    matching_km = round(sum(float(a.get("distancia_km") or 0) for a in acts_matching), 2)
+    matching_min = round(sum(float(a.get("duracion_minutos") or 0) for a in acts_matching))
 
     if planned_tipo == "Descanso":
         if acts_on_day:
@@ -2893,6 +2899,11 @@ def _evaluate_day_real_vs_planned(
                 "completado": True,
                 "actividades_reales": actividades_reales,
                 "garmin_actividades": garmin_names,
+                "actual_km": actual_km,
+                "actual_min": actual_min,
+                "overlap_status": "extra_on_rest",
+                "overlap_avoid_duplicate": True,
+                "overlap_message": f"Actividad extra en día de descanso ({actual_km} km · {actual_min} min): contabilizada en tu carga semanal.",
             }
         return {
             "estado_dia": "descanso",
@@ -2900,23 +2911,54 @@ def _evaluate_day_real_vs_planned(
             "completado": False,
             "actividades_reales": [],
             "garmin_actividades": [],
+            "actual_km": 0.0,
+            "actual_min": 0,
+            "overlap_status": "none",
+            "overlap_avoid_duplicate": False,
+            "overlap_message": None,
         }
 
     if acts_matching:
+        if len(acts_on_day) > 1:
+            ov_status = "double_session"
+            ov_msg = f"Doble registro hoy ({len(acts_on_day)} actividades · {actual_min} min totales): sesión cubierta, prioriza recuperación."
+        elif planned_km > 0 and matching_km >= planned_km * 1.2:
+            ov_status = "exceeded"
+            ov_msg = f"Volumen superado ({matching_km} km reales vs {round(planned_km, 1)} km propuestos): no añadas carga extra hoy."
+        else:
+            ov_status = "matched"
+            ov_msg = f"Sesión cubierta ({matching_km} km · {matching_min} min): evita duplicar el entrenamiento."
         return {
             "estado_dia": "completado",
             "estado_label": "Completado",
             "completado": True,
             "actividades_reales": actividades_reales,
             "garmin_actividades": garmin_names,
+            "actual_km": actual_km,
+            "actual_min": actual_min,
+            "overlap_status": ov_status,
+            "overlap_avoid_duplicate": True,
+            "overlap_message": ov_msg,
         }
     if acts_other:
+        other_types = ", ".join(sorted({str(a.get("tipo") or "Actividad") for a in acts_other}))
+        has_cardio_sub = any(a.get("tipo") in ("Carrera", "Ciclismo", "Natación") for a in acts_other)
+        ov_msg = (
+            f"Solapamiento resuelto: sustituido {planned_tipo} por {other_types} ({actual_min} min). No dupliques carga cardiovascular hoy."
+            if has_cardio_sub
+            else f"Actividad alternativa registrada ({other_types} · {actual_min} min): ajusta o reduce la sesión prevista si notas fatiga."
+        )
         return {
             "estado_dia": "sustituido",
             "estado_label": "Realizado (otro deporte)",
             "completado": False,
             "actividades_reales": actividades_reales,
             "garmin_actividades": garmin_names,
+            "actual_km": actual_km,
+            "actual_min": actual_min,
+            "overlap_status": "substituted",
+            "overlap_avoid_duplicate": has_cardio_sub,
+            "overlap_message": ov_msg,
         }
     if is_cancelled:
         return {
@@ -2925,6 +2967,11 @@ def _evaluate_day_real_vs_planned(
             "completado": False,
             "actividades_reales": [],
             "garmin_actividades": [],
+            "actual_km": 0.0,
+            "actual_min": 0,
+            "overlap_status": "none",
+            "overlap_avoid_duplicate": False,
+            "overlap_message": None,
         }
     if d_str < today_str:
         return {
@@ -2933,6 +2980,11 @@ def _evaluate_day_real_vs_planned(
             "completado": False,
             "actividades_reales": [],
             "garmin_actividades": [],
+            "actual_km": 0.0,
+            "actual_min": 0,
+            "overlap_status": "none",
+            "overlap_avoid_duplicate": False,
+            "overlap_message": None,
         }
     return {
         "estado_dia": "pendiente",
@@ -2940,6 +2992,11 @@ def _evaluate_day_real_vs_planned(
         "completado": False,
         "actividades_reales": [],
         "garmin_actividades": [],
+        "actual_km": 0.0,
+        "actual_min": 0,
+        "overlap_status": "none",
+        "overlap_avoid_duplicate": False,
+        "overlap_message": None,
     }
 
 
@@ -4182,7 +4239,15 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         is_cancelled = (d_str in cancelled_dates)
         planned_tipo = entry.get("tipo", "")
         acts_on_day = completed_by_date.get(d_str, [])
-        ev = _evaluate_day_real_vs_planned(d_str, today_str, planned_tipo, acts_on_day, is_cancelled)
+        ev = _evaluate_day_real_vs_planned(
+            d_str,
+            today_str,
+            planned_tipo,
+            acts_on_day,
+            is_cancelled,
+            planned_km=float(entry.get("distancia_km") or 0),
+            planned_min=float(entry.get("duracion_min") or 0),
+        )
 
         entry["completado"] = ev["completado"]
         entry["estado_dia"] = ev["estado_dia"]
@@ -4190,6 +4255,11 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         entry["actividades_reales"] = ev["actividades_reales"]
         entry["cancelado"] = is_cancelled and not ev["completado"] and ev["estado_dia"] != "sustituido"
         entry["garmin_actividades"] = ev["garmin_actividades"]
+        entry["actual_km"] = ev.get("actual_km", 0.0)
+        entry["actual_min"] = ev.get("actual_min", 0)
+        entry["overlap_status"] = ev.get("overlap_status", "none")
+        entry["overlap_avoid_duplicate"] = bool(ev.get("overlap_avoid_duplicate"))
+        entry["overlap_message"] = ev.get("overlap_message")
 
         # Migrar IDs antiguos weekly:{fecha}:{tipo} en días futuros/hoy no completados
         if d_str >= today_str and not ev["completado"] and entry.get("tipo") != "Descanso":
@@ -4236,6 +4306,23 @@ def _refresh_locked_plan_progress(plan: dict, history: List[dict]) -> dict:
         "overall_pct": overall_pct,
         "status_label": comp_label,
     }
+    overlap_alerts: List[str] = []
+    today_entry = next((e for e in (plan.get("dias") or []) if e.get("es_hoy")), None)
+    if today_entry and today_entry.get("overlap_message"):
+        overlap_alerts.append(str(today_entry["overlap_message"]))
+    pending_runs = [
+        e for e in (plan.get("dias") or [])
+        if str(e.get("fecha") or "") >= today_str
+        and e.get("tipo") in ("Carrera", "Carrera Objetivo")
+        and not e.get("completado")
+        and not e.get("cancelado")
+        and not e.get("overlap_avoid_duplicate")
+    ]
+    if base_weekly_km > 0 and week_run_km >= base_weekly_km * 0.95 and pending_runs:
+        overlap_alerts.append(
+            f"Ya acumulas {round(week_run_km, 1)} km de {round(base_weekly_km, 1)} km objetivo esta semana: pasa las sesiones pendientes a rodaje muy suave o descanso para evitar sobrecarga."
+        )
+    plan["overlap_alerts"] = overlap_alerts
     plan["locked"] = True
     return plan
 
